@@ -799,3 +799,15 @@ TEST_CASE(host_is_loopback_or_localhost)
     EXPECT(!host_of("http://example.com"sv).is_loopback_or_localhost());
     EXPECT(!host_of("http://0.0.0.0"sv).is_loopback_or_localhost());
 }
+
+TEST_CASE(serialize_for_display)
+{
+    EXPECT_EQ(URL::Parser::basic_parse("https://user:pass@example.com/path"sv)->serialize_for_display(), "https://example.com/path");
+    EXPECT_EQ(URL::Parser::basic_parse("https://user:pass@example.com:8443/caf%C3%A9?q=%E4%B8%AD%E6%96%87#%F0%9F%98%80"sv)->serialize_for_display(), "https://example.com:8443/caf\xC3\xA9?q=\xE4\xB8\xAD\xE6\x96\x87#\xF0\x9F\x98\x80");
+    // Invisible characters (space, NUL, ZWSP) and %25 remain percent-encoded.
+    EXPECT_EQ(URL::Parser::basic_parse("https://example.com/a%20b%00c%E2%80%8Bd%2520"sv)->serialize_for_display(), "https://example.com/a%20b%00c%E2%80%8Bd%2520");
+    // Invalid UTF-8 bytes remain percent-encoded while adjacent valid UTF-8 sequences decode.
+    EXPECT_EQ(URL::Parser::basic_parse("https://example.com/%FF%C3%A9"sv)->serialize_for_display(), "https://example.com/%FF\xC3\xA9");
+    // Opaque-path URLs also decode visible UTF-8 sequences.
+    EXPECT_EQ(URL::Parser::basic_parse("data:text/plain,caf%C3%A9%20bar"sv)->serialize_for_display(), "data:text/plain,caf\xC3\xA9%20bar");
+}

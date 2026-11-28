@@ -406,18 +406,122 @@ String URL::serialize(ExcludeFragment exclude_fragment) const
     return MUST(m_serialization.substring_from_byte_offset_with_shared_superstring(0, m_components.fragment_start));
 }
 
+static bool is_invisible_for_url_display(u32 code_point)
+{
+    if (code_point <= 0x20 || (code_point >= 0x7F && code_point <= 0xA0))
+        return true;
+    if (code_point == 0x00AD || code_point == 0x034F || code_point == 0x061C
+        || code_point == 0x115F || code_point == 0x1160 || code_point == 0x1680
+        || code_point == 0x17B4 || code_point == 0x17B5 || code_point == 0x180E
+        || code_point == 0x2800 || code_point == 0x3000 || code_point == 0x3164
+        || code_point == 0xFEFF || code_point == 0xFFA0 || code_point == 0xFFFC
+        || code_point == 0xFFFD)
+        return true;
+    if ((code_point >= 0x2000 && code_point <= 0x200F)
+        || (code_point >= 0x2028 && code_point <= 0x202F)
+        || (code_point >= 0x205F && code_point <= 0x206F)
+        || (code_point >= 0xFE00 && code_point <= 0xFE0F)
+        || (code_point >= 0xE0000 && code_point <= 0xE0FFF))
+        return true;
+    return false;
+}
+
+static size_t decode_utf8_scalar_value(ReadonlyBytes bytes, u32& out_code_point)
+{
+    if (bytes.is_empty())
+        return 0;
+
+    u8 b0 = bytes[0];
+    if (b0 <= 0x7F) {
+        out_code_point = b0;
+        return 1;
+    }
+    if (b0 >= 0xC2 && b0 <= 0xDF && bytes.size() >= 2) {
+        u8 b1 = bytes[1];
+        if ((b1 & 0xC0) != 0x80)
+            return 0;
+        out_code_point = (static_cast<u32>(b0 & 0x1F) << 6) | static_cast<u32>(b1 & 0x3F);
+        return 2;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF && bytes.size() >= 3) {
+        u8 b1 = bytes[1];
+        u8 b2 = bytes[2];
+        u8 b1_low = b0 == 0xE0 ? 0xA0 : 0x80;
+        u8 b1_high = b0 == 0xED ? 0x9F : 0xBF;
+        if (b1 < b1_low || b1 > b1_high || (b2 & 0xC0) != 0x80)
+            return 0;
+        out_code_point = (static_cast<u32>(b0 & 0x0F) << 12) | (static_cast<u32>(b1 & 0x3F) << 6) | static_cast<u32>(b2 & 0x3F);
+        return 3;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4 && bytes.size() >= 4) {
+        u8 b1 = bytes[1];
+        u8 b2 = bytes[2];
+        u8 b3 = bytes[3];
+        u8 b1_low = b0 == 0xF0 ? 0x90 : 0x80;
+        u8 b1_high = b0 == 0xF4 ? 0x8F : 0xBF;
+        if (b1 < b1_low || b1 > b1_high || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+            return 0;
+        out_code_point = (static_cast<u32>(b0 & 0x07) << 18) | (static_cast<u32>(b1 & 0x3F) << 12) | (static_cast<u32>(b2 & 0x3F) << 6) | static_cast<u32>(b3 & 0x3F);
+        return 4;
+    }
+    return 0;
+}
+
+static void append_percent_decoded_for_display(StringBuilder& builder, StringView input)
+{
+    if (!input.contains('%')) {
+        builder.append(input);
+        return;
+    }
+
+    Vector<u8, 16> decoded_run;
+    for (size_t i = 0; i < input.length();) {
+        if (input[i] != '%' || i + 2 >= input.length() || !is_ascii_hex_digit(input[i + 1]) || !is_ascii_hex_digit(input[i + 2])) {
+            builder.append(input[i++]);
+            continue;
+        }
+
+        size_t run_start = i;
+        decoded_run.clear_with_capacity();
+        while (i + 2 < input.length() && input[i] == '%' && is_ascii_hex_digit(input[i + 1]) && is_ascii_hex_digit(input[i + 2])) {
+            u8 byte = static_cast<u8>((parse_ascii_hex_digit(input[i + 1]) << 4) | parse_ascii_hex_digit(input[i + 2]));
+            decoded_run.append(byte);
+            i += 3;
+        }
+
+        auto run_bytes = decoded_run.span();
+        for (size_t k = 0; k < run_bytes.size();) {
+            u32 code_point = 0;
+            size_t seq_len = decode_utf8_scalar_value(run_bytes.slice(k), code_point);
+            if (seq_len > 0 && code_point != '%' && !is_invisible_for_url_display(code_point)) {
+                builder.append(StringView { reinterpret_cast<char const*>(run_bytes.data() + k), seq_len });
+                k += seq_len;
+            } else {
+                builder.append(input.substring_view(run_start + k * 3, 3));
+                ++k;
+            }
+        }
+    }
+}
+
 // https://url.spec.whatwg.org/#url-rendering
-// NOTE: This does e.g. not display credentials.
-// FIXME: Parts of the URL other than the host should have their sequences of percent-encoded bytes replaced with code points
-//        resulting from percent-decoding those sequences converted to bytes, unless that renders those sequences invisible.
+// NOTE: This omits credentials and replaces percent-encoded sequences outside the host with their
+//       decoded UTF-8 code points unless doing so would render them invisible or ambiguous.
 ByteString URL::serialize_for_display() const
 {
-    if (!includes_credentials())
-        return m_serialization.to_byte_string();
+    auto serialization = m_serialization.bytes_as_string_view();
+    if (serialization.is_empty())
+        return {};
 
     StringBuilder builder;
-    builder.append(view(0, m_components.scheme_end + 3));
-    builder.append(m_serialization.bytes_as_string_view().substring_view(m_components.host_start));
+    if (includes_credentials()) {
+        builder.append(view(0, m_components.scheme_end + 3));
+        builder.append(view(m_components.host_start, m_components.path_start));
+    } else {
+        builder.append(view(0, m_components.path_start));
+    }
+
+    append_percent_decoded_for_display(builder, serialization.substring_view(m_components.path_start));
     return builder.to_byte_string();
 }
 
