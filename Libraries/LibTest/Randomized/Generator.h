@@ -10,6 +10,7 @@
 #include <LibTest/Randomized/RandomRun.h>
 
 #include <AK/Function.h>
+#include <AK/Optional.h>
 #include <AK/Random.h>
 #include <AK/String.h>
 #include <AK/StringView.h>
@@ -50,9 +51,9 @@ inline u64 number_u64(u64 max)
         return 0;
 
     u64 random = Test::randomness_source().draw_value(max, [&]() {
-        // `clamp` to guard against integer overflow
-        u64 exclusive_bound = AK::clamp(max + 1, max, NumericLimits<u64>::max());
-        return AK::get_random_uniform_64(exclusive_bound);
+        if (max == NumericLimits<u64>::max())
+            return AK::get_random<u64>();
+        return AK::get_random_uniform_64(max + 1);
     });
     return random;
 }
@@ -112,30 +113,52 @@ Choice(i32, T) -> Choice<T>;
 //     --> value 999 (5 out of 6 times), RandomRun [0]
 //     --> value 111 (1 out of 6 times), RandomRun [1]
 //
+// Randomly selects one of the given weighted choices. If every choice value is
+// a zero-argument callable (generator lambda), only the chosen branch is
+// invoked so unchosen branches do not consume randomness.
+//
 // Shrinks towards the earlier arguments (above, towards 'x').
 template<typename... Ts>
 requires(sizeof...(Ts) > 0)
-CommonType<Ts...> frequency(Choice<Ts>... choices)
+auto frequency(Choice<Ts>... choices)
 {
-    Vector<Choice<CommonType<Ts...>>> choices_vec { choices... };
+    if constexpr ((requires(Ts fn) { fn(); } && ...)) {
+        u64 sum = 0;
+        ((VERIFY(choices.weight > 0), sum += static_cast<u64>(choices.weight)), ...);
 
-    u64 sum = 0;
-    for (auto const& choice : choices_vec) {
-        VERIFY(choice.weight > 0);
-        sum += static_cast<u64>(choice.weight);
-    }
+        u64 target = number_u64(sum - 1);
+        using Result = CommonType<InvokeResult<Ts>...>;
+        Optional<Result> result;
+        auto try_choice = [&](auto& choice) {
+            if (result.has_value())
+                return;
+            u64 weight = static_cast<u64>(choice.weight);
+            if (target < weight) {
+                result = choice.value();
+                return;
+            }
+            target -= weight;
+        };
+        (try_choice(choices), ...);
+        return result.release_value();
+    } else {
+        Vector<Choice<CommonType<Ts...>>> choices_vec { choices... };
 
-    u64 target = number_u64(sum);
-    size_t i = 0;
-    for (auto const& choice : choices_vec) {
-        u64 weight = static_cast<u64>(choice.weight);
-        if (weight >= target) {
-            return choice.value;
+        u64 sum = 0;
+        for (auto const& choice : choices_vec) {
+            VERIFY(choice.weight > 0);
+            sum += static_cast<u64>(choice.weight);
         }
-        target -= weight;
-        ++i;
+
+        u64 target = number_u64(sum - 1);
+        for (auto const& choice : choices_vec) {
+            u64 weight = static_cast<u64>(choice.weight);
+            if (target < weight)
+                return choice.value;
+            target -= weight;
+        }
+        return choices_vec.last().value;
     }
-    return choices_vec[i - 1].value;
 }
 
 // An unsigned integer generator in the full u64 range.
@@ -351,27 +374,89 @@ inline f64 number_f64_scaled(f64 min, f64 max)
         return min;
 
     f64 p = percentage();
-    return min * (1.0 - p) + max * p;
+    f64 result = ((min < 0.0) == (max < 0.0))
+        ? (min + (max - min) * p)
+        : (min * (1.0 - p) + max * p);
+    return AK::clamp(result, min, max);
 }
 
+// A double generator in a particular finite range [min, max].
+//
+// Prefers simple integers and dyadic fractions (e.g. 0, 1, -1, 0.5) before
+// arbitrary scaled values and boundary edge cases.
+//
+// Shrinks towards 0 (when in range) or towards the endpoint closest to 0.
 inline f64 number_f64(f64 min, f64 max)
 {
-    // FIXME: after we figure out how to use frequency() with lambdas,
-    // do edge cases and nicely shrinking float generators here
+    VERIFY(max >= min);
+    VERIFY(!isnan(min) && !isnan(max));
+    VERIFY(!isinf(min) && !isinf(max));
 
-    return number_f64_scaled(min, max);
+    if (min == max)
+        return min;
+
+    return frequency(
+        Choice { 4, [&]() -> f64 {
+            if (min <= 0.0 && max >= 0.0) {
+                bool negative = boolean();
+                u64 numerator = number_u64();
+                u32 shift = one_of(0U, 1U, 2U, 3U);
+                f64 value = static_cast<f64>(numerator) / static_cast<f64>(1U << shift);
+                if (!negative) {
+                    if (max == 0.0)
+                        return 0.0;
+                    return value <= max ? value : (max * percentage());
+                }
+                f64 neg_bound = -min;
+                if (neg_bound == 0.0)
+                    return 0.0;
+                return value <= neg_bound ? -value : -(neg_bound * percentage());
+            }
+
+            f64 int_low = ceil(min);
+            f64 int_high = floor(max);
+            if (int_low <= int_high && (int_high - int_low) <= 9007199254740992.0) {
+                u64 span = static_cast<u64>(int_high - int_low);
+                if (min > 0.0)
+                    return int_low + static_cast<f64>(number_u64(span));
+                return int_high - static_cast<f64>(number_u64(span));
+            }
+            return number_f64_scaled(min, max);
+        } },
+        Choice { 8, [&]() -> f64 {
+            if (min <= 0.0 && max >= 0.0) {
+                bool negative = boolean();
+                return negative ? (min * percentage()) : (max * percentage());
+            }
+            return number_f64_scaled(min, max);
+        } },
+        Choice { 2, [&]() -> f64 {
+            Vector<f64, 10> edge_cases;
+            auto maybe_add = [&](f64 candidate) {
+                if (candidate >= min && candidate <= max)
+                    edge_cases.append(candidate);
+            };
+            maybe_add(0.0);
+            maybe_add(1.0);
+            maybe_add(-1.0);
+            maybe_add(0.5);
+            maybe_add(-0.5);
+            maybe_add(NumericLimits<f64>::min_normal());
+            maybe_add(-NumericLimits<f64>::min_normal());
+            edge_cases.append(min);
+            edge_cases.append(max);
+            return edge_cases[number_u64(edge_cases.size() - 1)];
+        } });
 }
 
+// A finite double generator across the full f64 range.
+//
+// Prefers simple integers and small dyadic fractions (e.g. 0, 1, 0.5, -1)
+// over arbitrary full-range doubles, then edge cases.
+//
+// Shrinks towards 0.
 inline f64 number_f64()
 {
-    // FIXME: this could be much nicer to the user, at the expense of code complexity
-    // We could follow Hypothesis' lead and remap integers 0..MAXINT to _simple_
-    // floats rather than small floats. Meaning, we would like to prefer integers
-    // over floats with decimal digits, positive numbers over negative numbers etc.
-    // As a result, users would get failures with floats like 0, 1, or 0.5 instead of
-    // ones like 1.175494e-38.
-    // Check the doc comment in Hypothesis: https://github.com/HypothesisWorks/hypothesis/blob/master/hypothesis-python/src/hypothesis/internal/conjecture/floats.py
-
     return number_f64(NumericLimits<f64>::lowest(), NumericLimits<f64>::max());
 }
 
@@ -385,34 +470,40 @@ inline f64 number_f64()
 // Shrinks towards 0.
 inline f64 number_f64(f64 max)
 {
-    // FIXME: after we figure out how to use frequency() with lambdas,
-    // do edge cases and nicely shrinking float generators here
-
-    return number_f64_scaled(NumericLimits<f64>::lowest(), max);
+    return number_f64(NumericLimits<f64>::lowest(), max);
 }
 
-// TODO
+// An unsigned 32-bit integer generator in the range [0, max].
+//
+// Shrinks towards 0.
 inline u32 number_u32(u32 max)
 {
     if (max == 0)
         return 0;
 
     u32 random = Test::randomness_source().draw_value(max, [&]() {
-        // `clamp` to guard against integer overflow
-        u32 exclusive_bound = AK::clamp(max + 1, max, NumericLimits<u32>::max());
-        return AK::get_random_uniform(exclusive_bound);
+        if (max == NumericLimits<u32>::max())
+            return AK::get_random<u32>();
+        return AK::get_random_uniform(max + 1);
     });
     return random;
 }
 
-// TODO
+// An unsigned 32-bit integer generator in the range [min, max].
+//
+// Shrinks towards min.
 inline u32 number_u32(u32 min, u32 max)
 {
     VERIFY(max >= min);
     return number_u32(max - min) + min;
 }
 
-// TODO
+// An unsigned 32-bit integer generator in the full u32 range.
+//
+// Prefers 8bit numbers, then 4bit, 16bit, and 32bit ones, plus edge cases
+// like 0 and NumericLimits::max() for u8/u16/u32.
+//
+// Shrinks towards 0.
 inline u32 number_u32()
 {
     u32 bits = frequency(
@@ -421,7 +512,6 @@ inline u32 number_u32()
         Choice { 8, 8 },
         Choice { 2, 16 },
         Choice { 1, 32 },
-        Choice { 1, 64 },
         Choice { 2, 0 });
 
     // The special cases go last as they can be the most extreme (large) values.
@@ -430,8 +520,8 @@ inline u32 number_u32()
         // Special cases, eg. max integers for u8, u16, u32.
         return one_of(
             0U,
-            NumericLimits<u8>::max(),
-            NumericLimits<u16>::max(),
+            static_cast<u32>(NumericLimits<u8>::max()),
+            static_cast<u32>(NumericLimits<u16>::max()),
             NumericLimits<u32>::max());
     }
 

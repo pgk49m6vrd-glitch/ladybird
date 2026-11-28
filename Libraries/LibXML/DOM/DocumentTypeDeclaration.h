@@ -72,8 +72,7 @@ struct AttributeListDeclaration {
         HashTable<Name> names;
     };
     struct Enumeration {
-        // FIXME: NMToken
-        HashTable<ByteString> tokens;
+        HashTable<NMToken> tokens;
     };
     using Type = Variant<StringType, TokenizedType, NotationType, Enumeration>;
 

@@ -215,3 +215,17 @@ RANDOMIZED_TEST_CASE(number_u32_min_max_bounds)
     GEN(n, Gen::number_u32(3, 6));
     EXPECT(n >= 3 && n <= 6);
 }
+
+RANDOMIZED_TEST_CASE(number_u32_full_range)
+{
+    GEN(n, Gen::number_u32());
+    EXPECT(n <= NumericLimits<u32>::max());
+}
+
+RANDOMIZED_TEST_CASE(frequency_lambdas)
+{
+    GEN(n, Gen::frequency(
+        Gen::Choice { 5, []() -> u64 { return Gen::number_u64(0, 10); } },
+        Gen::Choice { 1, []() -> u64 { return Gen::number_u64(100, 200); } }));
+    EXPECT(n <= 10 || (n >= 100 && n <= 200));
+}

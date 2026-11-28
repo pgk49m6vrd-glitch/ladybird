@@ -7,6 +7,7 @@
 #pragma once
 
 #include <AK/Noncopyable.h>
+#include <AK/WeakPtr.h>
 #include <LibGfx/Palette.h>
 #include <LibSyntax/Document.h>
 #include <LibSyntax/HighlighterClient.h>
@@ -35,8 +36,7 @@ public:
 protected:
     Highlighter() = default;
 
-    // FIXME: This should be WeakPtr somehow
-    HighlighterClient* m_client { nullptr };
+    WeakPtr<HighlighterClient> m_client;
 };
 
 class ProxyHighlighterClient final : public Syntax::HighlighterClient {

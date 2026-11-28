@@ -9,11 +9,12 @@
 
 #include <AK/StringView.h>
 #include <AK/Vector.h>
+#include <AK/Weakable.h>
 #include <LibSyntax/Document.h>
 
 namespace Syntax {
 
-class HighlighterClient {
+class HighlighterClient : public Weakable<HighlighterClient> {
 public:
     virtual ~HighlighterClient() = default;
 

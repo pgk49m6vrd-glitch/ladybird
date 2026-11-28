@@ -143,7 +143,7 @@ private:
     //   SortChunk { chunk_size = 2, start_index = 8 }, // [........XX]
     // ]
     template<typename FN>
-    static Vector<ShrinkCommand> chunk_commands(size_t run_size, AllowSizeOneChunks allow_chunks_size1, FN chunk_to_command)
+    static Vector<ShrinkCommand> chunk_commands(size_t run_size, AllowSizeOneChunks allow_chunks_size1, FN chunk_to_command, size_t required_chunks = 1)
     {
         Vector<u8> sizes = { 8, 4, 3, 2 };
         switch (allow_chunks_size1) {
@@ -156,10 +156,11 @@ private:
 
         Vector<ShrinkCommand> commands;
         for (u8 chunk_size : sizes) {
-            if (chunk_size > run_size)
+            size_t span_size = static_cast<size_t>(chunk_size) * required_chunks;
+            if (span_size > run_size)
                 continue;
 
-            for (size_t i = 0; i < run_size - chunk_size + 1; ++i) {
+            for (size_t i = 0; i < run_size - span_size + 1; ++i) {
                 ShrinkCommand command = chunk_to_command(Chunk { chunk_size, i });
                 commands.append(command);
             }
@@ -218,22 +219,10 @@ private:
     static Vector<ShrinkCommand> swap_chunk_commands(size_t run_size)
     {
         return chunk_commands(
-            // TODO: This is not optimal as the chunks near the end of
-            // the RandomRun will hit OOB.
-            //
-            // This is because SwapChunkWithNeighbour doesn't just
-            // touch the Chunk but also its right neighbour:
-            // [_,_,X,X,X,Y,Y,Y,_]
-            //
-            // If the chunk is too far to the right, it would go OOB:
-            // [_,_,_,_,X,X,X,Y,Y]Y
-            //
-            // For now, this will work though, there will just be a
-            // bit of unnecessary work calling .has_a_chance() on
-            // these chunks that are too far to the right.
             run_size,
             AllowSizeOneChunks::No, // already happens in "redistribute choice"
-            [](Chunk c) { return ShrinkCommand(SwapChunkWithNeighbour { c }); });
+            [](Chunk c) { return ShrinkCommand(SwapChunkWithNeighbour { c }); },
+            2);
     }
 };
 

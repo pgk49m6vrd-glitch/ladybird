@@ -11,12 +11,12 @@ namespace Syntax {
 void Highlighter::attach(HighlighterClient& client)
 {
     VERIFY(!m_client);
-    m_client = &client;
+    m_client = client.make_weak_ptr();
 }
 
 void Highlighter::detach()
 {
-    m_client = nullptr;
+    m_client.clear();
 }
 
 }

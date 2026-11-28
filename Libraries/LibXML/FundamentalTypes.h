@@ -10,7 +10,7 @@
 
 namespace XML {
 
-// FIXME: Maybe extend this to something more sophisticated?
 using Name = ByteString;
+using NMToken = ByteString;
 
 }
