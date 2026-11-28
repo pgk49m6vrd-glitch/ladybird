@@ -409,16 +409,22 @@ ErrorOr<String> replace(String const& haystack, StringView needle, StringView re
     return resulting_builder.to_string();
 }
 
-// TODO: Benchmark against KMP (AK/MemMem.h) and switch over if it's faster for short strings too
 size_t count(StringView str, StringView needle)
 {
     if (needle.is_empty())
         return str.length();
 
+    if (needle.length() > str.length())
+        return 0;
+
     size_t count = 0;
-    for (size_t i = 0; i < str.length() - needle.length() + 1; ++i) {
-        if (str.substring_view(i).starts_with(needle))
-            count++;
+    size_t offset = 0;
+    while (offset + needle.length() <= str.length()) {
+        auto found = str.find(needle, offset);
+        if (!found.has_value())
+            break;
+        ++count;
+        offset = *found + 1;
     }
     return count;
 }

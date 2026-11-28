@@ -150,6 +150,54 @@ template<class Ret, class... Args>
 inline constexpr bool IsFunction<Ret(Args...) const volatile&&> = true;
 template<class Ret, class... Args>
 inline constexpr bool IsFunction<Ret(Args..., ...) const volatile&&> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) const noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) const noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) volatile noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) volatile noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) const volatile noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) const volatile noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) & noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) & noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) const& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) const& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) volatile& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) volatile& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) const volatile& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) const volatile& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) && noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) && noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) const&& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) const&& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) volatile&& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) volatile&& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args...) const volatile&& noexcept> = true;
+template<class Ret, class... Args>
+inline constexpr bool IsFunction<Ret(Args..., ...) const volatile&& noexcept> = true;
 
 template<class>
 inline constexpr bool IsBlockClosure = false;
@@ -447,7 +495,7 @@ using IdentityType = typename __IdentityType<T>::Type;
 template<typename T, typename = void>
 struct __AddReference {
     using LvalueType = T;
-    using TvalueType = T;
+    using RvalueType = T;
 };
 
 template<typename T>
@@ -560,19 +608,33 @@ inline constexpr bool IsSpecializationOf = false;
 template<template<typename...> typename U, typename... Us>
 inline constexpr bool IsSpecializationOf<U<Us...>, U> = true;
 
-template<typename T>
-struct __Decay {
-    typedef RemoveCVReference<T> type;
+template<typename T, typename = void>
+struct __AddPointer {
+    using Type = T;
 };
 template<typename T>
-struct __Decay<T[]> {
-    typedef T* type;
+struct __AddPointer<T, VoidType<RemoveReference<T>*>> {
+    using Type = RemoveReference<T>*;
+};
+template<typename T>
+using AddPointer = typename __AddPointer<T>::Type;
+
+template<typename T>
+struct __DecayHelper {
+    using Type = Conditional<IsFunction<T>, AddPointer<T>, RemoveCV<T>>;
+};
+template<typename T>
+struct __DecayHelper<T[]> {
+    using Type = T*;
 };
 template<typename T, decltype(sizeof(T)) N>
-struct __Decay<T[N]> {
-    typedef T* type;
+struct __DecayHelper<T[N]> {
+    using Type = T*;
 };
-// FIXME: Function decay
+template<typename T>
+struct __Decay {
+    typedef typename __DecayHelper<RemoveReference<T>>::Type type;
+};
 template<typename T>
 using Decay = typename __Decay<T>::type;
 
@@ -662,11 +724,13 @@ namespace AK {
 using AK::Detail::AddConst;
 using AK::Detail::AddConstToReferencedType;
 using AK::Detail::AddLvalueReference;
+using AK::Detail::AddPointer;
 using AK::Detail::AddRvalueReference;
 using AK::Detail::AssertSize;
 using AK::Detail::CommonType;
 using AK::Detail::Conditional;
 using AK::Detail::CopyConst;
+using AK::Detail::Decay;
 using AK::Detail::declval;
 using AK::Detail::DependentFalse;
 using AK::Detail::EquivalentFunctionType;

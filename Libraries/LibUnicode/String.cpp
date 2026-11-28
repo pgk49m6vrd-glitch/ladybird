@@ -8,6 +8,7 @@
 #include <AK/StringBuilder.h>
 #include <LibUnicode/CharacterTypes.h>
 #include <LibUnicode/ICU.h>
+#include <LibUnicode/Segmenter.h>
 
 #include <unicode/bytestream.h>
 #include <unicode/casemap.h>
@@ -186,6 +187,43 @@ ErrorOr<String> String::trim_whitespace(TrimMode mode) const
         return *this;
 
     return substring_from_byte_offset_with_shared_superstring(*start, length - *start);
+}
+
+ErrorOr<String> String::reverse() const
+{
+    auto view = bytes_as_string_view();
+    if (view.length() <= 1)
+        return *this;
+
+    StringBuilder builder { view.length() };
+
+    // Fast path for pure ASCII without CRLF pairs (which form a single grapheme cluster in UAX #29).
+    bool is_simple_ascii = true;
+    for (size_t i = 0; i < view.length(); ++i) {
+        auto ch = static_cast<u8>(view[i]);
+        if (ch >= 0x80 || (ch == '\r' && i + 1 < view.length() && view[i + 1] == '\n')) {
+            is_simple_ascii = false;
+            break;
+        }
+    }
+
+    if (is_simple_ascii) {
+        for (size_t i = view.length(); i-- > 0;)
+            TRY(builder.try_append(view[i]));
+        return builder.to_string_without_validation();
+    }
+
+    auto segmenter = Unicode::Segmenter::create(Unicode::SegmenterGranularity::Grapheme);
+    segmenter->set_segmented_text(*this);
+
+    size_t end = view.length();
+    while (end > 0) {
+        auto start = segmenter->previous_boundary(end).value_or(0);
+        TRY(builder.try_append(view.substring_view(start, end - start)));
+        end = start;
+    }
+
+    return builder.to_string_without_validation();
 }
 
 }

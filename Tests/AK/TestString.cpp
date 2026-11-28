@@ -412,6 +412,9 @@ TEST_CASE(reverse)
     test_reverse("ab cd ef"sv, "fe dc ba"sv);
     test_reverse("😀"sv, "😀"sv);
     test_reverse("ab😀cd"sv, "dc😀ba"sv);
+    test_reverse("e\xCC\x81" "a"sv, "ae\xCC\x81"sv);
+    test_reverse("a\r\nb"sv, "b\r\na"sv);
+    test_reverse("👨‍👩‍👧‍👦!"sv, "!👨‍👩‍👧‍👦"sv);
 }
 
 TEST_CASE(to_lowercase_unconditional_special_casing)

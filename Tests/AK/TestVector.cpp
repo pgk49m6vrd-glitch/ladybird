@@ -728,3 +728,61 @@ TEST_CASE(try_ensure_capacity_normal_growth)
     EXPECT_EQ(v[0], 1u);
     EXPECT_EQ(v[1], 2u);
 }
+
+TEST_CASE(move_assign_different_inline_capacity)
+{
+    struct BoxedInt {
+        AK_ALLOC_WITH_KMALLOC;
+        int value;
+    };
+
+    // Lower inline capacity (outline) -> higher inline capacity (fits inline).
+    {
+        Vector<NonnullOwnPtr<BoxedInt>, 2> source;
+        source.append(make<BoxedInt>(10));
+        source.append(make<BoxedInt>(20));
+        source.append(make<BoxedInt>(30));
+
+        Vector<NonnullOwnPtr<BoxedInt>, 8> target;
+        target = move(source);
+
+        EXPECT(source.is_empty());
+        EXPECT_EQ(target.size(), 3u);
+        EXPECT_EQ(target[0]->value, 10);
+        EXPECT_EQ(target[1]->value, 20);
+        EXPECT_EQ(target[2]->value, 30);
+    }
+
+    // Lower inline capacity (large outline) -> higher inline capacity (steals outline buffer).
+    {
+        Vector<int, 0> source;
+        for (int i = 0; i < 32; ++i)
+            source.append(i);
+        int* original_data = source.data();
+
+        Vector<int, 4> target;
+        target = move(source);
+
+        EXPECT(source.is_empty());
+        EXPECT_EQ(target.size(), 32u);
+        EXPECT_EQ(target.data(), original_data);
+        EXPECT_EQ(target[0], 0);
+        EXPECT_EQ(target[31], 31);
+    }
+
+    // Higher inline capacity (inline) -> lower inline capacity (moves into outline).
+    {
+        Vector<NonnullOwnPtr<BoxedInt>, 8> source;
+        source.append(make<BoxedInt>(1));
+        source.append(make<BoxedInt>(2));
+        source.append(make<BoxedInt>(3));
+
+        Vector<NonnullOwnPtr<BoxedInt>, 0> target(move(source));
+
+        EXPECT(source.is_empty());
+        EXPECT_EQ(target.size(), 3u);
+        EXPECT_EQ(target[0]->value, 1);
+        EXPECT_EQ(target[1]->value, 2);
+        EXPECT_EQ(target[2]->value, 3);
+    }
+}

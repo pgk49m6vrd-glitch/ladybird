@@ -590,7 +590,6 @@ struct Traits<UFixedBigInt<M>> : public DefaultTraits<UFixedBigInt<M>> {
 };
 
 // ===== Formatting =====
-// FIXME: This does not work for size != 2 ** x
 template<Detail::NotBuiltInUFixedInt T>
 struct Formatter<T> : StandardFormatter {
     Formatter() = default;
@@ -601,49 +600,152 @@ struct Formatter<T> : StandardFormatter {
 
     ErrorOr<void> format(FormatBuilder& builder, T const& value)
     {
-        using U = decltype(value.low());
-
         if (m_precision.has_value())
             VERIFY_NOT_REACHED();
 
         if (m_mode == Mode::Pointer) {
-            // these are way to big for a pointer
+            // These are way too big for a pointer.
             VERIFY_NOT_REACHED();
         }
         if (m_mode == Mode::Default)
             m_mode = Mode::Hexadecimal;
 
-        if (!value.high()) {
-            Formatter<U> formatter { *this };
-            return formatter.format(builder, value.low());
-        }
-
         u8 base = 0;
+        bool upper_case = false;
         if (m_mode == Mode::Binary) {
             base = 2;
         } else if (m_mode == Mode::BinaryUppercase) {
             base = 2;
+            upper_case = true;
         } else if (m_mode == Mode::Octal) {
-            TODO();
+            base = 8;
         } else if (m_mode == Mode::Decimal) {
-            TODO();
+            base = 10;
         } else if (m_mode == Mode::Hexadecimal) {
             base = 16;
         } else if (m_mode == Mode::HexadecimalUppercase) {
             base = 16;
+            upper_case = true;
+        } else if (m_mode == Mode::HexDump) {
+            return builder.put_hexdump(value.bytes(), m_width.value_or(32), m_fill);
         } else {
             VERIFY_NOT_REACHED();
         }
-        ssize_t width = m_width.value_or(0);
-        ssize_t lower_length = ceil_div(Detail::assumed_bit_size<U>, (ssize_t)base);
-        Formatter<U> formatter { *this };
-        formatter.m_width = max(width - lower_length, (ssize_t)0);
-        TRY(formatter.format(builder, value.high()));
-        TRY(builder.put_literal("'"sv));
-        formatter.m_zero_pad = true;
-        formatter.m_alternative_form = false;
-        formatter.m_width = lower_length;
-        TRY(formatter.format(builder, value.low()));
+
+        constexpr char const* lowercase_lookup = "0123456789abcdef";
+        constexpr char const* uppercase_lookup = "0123456789ABCDEF";
+        char const* lookup = upper_case ? uppercase_lookup : lowercase_lookup;
+
+        T remaining = value;
+        auto words = remaining.span();
+        size_t active_words = words.size();
+        while (active_words > 0 && words[active_words - 1] == 0)
+            --active_words;
+
+        StringBuilder reversed_digits;
+        if (active_words == 0) {
+            TRY(reversed_digits.try_append('0'));
+        } else {
+            size_t digit_count = 0;
+            while (active_words > 0) {
+                u64 rem = 0;
+                for (size_t i = active_words; i-- > 0;) {
+                    if constexpr (Detail::native_word_size == 64) {
+                        u64 hi = (rem << 32) | static_cast<u64>(words[i] >> 32);
+                        u64 q_hi = hi / base;
+                        rem = hi % base;
+
+                        u64 lo = (rem << 32) | static_cast<u64>(words[i] & 0xFFFFFFFFULL);
+                        u64 q_lo = lo / base;
+                        rem = lo % base;
+
+                        words[i] = (q_hi << 32) | q_lo;
+                    } else {
+                        u64 cur = (rem << 32) | static_cast<u64>(words[i]);
+                        words[i] = static_cast<Detail::NativeWord>(cur / base);
+                        rem = cur % base;
+                    }
+                }
+                while (active_words > 0 && words[active_words - 1] == 0)
+                    --active_words;
+
+                TRY(reversed_digits.try_append(lookup[rem]));
+                ++digit_count;
+                if (m_use_separator && active_words > 0 && digit_count % 3 == 0)
+                    TRY(reversed_digits.try_append(','));
+            }
+        }
+
+        auto reversed_view = reversed_digits.string_view();
+        StringBuilder digits;
+        for (size_t i = reversed_view.length(); i-- > 0;)
+            TRY(digits.try_append(reversed_view[i]));
+
+        auto align = m_align;
+        if (align == FormatBuilder::Align::Default)
+            align = FormatBuilder::Align::Right;
+
+        size_t used_by_digits = digits.length();
+        size_t used_by_prefix = 0;
+        if (!(align == FormatBuilder::Align::Right && m_zero_pad)) {
+            if (m_sign_mode != FormatBuilder::SignMode::OnlyIfNeeded)
+                used_by_prefix += 1;
+
+            if (m_alternative_form) {
+                if (base == 8)
+                    used_by_prefix += 1;
+                else if (base == 16 || base == 2)
+                    used_by_prefix += 2;
+            }
+        }
+
+        size_t min_width = m_width.value_or(0);
+        size_t used_by_field = used_by_prefix + used_by_digits;
+        size_t used_by_padding = max(used_by_field, min_width) - used_by_field;
+
+        auto put_raw = [&](StringView text) -> ErrorOr<void> {
+            return builder.put_string(text, FormatBuilder::Align::Left, 0, NumericLimits<size_t>::max(), ' ');
+        };
+
+        auto put_prefix = [&]() -> ErrorOr<void> {
+            if (m_sign_mode == FormatBuilder::SignMode::Always)
+                TRY(put_raw("+"sv));
+            else if (m_sign_mode == FormatBuilder::SignMode::Reserved)
+                TRY(put_raw(" "sv));
+
+            if (m_alternative_form) {
+                if (base == 2)
+                    TRY(put_raw(upper_case ? "0B"sv : "0b"sv));
+                else if (base == 8)
+                    TRY(put_raw("0"sv));
+                else if (base == 16)
+                    TRY(put_raw(upper_case ? "0X"sv : "0x"sv));
+            }
+            return {};
+        };
+
+        if (align == FormatBuilder::Align::Left) {
+            TRY(put_prefix());
+            TRY(put_raw(digits.string_view()));
+            TRY(builder.put_padding(m_fill, used_by_padding));
+        } else if (align == FormatBuilder::Align::Center) {
+            size_t left_padding = used_by_padding / 2;
+            size_t right_padding = used_by_padding - left_padding;
+            TRY(builder.put_padding(m_fill, left_padding));
+            TRY(put_prefix());
+            TRY(put_raw(digits.string_view()));
+            TRY(builder.put_padding(m_fill, right_padding));
+        } else if (align == FormatBuilder::Align::Right) {
+            if (m_zero_pad) {
+                TRY(put_prefix());
+                TRY(builder.put_padding('0', used_by_padding));
+                TRY(put_raw(digits.string_view()));
+            } else {
+                TRY(builder.put_padding(m_fill, used_by_padding));
+                TRY(put_prefix());
+                TRY(put_raw(digits.string_view()));
+            }
+        }
         return {};
     }
 };

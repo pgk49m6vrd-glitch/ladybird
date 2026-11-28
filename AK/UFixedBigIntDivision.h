@@ -8,6 +8,7 @@
 
 #include <AK/Diagnostics.h>
 #include <AK/UFixedBigInt.h>
+#include <signal.h>
 
 namespace AK::Detail {
 
@@ -26,8 +27,12 @@ constexpr void div_mod_internal(
     while (dividend_len > 0 && !operand1[dividend_len - 1])
         --dividend_len;
 
-    // FIXME: Should raise SIGFPE instead
-    VERIFY(divisor_len); // VERIFY(divisor != 0)
+    if (divisor_len == 0) {
+        if !consteval {
+            raise(SIGFPE);
+        }
+        VERIFY_NOT_REACHED();
+    }
 
     // Fast paths
     if (divisor_len == 1 && operand2[0] == 1) { // divisor == 1

@@ -84,4 +84,14 @@ Utf16String Utf16String::to_fullwidth() const
     return Unicode::icu_string_to_utf16_string(icu_string);
 }
 
+bool Utf16View::equals_ignoring_case(Utf16View const& other) const
+{
+    if (has_ascii_storage() && other.has_ascii_storage())
+        return equals_ignoring_ascii_case(other);
+
+    auto lhs = Unicode::icu_string(*this);
+    auto rhs = Unicode::icu_string(other);
+    return lhs.caseCompare(rhs, U_FOLD_CASE_DEFAULT) == 0;
+}
+
 }

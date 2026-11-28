@@ -5,6 +5,7 @@
  */
 
 #include <AK/Assertions.h>
+#include <AK/BitCast.h>
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/CharacterTypes.h>
@@ -608,6 +609,231 @@ template ErrorOr<void> FormatBuilder::put_floating_point<float>(float, u8, bool,
 template ErrorOr<void> FormatBuilder::put_floating_point<double>(double, u8, bool, bool, Align, size_t, Optional<size_t>, char, SignMode, RealNumberDisplayMode);
 template ErrorOr<void> FormatBuilder::put_floating_point<long double>(long double, u8, bool, bool, Align, size_t, Optional<size_t>, char, SignMode, RealNumberDisplayMode);
 
+namespace {
+
+struct Binary16Uint128 {
+    u64 lo { 0 };
+    u64 hi { 0 };
+
+    constexpr bool operator==(Binary16Uint128 const&) const = default;
+    constexpr auto operator<=>(Binary16Uint128 const& other) const
+    {
+        if (hi != other.hi)
+            return hi <=> other.hi;
+        return lo <=> other.lo;
+    }
+
+    constexpr Binary16Uint128 operator+(u64 rhs) const
+    {
+        u64 new_lo = lo + rhs;
+        u64 carry = new_lo < lo ? 1 : 0;
+        return { new_lo, hi + carry };
+    }
+
+    constexpr Binary16Uint128 operator-(u64 rhs) const
+    {
+        u64 borrow = lo < rhs ? 1 : 0;
+        return { lo - rhs, hi - borrow };
+    }
+
+    constexpr Binary16Uint128 mul_small(u64 rhs) const
+    {
+        u64 lo_lo = (lo & 0xFFFFFFFFULL) * rhs;
+        u64 lo_hi = (lo >> 32) * rhs + (lo_lo >> 32);
+        u64 new_lo = (lo_hi << 32) | (lo_lo & 0xFFFFFFFFULL);
+        u64 new_hi = hi * rhs + (lo_hi >> 32);
+        return { new_lo, new_hi };
+    }
+
+    constexpr u64 div_mod_10(Binary16Uint128& quotient) const
+    {
+        u64 q_hi = hi / 10;
+        u64 rem = hi % 10;
+
+        u64 lo_hi = (rem << 32) | (lo >> 32);
+        u64 q_lo_hi = lo_hi / 10;
+        rem = lo_hi % 10;
+
+        u64 lo_lo = (rem << 32) | (lo & 0xFFFFFFFFULL);
+        u64 q_lo_lo = lo_lo / 10;
+        rem = lo_lo % 10;
+
+        quotient = { (q_lo_hi << 32) | q_lo_lo, q_hi };
+        return rem;
+    }
+};
+
+struct ShortestDecimal {
+    u64 significand;
+    int exponent;
+};
+
+static ShortestDecimal binary16_shortest_decimal(f16 positive_finite_value)
+{
+    u16 bits = bit_cast<u16>(positive_finite_value);
+    int exp_bits = (bits >> 10) & 0x1F;
+    u32 mant = bits & 0x3FF;
+
+    u64 m = exp_bits == 0 ? mant : (1024u + mant);
+    int e2 = exp_bits == 0 ? -24 : (exp_bits - 25);
+    bool accept_bounds = (m % 2) == 0;
+
+    u64 m_low = 0;
+    u64 m_center = 0;
+    u64 m_high = 0;
+    int shift = 0;
+    if (mant == 0 && exp_bits > 1) {
+        m_low = 4 * m - 1;
+        m_center = 4 * m;
+        m_high = 4 * m + 2;
+        shift = e2 - 2;
+    } else {
+        m_low = 2 * m - 1;
+        m_center = 2 * m;
+        m_high = 2 * m + 1;
+        shift = e2 - 1;
+    }
+
+    Binary16Uint128 low {};
+    Binary16Uint128 center {};
+    Binary16Uint128 high {};
+    int decimal_exp = 0;
+
+    if (shift >= 0) {
+        low = { m_low << shift, 0 };
+        center = { m_center << shift, 0 };
+        high = { m_high << shift, 0 };
+    } else {
+        int k = -shift;
+        decimal_exp = -k;
+        low = { m_low, 0 };
+        center = { m_center, 0 };
+        high = { m_high, 0 };
+        for (int i = 0; i < k; ++i) {
+            low = low.mul_small(5);
+            center = center.mul_small(5);
+            high = high.mul_small(5);
+        }
+    }
+
+    Binary16Uint128 low_inclusive = accept_bounds ? low : (low + 1);
+    Binary16Uint128 high_inclusive = accept_bounds ? high : (high - 1);
+
+    u64 last_removed_digit = 0;
+    bool any_nonzero_removed_below_last = false;
+    int stripped_digits = 0;
+
+    while (true) {
+        Binary16Uint128 low_minus_one_div_10 {};
+        (low_inclusive - 1).div_mod_10(low_minus_one_div_10);
+        Binary16Uint128 low_next = low_minus_one_div_10 + 1;
+
+        Binary16Uint128 high_next {};
+        high_inclusive.div_mod_10(high_next);
+
+        if (low_next > high_next)
+            break;
+
+        if (stripped_digits > 0 && last_removed_digit != 0)
+            any_nonzero_removed_below_last = true;
+
+        last_removed_digit = center.div_mod_10(center);
+        low_inclusive = low_next;
+        high_inclusive = high_next;
+        ++decimal_exp;
+        ++stripped_digits;
+    }
+
+    u64 d = center.lo;
+    if (stripped_digits > 0) {
+        bool round_up = last_removed_digit > 5
+            || (last_removed_digit == 5 && (any_nonzero_removed_below_last || (d & 1) != 0));
+        if (round_up)
+            ++d;
+        if (d < low_inclusive.lo)
+            d = low_inclusive.lo;
+        else if (d > high_inclusive.lo)
+            d = high_inclusive.lo;
+    }
+
+    return { d, decimal_exp };
+}
+
+} // namespace
+
+ErrorOr<void> FormatBuilder::put_f16(
+    f16 value,
+    u8 base,
+    bool upper_case,
+    bool use_separator,
+    Align align,
+    size_t min_width,
+    Optional<size_t> precision,
+    char fill,
+    SignMode sign_mode,
+    RealNumberDisplayMode display_mode)
+{
+    double as_double = static_cast<double>(value);
+    if (!isfinite(as_double) || as_double == 0.0 || base == 16 || display_mode == RealNumberDisplayMode::FixedPoint || precision.has_value())
+        return put_floating_point<double>(as_double, base, upper_case, use_separator, align, min_width, precision, fill, sign_mode, display_mode);
+
+    StringBuilder builder;
+    if (as_double < 0)
+        TRY(builder.try_append('-'));
+    else if (sign_mode == SignMode::Always)
+        TRY(builder.try_append('+'));
+    else if (sign_mode == SignMode::Reserved)
+        TRY(builder.try_append(' '));
+
+    f16 magnitude = as_double < 0 ? static_cast<f16>(-as_double) : value;
+    auto [significand, decimal_exp] = binary16_shortest_decimal(magnitude);
+
+    Array<u8, 128> digits_buffer;
+    size_t digits_length = convert_unsigned_to_string(significand, digits_buffer, 10, false, false);
+    StringView digits { reinterpret_cast<char const*>(digits_buffer.data()), digits_length };
+
+    auto const first_digit = builder.length();
+    int scientific_exponent = decimal_exp + static_cast<int>(digits_length) - 1;
+
+    if (scientific_exponent < -6 || scientific_exponent > 20) {
+        TRY(builder.try_append(digits[0]));
+        if (digits_length > 1) {
+            TRY(builder.try_append('.'));
+            TRY(builder.try_append(digits.substring_view(1)));
+        }
+        TRY(builder.try_append('e'));
+        FormatBuilder exponent_builder { builder };
+        TRY(exponent_builder.put_i64(scientific_exponent, 10, false, false, false, false, Align::Right, 0, ' ', SignMode::Always));
+    } else {
+        int point = scientific_exponent + 1;
+        if (point <= 0) {
+            TRY(builder.try_append("0."sv));
+            TRY(builder.try_append_repeated('0', static_cast<size_t>(-point)));
+            TRY(builder.try_append(digits));
+        } else if (static_cast<size_t>(point) >= digits_length) {
+            TRY(builder.try_append(digits));
+            TRY(builder.try_append_repeated('0', static_cast<size_t>(point) - digits_length));
+        } else {
+            TRY(builder.try_append(digits.substring_view(0, static_cast<size_t>(point))));
+            TRY(builder.try_append('.'));
+            TRY(builder.try_append(digits.substring_view(static_cast<size_t>(point))));
+        }
+    }
+
+    if (!upper_case && !use_separator)
+        return put_string(builder.string_view(), align, min_width, NumericLimits<size_t>::max(), fill);
+
+    StringBuilder decorated_builder;
+    auto text = builder.string_view();
+    auto integral_end = text.find('.').value_or(text.find('e').value_or(text.length()));
+    for (size_t i = 0; i < text.length(); ++i) {
+        if (use_separator && i > first_digit && i < integral_end && (integral_end - i) % 3 == 0)
+            TRY(decorated_builder.try_append(','));
+        TRY(decorated_builder.try_append(upper_case ? to_ascii_uppercase(text[i]) : text[i]));
+    }
+    return put_string(decorated_builder.string_view(), align, min_width, NumericLimits<size_t>::max(), fill);
+}
+
 ErrorOr<void> FormatBuilder::put_hexdump(ReadonlyBytes bytes, size_t width, char fill)
 {
     auto put_char_view = [&](auto i) -> ErrorOr<void> {
@@ -765,18 +991,24 @@ template<Integral T>
 ErrorOr<void> Formatter<T>::format(FormatBuilder& builder, T value)
 {
     if (m_mode == Mode::Character) {
-        // FIXME: We just support ASCII for now, in the future maybe unicode?
-        //        VERIFY(value >= 0 && value <= 127);
-
         m_mode = Mode::String;
 
         Formatter<StringView> formatter { *this };
 
-        // convert value to single byte, important for big-endian because the LSB is the last byte.
-        VERIFY(value >= 0 && value <= 127);
-        char const c = (value & 0x7f);
+        if constexpr (IsSigned<T>)
+            VERIFY(value >= 0);
 
-        return formatter.format(builder, StringView { &c, 1 });
+        u64 code_point = static_cast<u64>(value);
+        VERIFY(code_point <= 0x10FFFF);
+
+        if (code_point <= 0x7F) {
+            char const c = static_cast<char>(code_point);
+            return formatter.format(builder, StringView { &c, 1 });
+        }
+
+        StringBuilder utf8_code_point;
+        TRY(utf8_code_point.try_append_code_point(static_cast<u32>(code_point)));
+        return formatter.format(builder, utf8_code_point.string_view());
     }
 
     if (m_precision.has_value())
@@ -882,7 +1114,7 @@ ErrorOr<void> Formatter<bool>::format(FormatBuilder& builder, bool value)
     }
 }
 
-template<OneOf<float, double, long double> T>
+template<OneOf<f16, float, double, long double> T>
 static ErrorOr<void> format_floating_point(FormatBuilder& builder, StandardFormatter const& formatter, T value)
 {
     u8 base = 0;
@@ -905,7 +1137,10 @@ static ErrorOr<void> format_floating_point(FormatBuilder& builder, StandardForma
     if constexpr (IsSame<T, long double>)
         precision = precision.value_or(6);
 
-    return builder.put_floating_point(value, base, upper_case, formatter.m_use_separator, formatter.m_align, formatter.m_width.value_or(0), precision, formatter.m_fill, formatter.m_sign_mode, display_mode);
+    if constexpr (IsSame<T, f16>)
+        return builder.put_f16(value, base, upper_case, formatter.m_use_separator, formatter.m_align, formatter.m_width.value_or(0), precision, formatter.m_fill, formatter.m_sign_mode, display_mode);
+    else
+        return builder.put_floating_point(value, base, upper_case, formatter.m_use_separator, formatter.m_align, formatter.m_width.value_or(0), precision, formatter.m_fill, formatter.m_sign_mode, display_mode);
 }
 
 ErrorOr<void> Formatter<long double>::format(FormatBuilder& builder, long double value)
@@ -915,9 +1150,7 @@ ErrorOr<void> Formatter<long double>::format(FormatBuilder& builder, long double
 
 ErrorOr<void> Formatter<f16>::format(FormatBuilder& builder, f16 value)
 {
-    // FIXME: Create a proper put_f16() implementation
-    Formatter<double> formatter { *this };
-    return TRY(formatter.format(builder, static_cast<double>(value)));
+    return format_floating_point(builder, *this, value);
 }
 
 ErrorOr<void> Formatter<double>::format(FormatBuilder& builder, double value)

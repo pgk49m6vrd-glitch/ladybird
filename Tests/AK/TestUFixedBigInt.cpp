@@ -197,3 +197,36 @@ TEST_CASE(endian_swap)
     static_assert(!AK::HostIsLittleEndian || bit_cast<u128>(LittleEndian { a }) == a);
     static_assert(AK::HostIsLittleEndian || bit_cast<u128>(BigEndian { a }) == a);
 }
+
+TEST_CASE(formatting)
+{
+    EXPECT_EQ(ByteString::formatted("{}", u128 { 0 }), "0");
+    EXPECT_EQ(ByteString::formatted("{:d}", u128 { 0 }), "0");
+    EXPECT_EQ(ByteString::formatted("{:o}", u128 { 0 }), "0");
+    EXPECT_EQ(ByteString::formatted("{:b}", u128 { 0 }), "0");
+
+    u128 max_128 = NumericLimits<u128>::max();
+    EXPECT_EQ(ByteString::formatted("{}", max_128), "ffffffffffffffffffffffffffffffff");
+    EXPECT_EQ(ByteString::formatted("{:X}", max_128), "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+    EXPECT_EQ(ByteString::formatted("{:#x}", max_128), "0xffffffffffffffffffffffffffffffff");
+    EXPECT_EQ(ByteString::formatted("{:d}", max_128), "340282366920938463463374607431768211455");
+    EXPECT_EQ(ByteString::formatted("{:'d}", max_128), "340,282,366,920,938,463,463,374,607,431,768,211,455");
+    EXPECT_EQ(ByteString::formatted("{:o}", max_128), "3777777777777777777777777777777777777777777");
+    EXPECT_EQ(ByteString::formatted("{:#o}", max_128), "03777777777777777777777777777777777777777777");
+    EXPECT_EQ(ByteString::formatted("{:b}", u128 { 0x1234ULL }), "1001000110100");
+    EXPECT_EQ(ByteString::formatted("{:#B}", u128 { 0x5ULL }), "0B101");
+
+    u128 two_words { 0x1ULL, 0x2ULL };
+    EXPECT_EQ(ByteString::formatted("{:x}", two_words), "20000000000000001");
+    EXPECT_EQ(ByteString::formatted("{:020x}", two_words), "00020000000000000001");
+    EXPECT_EQ(ByteString::formatted("{:*<20x}", two_words), "20000000000000001***");
+    EXPECT_EQ(ByteString::formatted("{:+d}", u128 { 42u }), "+42");
+
+    // Non-power-of-two bit widths (u384, u768)
+    u384 val_384 = (u384 { 1u } << 256u) + u384 { 0xabcu };
+    EXPECT_EQ(ByteString::formatted("{:x}", val_384), "10000000000000000000000000000000000000000000000000000000000000abc");
+    EXPECT_EQ(ByteString::formatted("{:d}", u384 { 1u } << 128u), "340282366920938463463374607431768211456");
+
+    u768 val_768 = (u768 { 1u } << 512u) + u768 { 7u };
+    EXPECT_EQ(ByteString::formatted("{:o}", val_768), "400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007");
+}

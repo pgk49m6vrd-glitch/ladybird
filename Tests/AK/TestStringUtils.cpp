@@ -247,3 +247,14 @@ TEST_CASE(to_titlecase)
     EXPECT_EQ(AK::StringUtils::to_titlecase("\xc3\xa7"sv), "\xc3\xa7"sv);         // U+00E7 LATIN SMALL LETTER C WITH CEDILLA
     EXPECT_EQ(AK::StringUtils::to_titlecase("\xe1\x80\x80"sv), "\xe1\x80\x80"sv); // U+1000 MYANMAR LETTER KA
 }
+
+TEST_CASE(count)
+{
+    EXPECT_EQ(AK::StringUtils::count("hello"sv, ""sv), 5u);
+    EXPECT_EQ(AK::StringUtils::count(""sv, "abc"sv), 0u);
+    EXPECT_EQ(AK::StringUtils::count("ab"sv, "abcdef"sv), 0u);
+    EXPECT_EQ(AK::StringUtils::count("aaa"sv, "aa"sv), 2u);
+    EXPECT_EQ(AK::StringUtils::count("ababa"sv, "aba"sv), 2u);
+    EXPECT_EQ(AK::StringUtils::count("hello world hello"sv, "hello"sv), 2u);
+    EXPECT_EQ(AK::StringUtils::count("hello world"sv, "xyz"sv), 0u);
+}

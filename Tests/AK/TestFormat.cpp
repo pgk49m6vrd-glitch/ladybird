@@ -7,6 +7,7 @@
 #include <LibTest/TestCase.h>
 
 #include <AK/Array.h>
+#include <AK/BitCast.h>
 #include <AK/ByteString.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
@@ -620,4 +621,44 @@ TEST_CASE(format_duration)
 
     EXPECT_EQ(ByteString::formatted("{:#}", AK::Duration::from_milliseconds(12'054)), "12.054s");
     EXPECT_EQ(ByteString::formatted("{:^#8}", AK::Duration::from_milliseconds(1'512)), " 1.512s ");
+}
+
+TEST_CASE(cast_integer_to_unicode_character)
+{
+    EXPECT_EQ(ByteString::formatted("{:c}", 0x00E9u), "\xC3\xA9");
+    EXPECT_EQ(ByteString::formatted("{:c}", 0x1F41Eu), "\xF0\x9F\x90\x9E");
+    EXPECT_EQ(ByteString::formatted("{:c}", static_cast<i32>(0x03A9)), "\xCE\xA9");
+}
+
+TEST_CASE(format_f16)
+{
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(0.0)), "0");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(-0.0)), "0");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(0.1)), "0.1");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(-0.1)), "-0.1");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(0.3)), "0.3");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(1.5)), "1.5");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(1024.0)), "1024");
+    EXPECT_EQ(ByteString::formatted("{:'}", static_cast<f16>(1024.0)), "1,024");
+    EXPECT_EQ(ByteString::formatted("{:+.2f}", static_cast<f16>(1.5)), "+1.50");
+    EXPECT_EQ(ByteString::formatted("{}", AK::NumericLimits<f16>::min_denormal()), "6e-8");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(__builtin_huge_val())), "inf");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(-__builtin_huge_val())), "-inf");
+    EXPECT_EQ(ByteString::formatted("{}", static_cast<f16>(__builtin_nan(""))), "nan");
+
+    // Exhaustively verify every finite f16 bit pattern round-trips cleanly.
+    for (u32 bits = 0; bits <= 0xFFFFu; ++bits) {
+        u16 raw = static_cast<u16>(bits);
+        if ((raw & 0x7C00u) == 0x7C00u)
+            continue;
+        f16 value = bit_cast<f16>(raw);
+        auto formatted = ByteString::formatted("{}", value);
+        auto parsed = formatted.view().to_number<double>();
+        EXPECT(parsed.has_value());
+        f16 round_tripped = static_cast<f16>(*parsed);
+        if (value == static_cast<f16>(0.0))
+            EXPECT_EQ(round_tripped, static_cast<f16>(0.0));
+        else
+            EXPECT_EQ(bit_cast<u16>(round_tripped), raw);
+    }
 }

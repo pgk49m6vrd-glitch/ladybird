@@ -278,25 +278,6 @@ ErrorOr<String> String::replace(StringView needle, StringView replacement, Repla
     return StringUtils::replace(*this, needle, replacement, replace_mode);
 }
 
-ErrorOr<String> String::reverse() const
-{
-    // FIXME: This handles multi-byte code points, but not e.g. grapheme clusters.
-    // FIXME: We could avoid allocating a temporary vector if Utf8View supports reverse iteration.
-    auto code_point_length = code_points().length();
-
-    Vector<u32> code_points;
-    TRY(code_points.try_ensure_capacity(code_point_length));
-
-    for (auto code_point : this->code_points())
-        code_points.unchecked_append(code_point);
-
-    StringBuilder builder(code_point_length * sizeof(u32));
-    while (!code_points.is_empty())
-        TRY(builder.try_append_code_point(code_points.take_last()));
-
-    return builder.to_string();
-}
-
 ErrorOr<String> String::trim(Utf8View const& code_points_to_trim, TrimMode mode) const
 {
     auto trimmed = code_points().trim(code_points_to_trim, mode);

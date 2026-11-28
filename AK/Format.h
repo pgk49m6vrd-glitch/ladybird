@@ -177,7 +177,7 @@ struct TypeErasedParameter {
                 return static_cast<size_t>(value);
             }
 
-            TODO();
+            VERIFY_NOT_REACHED();
         });
     }
 
@@ -266,6 +266,18 @@ public:
     template<OneOf<float, double, long double> T>
     ErrorOr<void> put_floating_point(
         T value,
+        u8 base = 10,
+        bool upper_case = false,
+        bool use_separator = false,
+        Align align = Align::Right,
+        size_t min_width = 0,
+        Optional<size_t> precision = {},
+        char fill = ' ',
+        SignMode sign_mode = SignMode::OnlyIfNeeded,
+        RealNumberDisplayMode = RealNumberDisplayMode::Default);
+
+    ErrorOr<void> put_f16(
+        f16 value,
         u8 base = 10,
         bool upper_case = false,
         bool use_separator = false,

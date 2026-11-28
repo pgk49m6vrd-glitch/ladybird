@@ -58,6 +58,10 @@ struct VectorMetadata<true, StorageType> {
 template<typename T, size_t inline_capacity, FastLastAccess requested_fast_last_access>
 requires(!IsRvalueReference<T>) class Vector {
 private:
+    template<typename OtherT, size_t, FastLastAccess>
+    requires(!IsRvalueReference<OtherT>)
+    friend class Vector;
+
     static constexpr bool contains_reference = IsLvalueReference<T>;
     using StorageType = Conditional<contains_reference, RawPtr<RemoveReference<T>>, T>;
 
@@ -133,6 +137,12 @@ public:
         m_size = other.size();
         if (m_capacity > 0)
             update_metadata();
+    }
+
+    template<size_t other_inline_capacity, FastLastAccess other_requested_fast_last_access>
+    Vector(Vector<T, other_inline_capacity, other_requested_fast_last_access>&& other)
+    {
+        *this = move(other);
     }
 
     ~Vector()
@@ -433,7 +443,6 @@ public:
         MUST(try_prepend(values, count));
     }
 
-    // FIXME: What about assigning from a vector with lower inline capacity?
     Vector& operator=(Vector&& other)
     {
         if (this != &other) {
@@ -453,6 +462,32 @@ public:
             other.m_metadata = {};
             other.m_size = 0;
             other.reset_capacity();
+        }
+        return *this;
+    }
+
+    template<size_t other_inline_capacity, FastLastAccess other_requested_fast_last_access>
+    Vector& operator=(Vector<T, other_inline_capacity, other_requested_fast_last_access>&& other)
+    {
+        clear();
+        if (other.m_metadata.outline_buffer && other.m_capacity >= inline_capacity) {
+            m_size = other.m_size;
+            m_capacity = other.m_capacity;
+            m_metadata.outline_buffer = other.m_metadata.outline_buffer;
+            if (m_capacity > 0)
+                update_metadata();
+            other.m_metadata = {};
+            other.m_size = 0;
+            other.reset_capacity();
+        } else {
+            ensure_capacity(other.size());
+            TypedTransfer<StorageType>::move(data(), other.data(), other.size());
+            TypedTransfer<StorageType>::delete_(other.data(), other.size());
+            m_size = other.size();
+            if (m_capacity > 0)
+                update_metadata();
+            other.m_size = 0;
+            other.clear();
         }
         return *this;
     }

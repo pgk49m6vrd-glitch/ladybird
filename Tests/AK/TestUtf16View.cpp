@@ -551,6 +551,18 @@ TEST_CASE(equals_ignoring_case)
     string1 = Utf16String::from_utf8(""sv);
     string2 = Utf16String::from_utf8("FooBar"sv);
     EXPECT(!Utf16View { string1 }.equals_ignoring_case(Utf16View { string2 }));
+
+    string1 = Utf16String::from_utf8("straße"sv);
+    string2 = Utf16String::from_utf8("STRASSE"sv);
+    EXPECT(Utf16View { string1 }.equals_ignoring_case(Utf16View { string2 }));
+
+    string1 = Utf16String::from_utf8("über"sv);
+    string2 = Utf16String::from_utf8("ÜBER"sv);
+    EXPECT(Utf16View { string1 }.equals_ignoring_case(Utf16View { string2 }));
+
+    string1 = Utf16String::from_utf8("Ωmega"sv);
+    string2 = Utf16String::from_utf8("ωMEGA"sv);
+    EXPECT(Utf16View { string1 }.equals_ignoring_case(Utf16View { string2 }));
 }
 
 TEST_CASE(code_unit_offset_of)

@@ -340,11 +340,7 @@ public:
         return result;
     }
 
-    [[nodiscard]] constexpr bool equals_ignoring_case(Utf16View const& other) const
-    {
-        // FIXME: Handle non-ASCII case insensitive comparisons.
-        return equals_ignoring_ascii_case(other);
-    }
+    [[nodiscard]] bool equals_ignoring_case(Utf16View const& other) const;
 
     [[nodiscard]] constexpr bool equals_ignoring_ascii_case(Utf16View const& other) const
     {
@@ -584,7 +580,7 @@ public:
         return {};
     }
 
-    constexpr Optional<size_t> find_code_unit_offset_ignoring_case(Utf16View const& needle, size_t start_offset = 0) const
+    Optional<size_t> find_code_unit_offset_ignoring_case(Utf16View const& needle, size_t start_offset = 0) const
     {
         Checked maximum_offset { start_offset };
         maximum_offset += needle.length_in_code_units();

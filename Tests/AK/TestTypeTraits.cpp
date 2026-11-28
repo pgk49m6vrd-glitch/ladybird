@@ -288,3 +288,29 @@ TEST_CASE(CommonType)
     using TCommon3 = CommonType<Bar, Foo, Bar>;
     EXPECT_VARIADIC_TRAIT_TRUE(IsSame, TCommon3, Foo);
 }
+
+TEST_CASE(Decay)
+{
+    STATIC_EXPECT_EQ(Decay<int>, int);
+    STATIC_EXPECT_EQ(Decay<int const>, int);
+    STATIC_EXPECT_EQ(Decay<int&>, int);
+    STATIC_EXPECT_EQ(Decay<int const&>, int);
+    STATIC_EXPECT_EQ(Decay<int&&>, int);
+    STATIC_EXPECT_EQ(Decay<int volatile&&>, int);
+
+    STATIC_EXPECT_EQ(Decay<int[4]>, int*);
+    STATIC_EXPECT_EQ(Decay<int const[4]>, int const*);
+    STATIC_EXPECT_EQ(Decay<int(&)[4]>, int*);
+    STATIC_EXPECT_EQ(Decay<int const(&)[4]>, int const*);
+    STATIC_EXPECT_EQ(Decay<int[]>, int*);
+    STATIC_EXPECT_EQ(Decay<int(&)[]>, int*);
+
+    STATIC_EXPECT_EQ(Decay<void()>, void (*)());
+    STATIC_EXPECT_EQ(Decay<int(double, char)>, int (*)(double, char));
+    STATIC_EXPECT_EQ(Decay<int (&)(double, char)>, int (*)(double, char));
+    STATIC_EXPECT_EQ(Decay<int (&&)(double, char)>, int (*)(double, char));
+    STATIC_EXPECT_EQ(Decay<int(int, ...)>, int (*)(int, ...));
+    STATIC_EXPECT_EQ(Decay<void(int) noexcept>, void (*)(int) noexcept);
+    STATIC_EXPECT_EQ(Decay<void (&)(int) noexcept>, void (*)(int) noexcept);
+    STATIC_EXPECT_EQ(Decay<void() const>, void() const);
+}

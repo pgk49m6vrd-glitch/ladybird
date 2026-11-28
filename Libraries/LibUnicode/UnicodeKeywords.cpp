@@ -23,17 +23,43 @@ Vector<Utf16String> available_keyword_values(Utf16View locale, Utf16View key)
 {
     if (key == "ca"sv)
         return available_calendars(locale);
+    if (key == "cf"sv) {
+        return {
+            Utf16String::from_ascii_without_validation("standard"sv.bytes()),
+            Utf16String::from_ascii_without_validation("account"sv.bytes()),
+        };
+    }
     if (key == "co"sv)
         return available_collations(locale);
+    if (key == "cu"sv)
+        return available_currencies();
+    if (key == "fw"sv) {
+        return {
+            Utf16String::from_ascii_without_validation("mon"sv.bytes()),
+            Utf16String::from_ascii_without_validation("tue"sv.bytes()),
+            Utf16String::from_ascii_without_validation("wed"sv.bytes()),
+            Utf16String::from_ascii_without_validation("thu"sv.bytes()),
+            Utf16String::from_ascii_without_validation("fri"sv.bytes()),
+            Utf16String::from_ascii_without_validation("sat"sv.bytes()),
+            Utf16String::from_ascii_without_validation("sun"sv.bytes()),
+        };
+    }
     if (key == "hc"sv)
         return available_hour_cycles(locale);
     if (key == "kf"sv)
         return available_collation_case_orderings();
     if (key == "kn"sv)
         return available_collation_numeric_orderings();
+    if (key == "ms"sv) {
+        return {
+            Utf16String::from_ascii_without_validation("metric"sv.bytes()),
+            Utf16String::from_ascii_without_validation("ussystem"sv.bytes()),
+            Utf16String::from_ascii_without_validation("uksystem"sv.bytes()),
+        };
+    }
     if (key == "nu"sv)
         return available_number_systems(locale);
-    TODO();
+    return {};
 }
 
 static bool is_available_calendar(char const* value, size_t value_length)
