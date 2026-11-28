@@ -296,11 +296,8 @@ void ArgsParser::print_usage_markdown(FILE* file, StringView argv0)
         if (opt.hide_mode != OptionHideMode::None)
             continue;
 
-        // FIXME: We allow opt.value_name to be empty even if the option
-        //        requires an argument. This should be disallowed as it will
-        //        currently display a blank name after the option.
         if (opt.argument_mode == OptionArgumentMode::Required)
-            out(file, " [{} {}]", opt.name_for_display(), opt.value_name ?: "");
+            out(file, " [{} {}]", opt.name_for_display(), opt.value_name);
         else if (opt.argument_mode == OptionArgumentMode::Optional)
             out(file, " [{}[{}{}]]", opt.name_for_display(), opt.long_name ? "="sv : ""sv, opt.value_name);
         else
@@ -382,13 +379,19 @@ void ArgsParser::print_usage_markdown(FILE* file, StringView argv0)
 
 void ArgsParser::print_version(FILE* file)
 {
-    // FIXME: Allow applications to override version string for --version.
-    //        Especially useful for Lagom applications
-    outln(file, "{}", Core::Version::read_long_version_string());
+    if (m_version_string.has_value())
+        outln(file, "{}", *m_version_string);
+    else
+        outln(file, "{}", Core::Version::read_long_version_string());
 }
 
 void ArgsParser::add_option(Option&& option)
 {
+    if (option.argument_mode != OptionArgumentMode::None && (option.value_name == nullptr || option.value_name[0] == '\0')) {
+        warnln("Error: Option \"{}\" takes an argument and must have a non-empty value_name", option.name_for_display());
+        dbgln("Error: Option \"{}\" takes an argument and must have a non-empty value_name", option.name_for_display());
+        VERIFY_NOT_REACHED();
+    }
     for (auto const& existing_option : m_options) {
         if (option.long_name && existing_option.long_name == option.long_name) {
             warnln("Error: Multiple options have the long name \"--{}\"", option.long_name);

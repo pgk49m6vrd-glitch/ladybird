@@ -79,6 +79,7 @@ public:
 
     // *Without* trailing newline!
     void set_general_help(char const* help_string) { m_general_help = help_string; }
+    void set_version_string(ByteString version_string) { m_version_string = move(version_string); }
     void set_stop_on_first_non_option(bool stop_on_first_non_option) { m_stop_on_first_non_option = stop_on_first_non_option; }
     void print_usage(FILE*, StringView argv0);
     void print_usage_terminal(FILE*, StringView argv0);
@@ -212,6 +213,7 @@ private:
     bool m_show_version { false };
     bool m_perform_autocomplete { false };
     char const* m_general_help { nullptr };
+    Optional<ByteString> m_version_string;
     bool m_stop_on_first_non_option { false };
 };
 

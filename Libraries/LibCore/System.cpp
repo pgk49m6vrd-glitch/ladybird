@@ -846,23 +846,29 @@ ErrorOr<void> access(StringView pathname, int mode, int flags)
 
 ErrorOr<ByteString> readlink(StringView pathname)
 {
-    // FIXME: Try again with a larger buffer.
 #if defined(AK_OS_GNU_HURD)
     // PATH_MAX is not defined, nor is there an upper limit on path lengths.
-    // Let's do this the right way.
     int fd = TRY(open(pathname, O_READ | O_NOLINK));
     auto file = TRY(File::adopt_fd(fd, File::OpenMode::Read));
     auto buffer = TRY(file->read_until_eof());
-    // TODO: Get rid of this copy here.
     return ByteString::copy(buffer);
 #else
-    char data[PATH_MAX];
     ByteString path_string = pathname;
-    int rc = ::readlink(path_string.characters(), data, sizeof(data));
-    if (rc == -1)
-        return Error::from_syscall("readlink"sv, errno);
+    size_t buffer_size = PATH_MAX;
+    while (true) {
+        auto buffer = TRY(ByteBuffer::create_uninitialized(buffer_size));
+        ssize_t rc = ::readlink(path_string.characters(), reinterpret_cast<char*>(buffer.data()), buffer.size());
+        if (rc == -1)
+            return Error::from_syscall("readlink"sv, errno);
+        if (static_cast<size_t>(rc) < buffer.size())
+            return ByteString(reinterpret_cast<char const*>(buffer.data()), static_cast<size_t>(rc));
 
-    return ByteString(data, rc);
+        Checked<size_t> next_size = buffer_size;
+        next_size *= 2;
+        if (next_size.has_overflow())
+            return Error::from_errno(ENAMETOOLONG);
+        buffer_size = next_size.value();
+    }
 #endif
 }
 

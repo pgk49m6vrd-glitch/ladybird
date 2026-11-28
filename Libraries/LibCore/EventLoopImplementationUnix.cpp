@@ -474,7 +474,22 @@ void SignalHandlers::dispatch()
 
 int SignalHandlers::add(Function<void(int)>&& handler)
 {
-    int id = ++signals_info()->next_signal_id; // TODO: worry about wrapping and duplicates?
+    auto& info = *signals_info();
+    auto id_in_use = [&](int candidate) {
+        for (auto const& [_, handlers] : info.signal_handlers) {
+            if (handlers->m_handlers.contains(candidate) || handlers->m_handlers_pending.contains(candidate))
+                return true;
+        }
+        return m_handlers.contains(candidate) || m_handlers_pending.contains(candidate);
+    };
+
+    int id = 0;
+    do {
+        if (info.next_signal_id == NumericLimits<int>::max())
+            info.next_signal_id = 0;
+        id = ++info.next_signal_id;
+    } while (id_in_use(id));
+
     if (m_calling_handlers)
         m_handlers_pending.set(id, move(handler));
     else
