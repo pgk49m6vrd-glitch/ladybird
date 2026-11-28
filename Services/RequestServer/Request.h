@@ -359,6 +359,7 @@ private:
     ByteString m_method;
 
     UnixDateTime m_request_start_time { UnixDateTime::now() };
+    MonotonicTime m_request_created_at { MonotonicTime::now() };
     MonotonicTime m_last_activity_time { MonotonicTime::now() };
     NonnullRefPtr<HTTP::HeaderList> m_request_headers;
     ByteBuffer m_request_body;
@@ -384,6 +385,8 @@ private:
     RefPtr<Core::Notifier> m_client_writer_notifier;
     RefPtr<Core::Timer> m_wait_for_cache_timer;
     Optional<MonotonicTime> m_started_waiting_for_cache_at;
+    Optional<MonotonicTime> m_cache_response_start_time;
+    u64 m_cache_encoded_body_size { 0 };
     Optional<RequestPipe> m_client_request_pipe;
     Optional<TransferredBodyFile> m_transferred_body_file;
     size_t m_bytes_transferred_to_client { 0 };

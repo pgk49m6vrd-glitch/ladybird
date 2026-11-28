@@ -9,13 +9,8 @@
 #include <AK/ScopeGuard.h>
 #include <LibCore/Notifier.h>
 #include <LibCore/Timer.h>
+#include <RequestServer/CURL.h>
 #include <RequestServer/DNSStreamCurl.h>
-
-#if defined(AK_OS_WINDOWS)
-#    include <AK/Windows.h> // Needed because curl.h includes winsock2.h
-#endif
-
-#include <curl/curl.h>
 
 namespace RequestServer {
 
@@ -303,8 +298,12 @@ ErrorOr<NonnullOwnPtr<DNS::StreamConnection>> connect_dns_stream(Core::SocketAdd
 
         // The server speaks DNS, not HTTP, so offer no HTTP protocols through ALPN.
         set_option(CURLOPT_SSL_ENABLE_ALPN, 0L);
-        if (!tls_options.root_certificates_path.is_empty())
-            set_option(CURLOPT_CAINFO, tls_options.root_certificates_path.characters());
+        if (!tls_options.root_certificates_paths.is_empty()) {
+            if (auto result = apply_custom_root_certificates(easy_handle, tls_options.root_certificates_paths); result != CURLE_OK) {
+                dbgln("RequestServer: Failed to configure custom root certificates for DNS over TLS: {}", curl_easy_strerror(result));
+                options_set = false;
+            }
+        }
         set_option(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
         if (tls_options.ssl_context_function) {
             // NB: curl reads this argument as a curl_ssl_ctx_callback, which is what it has to be passed as.

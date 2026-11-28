@@ -5,10 +5,12 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Enumerate.h>
 #include <AK/Format.h>
 #include <AK/ScopeGuard.h>
+#include <LibCore/File.h>
 #include <LibPlatformFeatures/SystemFacts.h>
 #include <RequestServer/AIA.h>
 #include <RequestServer/CURL.h>
@@ -90,6 +92,46 @@ ErrorOr<void> initialize_libcurl()
     return {};
 }
 
+CURLcode apply_custom_root_certificates(CURL* handle, ReadonlySpan<ByteString> certificate_paths)
+{
+    if (certificate_paths.is_empty())
+        return CURLE_OK;
+
+    if (certificate_paths.size() == 1) {
+        if (certificate_paths[0].is_empty())
+            return CURLE_OK;
+        return curl_easy_setopt(handle, CURLOPT_CAINFO, certificate_paths[0].characters());
+    }
+
+    ByteBuffer combined_pem;
+    for (auto const& path : certificate_paths) {
+        if (path.is_empty())
+            continue;
+        auto file = Core::File::open(path, Core::File::OpenMode::Read);
+        if (file.is_error()) {
+            warnln("RequestServer: Unable to open custom root certificate '{}': {}", path, file.error());
+            continue;
+        }
+        auto contents = file.value()->read_until_eof();
+        if (contents.is_error()) {
+            warnln("RequestServer: Unable to read custom root certificate '{}': {}", path, contents.error());
+            continue;
+        }
+        if (combined_pem.try_append(contents.value()).is_error() || combined_pem.try_append("\n"sv.bytes()).is_error())
+            return CURLE_OUT_OF_MEMORY;
+    }
+
+    if (combined_pem.is_empty())
+        return CURLE_OK;
+
+    curl_blob blob {
+        .data = combined_pem.data(),
+        .len = combined_pem.size(),
+        .flags = CURL_BLOB_COPY,
+    };
+    return curl_easy_setopt(handle, CURLOPT_CAINFO_BLOB, &blob);
+}
+
 #ifdef AK_OS_MACOS
 // curl parses the system's root certificates for every connection on macOS, because it keeps its store cache off when
 // verifying through the system trust APIs, and the parsed store costs about 1 MiB for as long as the connection lives.
@@ -97,7 +139,7 @@ ErrorOr<void> initialize_libcurl()
 static void share_certificate_store(SSL_CTX* ssl_context)
 {
     // NB: A custom certificate is only trusted by the handles that set it, so those handles can't share a store.
-    if (!default_certificate_path().is_empty())
+    if (!default_certificate_paths().is_empty())
         return;
 
     static constexpr auto s_shared_store_lifetime = AK::Duration::from_seconds(24 * 60 * 60);

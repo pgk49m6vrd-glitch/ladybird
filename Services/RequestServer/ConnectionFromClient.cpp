@@ -551,36 +551,40 @@ void ConnectionFromClient::check_active_requests()
     note_event_tick("check-active-requests"sv);
     int msgs_in_queue = 0;
     u64 completions_drained = 0;
-    for (auto* multi_handle : { m_fetch_curl.handle, m_websocket_curl.handle }) {
-        while (auto* msg = curl_multi_info_read(multi_handle, &msgs_in_queue)) {
-            if (msg->msg != CURLMSG_DONE)
-                continue;
+    while (auto* msg = curl_multi_info_read(m_fetch_curl.handle, &msgs_in_queue)) {
+        if (msg->msg != CURLMSG_DONE)
+            continue;
 
-            void* application_private = nullptr;
-            auto result = curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &application_private);
-            VERIFY(result == CURLE_OK);
-            VERIFY(application_private != nullptr);
+        if (m_aia_fetches.contains(msg->easy_handle)) {
+            complete_aia_fetch(msg->easy_handle, msg->data.result);
+            continue;
+        }
 
-            // FIXME: Come up with a unified way to track websockets and standard fetches instead of this nasty tagged pointer
-            if (reinterpret_cast<uintptr_t>(application_private) & websocket_private_tag) {
-                auto* websocket_impl = reinterpret_cast<WebSocketImplCurl*>(reinterpret_cast<uintptr_t>(application_private) & ~websocket_private_tag);
-                if (msg->data.result == CURLE_OK) {
-                    if (!websocket_impl->did_connect())
-                        websocket_impl->on_connection_error();
-                } else {
-                    websocket_impl->on_connection_error();
-                }
-                continue;
-            }
+        void* application_private = nullptr;
+        auto result = curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &application_private);
+        VERIFY(result == CURLE_OK);
+        VERIFY(application_private != nullptr);
 
-            if (reinterpret_cast<uintptr_t>(application_private) & aia_fetch_private_tag) {
-                complete_aia_fetch(msg->easy_handle, msg->data.result);
-                continue;
-            }
+        ++completions_drained;
+        auto* request = static_cast<Request*>(application_private);
+        request->notify_fetch_complete({}, msg->data.result);
+    }
 
-            ++completions_drained;
-            auto* request = static_cast<Request*>(application_private);
-            request->notify_fetch_complete({}, msg->data.result);
+    while (auto* msg = curl_multi_info_read(m_websocket_curl.handle, &msgs_in_queue)) {
+        if (msg->msg != CURLMSG_DONE)
+            continue;
+
+        void* application_private = nullptr;
+        auto result = curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &application_private);
+        VERIFY(result == CURLE_OK);
+        VERIFY(application_private != nullptr);
+
+        auto* websocket_impl = static_cast<WebSocketImplCurl*>(application_private);
+        if (msg->data.result == CURLE_OK) {
+            if (!websocket_impl->did_connect())
+                websocket_impl->on_connection_error();
+        } else {
+            websocket_impl->on_connection_error();
         }
     }
 
@@ -708,7 +712,7 @@ void ConnectionFromClient::start_aia_fetch(ByteString const& url, ByteString con
         if (auto result = curl_easy_setopt(easy_handle, option, value); result != CURLE_OK)
             dbgln("RequestServer: AIA fetch failed to set curl option: {}", curl_easy_strerror(result));
     };
-    set_option(CURLOPT_PRIVATE, reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(fetch.ptr()) | aia_fetch_private_tag));
+    set_option(CURLOPT_PRIVATE, fetch.ptr());
     set_option(CURLOPT_URL, fetch_url.characters());
     set_option(CURLOPT_PROTOCOLS_STR, "http");
     // curl would resolve a redirect's host itself, bypassing our resolver.
@@ -1094,8 +1098,8 @@ void ConnectionFromClient::open_websocket(u64 websocket_id, u64 originating_page
     if (dns_result)
         connection_info.set_dns_result(dns_result.release_nonnull());
 
-    if (auto const& path = default_certificate_path(); !path.is_empty())
-        connection_info.set_root_certificates_path(path);
+    if (auto const& paths = default_certificate_paths(); !paths.is_empty())
+        connection_info.set_root_certificates_paths(paths);
 
     auto impl = WebSocketImplCurl::create(m_websocket_curl.handle, m_is_private);
     impl->set_proxy(move(proxy));

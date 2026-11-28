@@ -14,16 +14,31 @@
 
 namespace RequestServer {
 
-static ByteString g_default_certificate_path;
+static Vector<ByteString> g_default_certificate_paths;
+static ByteString const g_empty_certificate_path;
+
+Vector<ByteString> const& default_certificate_paths()
+{
+    return g_default_certificate_paths;
+}
 
 ByteString const& default_certificate_path()
 {
-    return g_default_certificate_path;
+    if (g_default_certificate_paths.is_empty())
+        return g_empty_certificate_path;
+    return g_default_certificate_paths.first();
+}
+
+void set_default_certificate_paths(Vector<ByteString> default_certificate_paths)
+{
+    g_default_certificate_paths = move(default_certificate_paths);
 }
 
 void set_default_certificate_path(ByteString default_certificate_path)
 {
-    g_default_certificate_path = move(default_certificate_path);
+    g_default_certificate_paths.clear();
+    if (!default_certificate_path.is_empty())
+        g_default_certificate_paths.append(move(default_certificate_path));
 }
 
 static HTTP::ProxyConfiguration g_proxy_configuration;
@@ -200,7 +215,7 @@ NonnullRefPtr<Resolver> Resolver::create()
     resolver->dns.set_stream_connector([](Core::SocketAddress const& address, ByteString const& server_name, DNS::StreamSecurity security) {
         // DNS over TLS trusts exactly what HTTPS does.
         DNSStreamTLSOptions options {
-            .root_certificates_path = default_certificate_path(),
+            .root_certificates_paths = default_certificate_paths(),
             .ssl_context_function = reinterpret_cast<void*>(&configure_ssl_context),
         };
         return connect_dns_stream(address, server_name, security, options);

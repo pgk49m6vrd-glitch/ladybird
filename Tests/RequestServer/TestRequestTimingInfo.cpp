@@ -11,10 +11,13 @@
 #include <LibCore/System.h>
 #include <LibCore/TCPServer.h>
 #include <LibHTTP/Cache/DiskCache.h>
+#include <LibHTTP/Cache/Utilities.h>
+#include <LibHTTP/NetworkIsolationKey.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
 #include <LibRequests/RequestTimingInfo.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
 #include <RequestServer/CURL.h>
@@ -26,7 +29,8 @@ namespace {
 // A local HTTP server that answers every request with the same small response.
 class HTTPServer {
 public:
-    HTTPServer()
+    explicit HTTPServer(ByteString cache_control = "no-store")
+        : m_cache_control(move(cache_control))
     {
         m_server = MUST(Core::TCPServer::try_create());
         MUST(m_server->listen(IPv4Address { 127, 0, 0, 1 }, 0));
@@ -49,6 +53,8 @@ public:
     {
         return URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}{}", *m_server->local_port(), path)).release_value();
     }
+
+    size_t connection_count() const { return m_connections.size(); }
 
 private:
     struct Connection {
@@ -84,15 +90,16 @@ private:
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/plain\r\n"
             "Content-Length: {}\r\n"
-            "Cache-Control: no-store\r\n"
+            "Cache-Control: {}\r\n"
             "Connection: close\r\n"
             "\r\n"
             "{}",
-            body.length(), body);
+            body.length(), m_cache_control, body);
         MUST(connection.socket->write_until_depleted(response.bytes()));
         connection.socket->close();
     }
 
+    ByteString m_cache_control;
     RefPtr<Core::TCPServer> m_server;
     Vector<Connection> m_connections;
 };
@@ -112,7 +119,7 @@ struct FinishedRequest {
 
 class TestConnection {
 public:
-    explicit TestConnection(TestServer& server)
+    explicit TestConnection(TestServer& server, Optional<HTTP::DiskCache&> disk_cache = {})
         : m_server(server)
     {
         static bool libcurl_initialized = [] {
@@ -125,7 +132,7 @@ public:
         m_remote_transport = MUST(pair.remote_handle.create_transport());
         m_connection = RequestServer::ConnectionFromClient::construct(
             move(pair.local), RequestServer::IsPrivate::No, RequestServer::SiteBinding::Unrestricted,
-            m_server.connections, m_server.request_transfer_leases, Optional<HTTP::DiskCache&> {});
+            m_server.connections, m_server.request_transfer_leases, disk_cache);
     }
 
     ~TestConnection()
@@ -134,12 +141,12 @@ public:
             m_connection->shutdown();
     }
 
-    Optional<FinishedRequest> fetch(u64 request_id, URL::URL url, AK::Duration budget)
+    Optional<FinishedRequest> fetch(u64 request_id, URL::URL url, AK::Duration budget, Vector<HTTP::Header> request_headers = {}, Optional<HTTP::NetworkIsolationKey> network_isolation_key = {})
     {
         auto started_at = MonotonicTime::now();
         m_started_at.set(request_id, started_at);
 
-        auto message = make<Messages::RequestServer::StartRequest>(request_id, ByteString { "GET" }, move(url), Vector<HTTP::Header> {}, ByteBuffer {}, HTTP::CacheMode::Default, Optional<HTTP::NetworkIsolationKey> {}, HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, 0, HTTP::Cookie::SameSiteContext {});
+        auto message = make<Messages::RequestServer::StartRequest>(request_id, ByteString { "GET" }, move(url), move(request_headers), ByteBuffer {}, HTTP::CacheMode::Default, move(network_isolation_key), HTTP::Cookie::IncludeCredentials::No, false, Optional<u32> {}, false, 0, HTTP::Cookie::SameSiteContext {});
         auto response = MUST(static_cast<RequestServerEndpoint::Stub&>(*m_connection).handle(move(message)));
         VERIFY(!response);
 
@@ -245,4 +252,75 @@ TEST_CASE(plain_http_has_no_secure_connection_start)
         return;
 
     EXPECT_EQ(finished->timing_info.secure_connect_start_microseconds, 0);
+}
+
+TEST_CASE(failed_request_reports_timing_info)
+{
+    TestServer server;
+    TestConnection connection { server };
+
+    // Bind and immediately close a TCP socket to obtain a port that refuses connections.
+    u16 closed_port = 0;
+    {
+        auto closed_server = MUST(Core::TCPServer::try_create());
+        MUST(closed_server->listen(IPv4Address { 127, 0, 0, 1 }, 0));
+        closed_port = *closed_server->local_port();
+    }
+
+    auto url = URL::Parser::basic_parse(ByteString::formatted("http://127.0.0.1:{}/fail", closed_port)).release_value();
+    auto finished = connection.fetch(1, move(url), AK::Duration::from_seconds(10));
+    EXPECT(finished.has_value());
+    if (!finished.has_value())
+        return;
+
+    EXPECT(finished->network_error.has_value());
+    auto const& timing = finished->timing_info;
+    EXPECT(timing.domain_lookup_start_microseconds >= 0);
+    EXPECT(timing.domain_lookup_end_microseconds >= timing.domain_lookup_start_microseconds);
+    EXPECT(timing.connect_end_microseconds >= timing.connect_start_microseconds);
+    EXPECT(timing.request_start_microseconds >= timing.connect_end_microseconds);
+    EXPECT(timing.response_start_microseconds >= timing.request_start_microseconds);
+    EXPECT(timing.response_end_microseconds >= timing.response_start_microseconds);
+    EXPECT(timing.response_end_microseconds > 0);
+    EXPECT(timing.response_end_microseconds <= finished->elapsed.to_microseconds());
+}
+
+TEST_CASE(cache_hit_reports_timing_info)
+{
+    Test::TemporaryDirectory cache_root { "TestRequestTimingInfo"sv };
+    auto disk_cache = MUST(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, cache_root.path())).release_value();
+
+    TestServer server;
+    TestConnection connection { server, disk_cache };
+    HTTPServer http_server { "max-age=60" };
+
+    auto nik = HTTP::NetworkIsolationKey {
+        .top_level_site = "http://localhost"_utf16,
+        .frame_site = "http://localhost"_utf16,
+    };
+    Vector<HTTP::Header> headers {
+        { ByteString { HTTP::TEST_CACHE_ENABLED_HEADER }, "1"sv },
+    };
+
+    auto url = http_server.url_for_path("/cached"sv);
+    auto first = connection.fetch(1, url, AK::Duration::from_seconds(10), headers, nik);
+    EXPECT(first.has_value());
+    if (!first.has_value())
+        return;
+    EXPECT(!first->network_error.has_value());
+    EXPECT_EQ(http_server.connection_count(), 1u);
+
+    auto second = connection.fetch(2, url, AK::Duration::from_seconds(10), headers, nik);
+    EXPECT(second.has_value());
+    if (!second.has_value())
+        return;
+    EXPECT(!second->network_error.has_value());
+    EXPECT_EQ(http_server.connection_count(), 1u);
+
+    auto const& timing = second->timing_info;
+    EXPECT_EQ(timing.encoded_body_size, 5);
+    EXPECT(timing.response_start_microseconds >= 0);
+    EXPECT(timing.response_end_microseconds >= timing.response_start_microseconds);
+    EXPECT(timing.response_end_microseconds <= second->elapsed.to_microseconds());
+    EXPECT_EQ(timing.http_version_alpn_identifier, Requests::ALPNHttpVersion::None);
 }

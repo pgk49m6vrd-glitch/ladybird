@@ -180,7 +180,4 @@ private:
     u64 m_requests_in_burst_window { 0 };
 };
 
-constexpr inline uintptr_t websocket_private_tag = 0x1;
-constexpr inline uintptr_t aia_fetch_private_tag = 0x2;
-
 }

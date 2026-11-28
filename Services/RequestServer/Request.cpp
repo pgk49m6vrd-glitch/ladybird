@@ -1152,6 +1152,8 @@ void Request::handle_read_cache_state()
     m_reason_phrase = m_cache_entry_reader->reason_phrase();
     m_response_headers = m_cache_entry_reader->response_headers();
     m_cache_status = CacheStatus::ReadFromCache;
+    m_cache_response_start_time = MonotonicTime::now();
+    m_cache_encoded_body_size = m_cache_entry_reader->body_size();
 
     transfer_headers_to_client_if_needed();
 
@@ -1502,8 +1504,12 @@ void Request::handle_fetch_state()
 
     set_option(CURLOPT_NOSIGNAL, 1L);
 
-    if (auto const& path = default_certificate_path(); !path.is_empty())
-        set_option(CURLOPT_CAINFO, path.characters());
+    if (auto result = apply_custom_root_certificates(m_curl_easy_handle, default_certificate_paths()); result != CURLE_OK) {
+        dbgln("Request::handle_fetch_state: Failed to apply custom root certificates: {}", curl_easy_strerror(result));
+        m_network_error = curl_code_to_network_error(result);
+        transition_to_state(State::Error);
+        return;
+    }
 
     if (!configure_certificate_verification())
         return;
@@ -1738,8 +1744,8 @@ void Request::handle_error_state()
     if (m_export.has_value()) {
         write_export_result();
     } else if (delivers_response_to_client()) {
-        // FIXME: Implement timing info for failed requests.
-        m_client->async_request_finished(m_request_id, m_bytes_transferred_to_client, {}, m_network_error.value_or(Requests::NetworkError::Unknown));
+        auto timing_info = acquire_timing_info();
+        m_client->async_request_finished(m_request_id, m_bytes_transferred_to_client, timing_info, m_network_error.value_or(Requests::NetworkError::Unknown));
     }
 
     m_client->request_complete({}, *this);
@@ -2502,13 +2508,31 @@ Requests::RequestTimingInfo Request::acquire_timing_info() const
     if (m_import.has_value())
         return m_import->timing_info.value_or({});
 
-    // FIXME: Implement timing info for cache hits.
-    if (m_cache_entry_reader.has_value())
-        return {};
+    if (m_cache_status == CacheStatus::ReadFromCache) {
+        auto now = MonotonicTime::now();
+        auto response_start_microseconds = m_cache_response_start_time.has_value()
+            ? max<i64>(0, (*m_cache_response_start_time - m_request_created_at).to_microseconds())
+            : 0;
+        auto response_end_microseconds = max(response_start_microseconds, (now - m_request_created_at).to_microseconds());
 
-    // No timing info available for resource substitutions (no curl handle).
-    if (!m_curl_easy_handle)
+        return Requests::RequestTimingInfo {
+            .response_start_microseconds = response_start_microseconds,
+            .response_end_microseconds = response_end_microseconds,
+            .encoded_body_size = static_cast<i64>(m_cache_encoded_body_size),
+            .http_version_alpn_identifier = Requests::ALPNHttpVersion::None,
+        };
+    }
+
+    // No timing info available for resource substitutions (no curl handle), except elapsed end time for failed requests.
+    if (!m_curl_easy_handle) {
+        if (m_state == State::Error) {
+            auto elapsed_microseconds = max<i64>(0, (MonotonicTime::now() - m_request_created_at).to_microseconds());
+            return Requests::RequestTimingInfo {
+                .response_end_microseconds = elapsed_microseconds,
+            };
+        }
         return {};
+    }
 
     auto get_timing_info = [&](auto option) {
         curl_off_t time_value = 0;
@@ -2520,8 +2544,8 @@ Requests::RequestTimingInfo Request::acquire_timing_info() const
     // Every value is measured from the start of this transfer, so they are offsets along one timeline rather than
     // durations to add up.
     auto queue_end_time = get_timing_info(CURLINFO_QUEUE_TIME_T);
-    auto domain_lookup_end_time = get_timing_info(CURLINFO_NAMELOOKUP_TIME_T);
-    auto connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T);
+    auto domain_lookup_end_time = max(queue_end_time, get_timing_info(CURLINFO_NAMELOOKUP_TIME_T));
+    auto raw_connect_end_time = get_timing_info(CURLINFO_CONNECT_TIME_T);
     auto secure_connect_end_time = get_timing_info(CURLINFO_APPCONNECT_TIME_T);
     auto request_start_time = get_timing_info(CURLINFO_PRETRANSFER_TIME_T);
     auto response_start_time = get_timing_info(CURLINFO_STARTTRANSFER_TIME_T);
@@ -2553,13 +2577,22 @@ Requests::RequestTimingInfo Request::acquire_timing_info() const
 
     // APPCONNECT is 0 without a TLS handshake, in which case the connection is established once TCP connects.
     bool used_tls = secure_connect_end_time != 0;
+    auto connect_start_time = domain_lookup_end_time;
+    auto connect_end_time = max(connect_start_time, used_tls ? secure_connect_end_time : raw_connect_end_time);
+    auto secure_connect_start_time = used_tls ? max(connect_start_time, raw_connect_end_time) : 0;
+    request_start_time = max(connect_end_time, request_start_time);
+    response_start_time = max(request_start_time, response_start_time);
+    response_end_time = max(response_start_time, response_end_time);
+
+    if (m_state == State::Error && response_end_time == 0)
+        response_end_time = max<i64>(0, (MonotonicTime::now() - m_request_created_at).to_microseconds());
 
     return Requests::RequestTimingInfo {
         .domain_lookup_start_microseconds = queue_end_time,
         .domain_lookup_end_microseconds = domain_lookup_end_time,
-        .connect_start_microseconds = domain_lookup_end_time,
-        .connect_end_microseconds = used_tls ? secure_connect_end_time : connect_end_time,
-        .secure_connect_start_microseconds = used_tls ? connect_end_time : 0,
+        .connect_start_microseconds = connect_start_time,
+        .connect_end_microseconds = connect_end_time,
+        .secure_connect_start_microseconds = secure_connect_start_time,
         .request_start_microseconds = request_start_time,
         .response_start_microseconds = response_start_time,
         .response_end_microseconds = response_end_time,

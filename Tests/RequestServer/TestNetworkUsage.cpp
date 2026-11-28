@@ -188,7 +188,7 @@ public:
         m_server->on_ready_to_accept = [this, greeting = ByteString { greeting }] {
             auto websocket = MUST(WebSocket::WebSocket::accept(MUST(m_server->accept()), {}));
             websocket->on_open = [&websocket = *websocket, greeting] {
-                websocket.send(WebSocket::Message { greeting });
+                websocket.send(MUST(WebSocket::Message::create(greeting)));
             };
             websocket->start();
             m_websockets.append(move(websocket));

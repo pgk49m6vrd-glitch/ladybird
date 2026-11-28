@@ -65,7 +65,9 @@ void resolve_proxy_host(Optional<HTTP::Proxy> const&, Function<void(ErrorOr<void
 // The CURLOPT_RESOLVE entry that pins the host of a proxy given by name to what resolve_proxy_host() found for it.
 Optional<ByteString> curl_resolve_entry_for_proxy(Optional<HTTP::Proxy> const&);
 
+Vector<ByteString> const& default_certificate_paths();
 ByteString const& default_certificate_path();
+void set_default_certificate_paths(Vector<ByteString>);
 void set_default_certificate_path(ByteString);
 
 HTTP::ProxyConfiguration const& proxy_configuration();

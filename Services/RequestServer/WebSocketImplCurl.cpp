@@ -47,6 +47,126 @@ WebSocketImplCurl::~WebSocketImplCurl()
     }
 }
 
+static StringView extract_extension_token(StringView extension_element)
+{
+    auto token = extension_element;
+    if (auto semicolon = token.find(';'); semicolon.has_value())
+        token = token.substring_view(0, *semicolon);
+    return token.trim(" \t"sv);
+}
+
+static Vector<StringView> split_extension_list(StringView header_value)
+{
+    Vector<StringView> extensions;
+    size_t start = 0;
+    bool in_quotes = false;
+    bool escaped = false;
+
+    for (size_t i = 0; i < header_value.length(); ++i) {
+        char ch = header_value[i];
+        if (in_quotes) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            in_quotes = true;
+        } else if (ch == ',') {
+            extensions.append(header_value.substring_view(start, i - start).trim(" \t"sv));
+            start = i + 1;
+        }
+    }
+
+    extensions.append(header_value.substring_view(start).trim(" \t"sv));
+    return extensions;
+}
+
+void WebSocketImplCurl::reset_handshake_response_state()
+{
+    m_handshake_headers_invalid = false;
+    m_saw_upgrade_websocket = false;
+    m_saw_connection_upgrade = false;
+    m_sec_websocket_accept_count = 0;
+    m_sec_websocket_protocol_count = 0;
+}
+
+size_t WebSocketImplCurl::on_header_received(char* buffer, size_t size, size_t nitems, void* user_data)
+{
+    auto total_size = size * nitems;
+    auto& self = *static_cast<WebSocketImplCurl*>(user_data);
+
+    StringView line { buffer, total_size };
+    line = line.trim("\r\n"sv, TrimMode::Right);
+
+    // Reset state for each HTTP status line (e.g. proxy CONNECT 200 followed by 101 Switching Protocols).
+    if (line.starts_with("HTTP/"sv)) {
+        self.reset_handshake_response_state();
+        return total_size;
+    }
+
+    if (line.is_empty())
+        return total_size;
+
+    auto colon = line.find(':');
+    if (!colon.has_value())
+        return total_size;
+
+    auto name = line.substring_view(0, *colon);
+    auto value = line.substring_view(*colon + 1).trim(" \t"sv);
+
+    // https://datatracker.ietf.org/doc/html/rfc6455#section-4.1
+    if (name.equals_ignoring_ascii_case("Upgrade"sv)) {
+        if (!value.equals_ignoring_ascii_case("websocket"sv))
+            self.m_handshake_headers_invalid = true;
+        else
+            self.m_saw_upgrade_websocket = true;
+    } else if (name.equals_ignoring_ascii_case("Connection"sv)) {
+        for (auto token : value.split_view(',')) {
+            if (token.trim(" \t"sv).equals_ignoring_ascii_case("upgrade"sv)) {
+                self.m_saw_connection_upgrade = true;
+                break;
+            }
+        }
+    } else if (name.equals_ignoring_ascii_case("Sec-WebSocket-Accept"sv)) {
+        ++self.m_sec_websocket_accept_count;
+        if (self.m_sec_websocket_accept_count > 1)
+            self.m_handshake_headers_invalid = true;
+    } else if (name.equals_ignoring_ascii_case("Sec-WebSocket-Protocol"sv)) {
+        ++self.m_sec_websocket_protocol_count;
+        if (self.m_sec_websocket_protocol_count > 1 || value.is_empty() || value.contains(',') || !self.m_requested_protocols.contains_slow(value))
+            self.m_handshake_headers_invalid = true;
+    } else if (name.equals_ignoring_ascii_case("Sec-WebSocket-Extensions"sv)) {
+        auto extensions = split_extension_list(value);
+        for (auto extension : extensions) {
+            auto token = extract_extension_token(extension);
+            if (token.is_empty() || !self.m_requested_extensions.contains_slow(token)) {
+                self.m_handshake_headers_invalid = true;
+                break;
+            }
+        }
+    }
+
+    return total_size;
+}
+
+bool WebSocketImplCurl::validate_handshake_response_headers() const
+{
+    if (m_handshake_headers_invalid)
+        return false;
+    if (!m_saw_upgrade_websocket || !m_saw_connection_upgrade)
+        return false;
+    if (m_sec_websocket_accept_count != 1)
+        return false;
+    if (m_sec_websocket_protocol_count > 1)
+        return false;
+    return true;
+}
+
 void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
 {
     VERIFY(!m_easy_handle);
@@ -54,8 +174,23 @@ void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
     VERIFY(on_connection_error);
     VERIFY(on_ready_to_read);
 
+    reset_handshake_response_state();
+    m_requested_protocols = info.protocols();
+    m_requested_extensions.clear();
+    for (auto const& extension : info.extensions()) {
+        for (auto part : split_extension_list(extension)) {
+            auto token = extract_extension_token(part);
+            if (!token.is_empty())
+                m_requested_extensions.append(token);
+        }
+    }
+
     m_easy_handle = curl_easy_init();
-    VERIFY(m_easy_handle); // FIXME: Allow failure, and return ENOMEM
+    if (!m_easy_handle) {
+        dbgln("WebSocketImplCurl::connect: curl_easy_init failed (out of memory)");
+        on_connection_error();
+        return;
+    }
 
     auto set_option = [this](auto option, auto value) -> bool {
         auto result = curl_easy_setopt(m_easy_handle, option, value);
@@ -65,11 +200,11 @@ void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
         return false;
     };
 
-    set_option(CURLOPT_PRIVATE, reinterpret_cast<uintptr_t>(this) | websocket_private_tag);
+    set_option(CURLOPT_PRIVATE, this);
     set_option(CURLOPT_WS_OPTIONS, CURLWS_RAW_MODE);
     set_option(CURLOPT_CONNECT_ONLY, 2); // WebSocket mode
-
-    // FIXME: Add a header function to validate the Sec-WebSocket headers that curl currently doesn't validate
+    set_option(CURLOPT_HEADERFUNCTION, &WebSocketImplCurl::on_header_received);
+    set_option(CURLOPT_HEADERDATA, this);
 
     auto const& url = info.url();
 
@@ -84,8 +219,11 @@ void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
     set_option(CURLOPT_CONNECTTIMEOUT, s_connect_timeout_seconds);
     set_option(CURLOPT_PROXY, m_proxy.has_value() ? m_proxy->to_curl_url().characters() : "");
 
-    if (auto root_certs = info.root_certificates_path(); root_certs.has_value())
-        set_option(CURLOPT_CAINFO, root_certs->characters());
+    if (auto result = apply_custom_root_certificates(m_easy_handle, info.root_certificates_paths()); result != CURLE_OK) {
+        dbgln("WebSocketImplCurl::connect: Failed to apply custom root certificates: {}", curl_easy_strerror(result));
+        on_connection_error();
+        return;
+    }
     m_aia_collector->host = url.serialized_host().to_byte_string();
     m_aia_collector->port = url.port_or_default();
     if (configure_certificate_verification(m_easy_handle, *m_aia_collector) != CURLE_OK) {
@@ -134,7 +272,12 @@ void WebSocketImplCurl::connect(WebSocket::ConnectionInfo const& info)
     }
 
     CURLMcode const err = curl_multi_add_handle(m_multi_handle, m_easy_handle);
-    VERIFY(err == CURLM_OK);
+    if (err != CURLM_OK) {
+        dbgln("WebSocketImplCurl::connect: curl_multi_add_handle failed: {}", curl_multi_strerror(err));
+        curl_easy_cleanup(m_easy_handle);
+        m_easy_handle = nullptr;
+        on_connection_error();
+    }
 }
 
 ErrorOr<ByteBuffer> WebSocketImplCurl::read(int max_size)
@@ -288,6 +431,9 @@ bool WebSocketImplCurl::did_connect()
     //     to the opening handshake. Only a 101 response completes the handshake.
     long response_code = 0;
     if (curl_easy_getinfo(m_easy_handle, CURLINFO_RESPONSE_CODE, &response_code) != CURLE_OK || response_code != 101)
+        return false;
+
+    if (!validate_handshake_response_headers())
         return false;
 
     curl_socket_t socket_fd = CURL_SOCKET_BAD;

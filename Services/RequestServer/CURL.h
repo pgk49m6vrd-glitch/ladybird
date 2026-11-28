@@ -41,6 +41,9 @@ ErrorOr<void> initialize_libcurl();
 // Sets what the handle offers in its TLS handshakes. configure_certificate_verification() does this as well.
 CURLcode configure_tls_handshake(CURL*);
 
+// Applies one or more custom root certificate PEM files to a curl easy handle.
+CURLcode apply_custom_root_certificates(CURL*, ReadonlySpan<ByteString> certificate_paths);
+
 // The caller keeps the collector alive until the handle is cleaned up, including if the TLS handshake fails.
 CURLcode configure_certificate_verification(CURL*, AIACollector&);
 

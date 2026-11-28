@@ -280,19 +280,33 @@ void Request::set_buffered_request_finished_callback(BufferedRequestFinished on_
     };
 
     on_finish = [this, on_buffered_request_finished = move(on_buffered_request_finished)](auto total_size, auto& timing_info, auto network_error) {
-        auto payload = [&] {
+        Optional<NetworkError> effective_network_error = network_error;
+        auto payload = [&]() -> Core::ImmutableBytes {
+            if (effective_network_error.has_value())
+                return {};
+
             if (m_internal_buffered_data->payload.has_value())
                 return m_internal_buffered_data->payload.release_value();
 
-            auto output_buffer = ByteBuffer::create_uninitialized(m_internal_buffered_data->payload_stream.used_buffer_size()).release_value_but_fixme_should_propagate_errors();
-            m_internal_buffered_data->payload_stream.read_until_filled(output_buffer).release_value_but_fixme_should_propagate_errors();
+            auto output_buffer_or_error = ByteBuffer::create_uninitialized(m_internal_buffered_data->payload_stream.used_buffer_size());
+            if (output_buffer_or_error.is_error()) {
+                effective_network_error = NetworkError::Unknown;
+                return {};
+            }
+
+            auto output_buffer = output_buffer_or_error.release_value();
+            if (m_internal_buffered_data->payload_stream.read_until_filled(output_buffer).is_error()) {
+                effective_network_error = NetworkError::Unknown;
+                return {};
+            }
+
             return Core::ImmutableBytes::adopt(move(output_buffer));
         }();
 
         on_buffered_request_finished(
             total_size,
             timing_info,
-            network_error,
+            effective_network_error,
             m_internal_buffered_data->response_headers,
             m_internal_buffered_data->response_code,
             m_internal_buffered_data->reason_phrase,
@@ -301,8 +315,16 @@ void Request::set_buffered_request_finished_callback(BufferedRequestFinished on_
     };
 
     set_up_internal_stream_data([this](auto data) {
-        // FIXME: What do we do if this fails?
-        m_internal_buffered_data->payload_stream.write_until_depleted(data.bytes()).release_value_but_fixme_should_propagate_errors();
+        if (m_body_delivery_error.has_value())
+            return;
+
+        if (auto result = m_internal_buffered_data->payload_stream.write_until_depleted(data.bytes()); result.is_error()) {
+            dbgln("Requests::Request: Failed to buffer response payload: {}", result.error());
+            m_body_delivery_error = NetworkError::Unknown;
+            MUST(m_internal_buffered_data->payload_stream.discard(m_internal_buffered_data->payload_stream.used_buffer_size()));
+            if (m_internal_stream_data && m_internal_stream_data->read_notifier)
+                m_internal_stream_data->read_notifier->close();
+        }
     });
 }
 
@@ -401,15 +423,20 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
         NonnullRefPtr protector { *this };
 
         auto has_received_all_reported_bytes = m_internal_stream_data->request_done && m_internal_stream_data->delivered_size >= m_internal_stream_data->total_size;
-        if (!m_internal_stream_data->user_finish_called && !has_undelivered_file_backed_bytes() && (!m_internal_stream_data->read_stream || m_internal_stream_data->read_stream->is_eof() || has_received_all_reported_bytes)) {
+        if (!m_internal_stream_data->user_finish_called && (m_body_delivery_error.has_value() || (!has_undelivered_file_backed_bytes() && (!m_internal_stream_data->read_stream || m_internal_stream_data->read_stream->is_eof() || has_received_all_reported_bytes)))) {
+            if (!m_internal_stream_data->request_done && m_body_delivery_error.has_value())
+                return;
             m_internal_stream_data->user_finish_called = true;
-            m_internal_stream_data->read_notifier->close();
-            m_internal_stream_data->read_notifier = nullptr;
+            if (m_internal_stream_data->read_notifier) {
+                m_internal_stream_data->read_notifier->close();
+                m_internal_stream_data->read_notifier = nullptr;
+            }
             m_internal_stream_data->read_stream = nullptr;
             // The request has finished for its owner, so a stop or transfer that follows has nothing left to report.
             m_on_stop = nullptr;
             on_teardown = nullptr;
-            user_on_finish(m_internal_stream_data->total_size, m_internal_stream_data->timing_info, m_internal_stream_data->network_error);
+            auto effective_network_error = m_body_delivery_error.has_value() ? m_body_delivery_error : m_internal_stream_data->network_error;
+            user_on_finish(m_internal_stream_data->total_size, m_internal_stream_data->timing_info, effective_network_error);
             defer_teardown();
         }
     };
@@ -458,12 +485,14 @@ void Request::set_up_internal_stream_data(DataReceived on_data_available)
             m_internal_stream_data->on_data_available(ResponseData::from_bytes(read_bytes));
             if (!m_internal_stream_data || !m_internal_stream_data->read_stream)
                 return;
+            if (m_body_delivery_error.has_value())
+                break;
             account_body_delivery(read_bytes.size());
             if (m_body_delivery_paused)
                 break;
         } while (true);
 
-        if (m_internal_stream_data->read_stream->is_eof())
+        if (m_internal_stream_data->read_stream->is_eof() && m_internal_stream_data->read_notifier)
             m_internal_stream_data->read_notifier->close();
 
         if (m_internal_stream_data->request_done)

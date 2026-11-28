@@ -45,6 +45,10 @@ private:
     bool flush_pending_write_buffer();
     void add_network_usage(u64 download_bytes, u64 upload_bytes) const;
 
+    static size_t on_header_received(char* buffer, size_t size, size_t nitems, void* user_data);
+    void reset_handshake_response_state();
+    bool validate_handshake_response_headers() const;
+
     CURLM* m_multi_handle { nullptr };
     Optional<HTTP::Proxy> m_proxy;
     Requests::NetworkUsage m_performance_origin;
@@ -57,6 +61,13 @@ private:
     AllocatingMemoryStream m_read_buffer;
     ByteBuffer m_pending_write_buffer;
     size_t m_pending_write_buffer_offset { 0 };
+    Vector<ByteString> m_requested_protocols;
+    Vector<ByteString> m_requested_extensions;
+    bool m_handshake_headers_invalid { false };
+    bool m_saw_upgrade_websocket { false };
+    bool m_saw_connection_upgrade { false };
+    size_t m_sec_websocket_accept_count { 0 };
+    size_t m_sec_websocket_protocol_count { 0 };
 };
 
 }

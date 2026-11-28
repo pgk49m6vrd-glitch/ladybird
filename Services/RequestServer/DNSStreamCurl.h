@@ -12,7 +12,7 @@ namespace RequestServer {
 
 struct DNSStreamTLSOptions {
     // Root certificates to trust on top of the system's, if any.
-    ByteString root_certificates_path;
+    Vector<ByteString> root_certificates_paths;
     // A CURLOPT_SSL_CTX_FUNCTION, called with no CURLOPT_SSL_CTX_DATA.
     void* ssl_context_function { nullptr };
 };
