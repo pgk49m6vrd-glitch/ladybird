@@ -14,10 +14,9 @@ namespace WebSocket {
 
 class Message {
 public:
-    explicit Message(ByteString const& data)
-        : m_is_text(true)
-        , m_data(ByteBuffer::copy(data.bytes()).release_value_but_fixme_should_propagate_errors()) // FIXME: Handle possible OOM situation.
+    static ErrorOr<Message> create(StringView data)
     {
+        return Message { TRY(ByteBuffer::copy(data.bytes())), true };
     }
 
     Message(ByteBuffer data, bool is_text)

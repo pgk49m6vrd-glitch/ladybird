@@ -528,7 +528,12 @@ ErrorOr<void> WebSocket::read_frame()
     auto payload_bytes = get_buffered_bytes(payload_length);
     if (payload_bytes.is_null())
         return AK::Error::from_errno(EAGAIN);
-    auto payload = ByteBuffer::copy(payload_bytes).release_value_but_fixme_should_propagate_errors(); // FIXME: Handle possible OOM situation.
+    auto payload_or_error = ByteBuffer::copy(payload_bytes);
+    if (payload_or_error.is_error()) {
+        fail_connection(to_underlying(CloseStatusCode::UnexpectedCondition), Error::ServerClosedSocket, "Out of memory while copying frame payload");
+        return payload_or_error.release_error();
+    }
+    auto payload = payload_or_error.release_value();
     if (has_mask) {
         for (size_t i = 0; i < payload.size(); ++i)
             payload[i] ^= masking_key[i % 4];

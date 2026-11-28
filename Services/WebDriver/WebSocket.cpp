@@ -74,8 +74,16 @@ WebSocketConnection::~WebSocketConnection()
 
 void WebSocketConnection::send_text_message(StringView message)
 {
-    if (is_open())
-        m_websocket->send(WebSocket::Message(message.to_byte_string()));
+    if (!is_open())
+        return;
+
+    auto websocket_message = WebSocket::Message::create(message);
+    if (websocket_message.is_error()) {
+        dbgln("WebDriver: Failed to allocate WebSocket message: {}", websocket_message.error());
+        return;
+    }
+
+    m_websocket->send(websocket_message.release_value());
 }
 
 void WebSocketConnection::start_the_closing_handshake()

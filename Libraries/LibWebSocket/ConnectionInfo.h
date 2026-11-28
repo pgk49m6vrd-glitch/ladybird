@@ -41,8 +41,20 @@ public:
     HTTP::HeaderList const& headers() const { return m_headers; }
     void set_headers(NonnullRefPtr<HTTP::HeaderList> headers) { m_headers = move(headers); }
 
-    Optional<ByteString> const& root_certificates_path() const { return m_root_certificates_path; }
-    void set_root_certificates_path(Optional<ByteString> root_certificates_path) { m_root_certificates_path = move(root_certificates_path); }
+    Vector<ByteString> const& root_certificates_paths() const { return m_root_certificates_paths; }
+    void set_root_certificates_paths(Vector<ByteString> root_certificates_paths) { m_root_certificates_paths = move(root_certificates_paths); }
+    Optional<ByteString> root_certificates_path() const
+    {
+        if (m_root_certificates_paths.is_empty())
+            return {};
+        return m_root_certificates_paths.first();
+    }
+    void set_root_certificates_path(Optional<ByteString> root_certificates_path)
+    {
+        m_root_certificates_paths.clear();
+        if (root_certificates_path.has_value())
+            m_root_certificates_paths.append(root_certificates_path.release_value());
+    }
 
     Optional<DNS::LookupResult const&> dns_result() const;
     void set_dns_result(NonnullRefPtr<DNS::LookupResult const>);
@@ -53,7 +65,7 @@ private:
     Vector<ByteString> m_protocols {};
     Vector<ByteString> m_extensions {};
     NonnullRefPtr<HTTP::HeaderList> m_headers;
-    Optional<ByteString> m_root_certificates_path;
+    Vector<ByteString> m_root_certificates_paths;
     RefPtr<DNS::LookupResult const> m_dns_result;
 };
 

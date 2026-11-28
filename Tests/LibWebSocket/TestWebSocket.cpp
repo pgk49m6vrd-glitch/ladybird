@@ -464,10 +464,10 @@ TEST_CASE(only_message_bytes_count_as_transmitted)
 
     // A 5-byte message after a 2-byte header and a 4-byte mask, a 7-byte pong, and a 200-byte message after a 4-byte
     // header and the mask.
-    websocket->send(WebSocket::Message { ByteString { "hello"sv } });
+    websocket->send(MUST(WebSocket::Message::create("hello"sv)));
     u8 const ping[] { 0x89, 1, 'P' };
     implementation->receive(MUST(ByteBuffer::copy(ping)));
-    websocket->send(WebSocket::Message { ByteString::repeated('x', 200) });
+    websocket->send(MUST(WebSocket::Message::create(ByteString::repeated('x', 200))));
 
     implementation->write(6);
     EXPECT_EQ(transmitted, 0u);
@@ -685,7 +685,7 @@ TEST_CASE(server_receives_fragments_and_answers_interleaved_ping_without_masking
     EXPECT_EQ(pong[0], 0x8a);
     EXPECT_EQ(pong[1], 4);
     EXPECT_EQ(StringView { pong.bytes().slice(2) }, "ping"sv);
-    server.socket->send(WebSocket::Message("reply"));
+    server.socket->send(MUST(WebSocket::Message::create("reply"sv)));
     auto const& reply = server.transport->sent_frames()[2];
     EXPECT_EQ(reply[0], 0x81);
     EXPECT_EQ(reply[1], 5);
@@ -845,7 +845,7 @@ TEST_CASE(server_transport_failures_do_not_send_abnormal_closure_code)
     ServerConnection failed_write;
     failed_write.handshake();
     failed_write.transport->fail_writes = true;
-    failed_write.socket->send(WebSocket::Message("cannot send"));
+    failed_write.socket->send(MUST(WebSocket::Message::create("cannot send"sv)));
     EXPECT_EQ(failed_write.close_code, 1006);
     EXPECT(!failed_write.was_clean);
     EXPECT(failed_write.socket->ready_state() == WebSocket::ReadyState::Closed);
