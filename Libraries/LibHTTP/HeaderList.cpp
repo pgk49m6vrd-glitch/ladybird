@@ -221,14 +221,34 @@ Vector<Header> HeaderList::sort_and_combine() const
 }
 
 // https://fetch.spec.whatwg.org/#extract-header-list-values
+static bool header_abnf_allows_single_header_only(StringView name)
+{
+    return name.is_one_of_ignoring_ascii_case(
+        "Access-Control-Allow-Credentials"sv,
+        "Access-Control-Allow-Origin"sv,
+        "Access-Control-Max-Age"sv,
+        "Access-Control-Request-Method"sv,
+        "Age"sv,
+        "Content-Range"sv,
+        "Content-Type"sv,
+        "Date"sv,
+        "ETag"sv,
+        "Expires"sv,
+        "Last-Modified"sv,
+        "Location"sv,
+        "Retry-After"sv);
+}
+
 Variant<Empty, Vector<ByteString>, HeaderList::ExtractHeaderParseFailure> HeaderList::extract_header_list_values(StringView name) const
 {
     // 1. If list does not contain name, then return null.
     if (!contains(name))
         return Empty {};
 
-    // FIXME: 2. If the ABNF for name allows a single header and list contains more than one, then return failure.
+    // 2. If the ABNF for name allows a single header and list contains more than one, then return failure.
     // NOTE: If different error handling is needed, extract the desired header first.
+    bool single_header_only = header_abnf_allows_single_header_only(name);
+    size_t matching_header_count = 0;
 
     // 3. Let values be an empty list.
     Vector<ByteString> values;
@@ -237,6 +257,10 @@ Variant<Empty, Vector<ByteString>, HeaderList::ExtractHeaderParseFailure> Header
     for (auto const& header : m_headers) {
         if (!header.name.equals_ignoring_ascii_case(name))
             continue;
+
+        ++matching_header_count;
+        if (single_header_only && matching_header_count > 1)
+            return ExtractHeaderParseFailure {};
 
         // 1. Let extract be the result of extracting header values from header.
         auto extract = header.extract_header_values();
@@ -279,11 +303,15 @@ Variant<Empty, u64, HeaderList::ExtractLengthFailure> HeaderList::extract_length
     }
 
     // 5. If candidateValue is the empty string or has a code point that is not an ASCII digit, then return null.
+    if (!candidate_value.has_value() || candidate_value->is_empty() || !all_of(candidate_value->bytes(), is_ascii_digit))
+        return {};
+
     // 6. Return candidateValue, interpreted as decimal number.
-    // FIXME: This will return an empty Optional if it cannot fit into a u64, is this correct?
+    // A valid all-ASCII-digit Content-Length that exceeds u64 cannot be represented, so treat it as a failure rather
+    // than silently ignoring the Content-Length header.
     auto result = candidate_value->to_number<u64>(TrimWhitespace::No);
     if (!result.has_value())
-        return {};
+        return ExtractLengthFailure {};
 
     return *result;
 }

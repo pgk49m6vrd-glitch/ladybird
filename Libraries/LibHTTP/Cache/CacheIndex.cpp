@@ -287,6 +287,7 @@ ErrorOr<void> CacheIndex::create_entry(CacheDigest const& cache_key, CacheDigest
 
     remove_exempted_headers(request_headers);
     remove_exempted_headers(response_headers);
+    remove_no_cache_excluded_fields(response_headers);
 
     auto serialized_request_headers = serialize_headers(request_headers);
     auto serialized_response_headers = serialize_headers(response_headers);

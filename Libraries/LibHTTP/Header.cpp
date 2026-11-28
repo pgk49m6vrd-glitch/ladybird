@@ -85,7 +85,29 @@ Optional<Vector<ByteString>> Header::extract_header_values() const
         return {};
     }
 
-    // FIXME: What other headers should we handle here (or elsewhere?)
+    // Access-Control-Max-Age = delta-seconds (1*DIGIT)
+    if (name.equals_ignoring_ascii_case("Access-Control-Max-Age"sv)) {
+        if (value.is_empty() || !all_of(value, is_ascii_digit))
+            return {};
+        return Vector { value };
+    }
+
+    // Access-Control-Allow-Credentials = %x74.72.75.65 ; "true", case-sensitive
+    if (name.equals_ignoring_ascii_case("Access-Control-Allow-Credentials"sv)) {
+        if (value != "true"sv)
+            return {};
+        return Vector { value };
+    }
+
+    // Access-Control-Request-Method = method (token)
+    if (name.equals_ignoring_ascii_case("Access-Control-Request-Method"sv)) {
+        if (!is_token(value))
+            return {};
+        return Vector { value };
+    }
+
+    // Headers whose ABNF is parsed by callers (e.g. Location URI-reference, Content-Type media-type,
+    // Content-Security-Policy serialized-policy-list) are returned as a single value per header.
     return Vector { value };
 }
 

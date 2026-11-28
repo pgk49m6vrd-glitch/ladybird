@@ -486,9 +486,10 @@ void CacheEntryReader::send_error(Error error)
 {
     dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[31;1mError transferring cache to socket for\033[0m {}: {}", m_url, error);
 
-    // FIXME: We may not want to actually remove the cache file for all errors. For now, let's assume the file is not
-    //        useable at this point and remove it.
-    remove();
+    // Peer disconnects (e.g. client cancelled the request and closed its pipe) do not mean the cache file on disk is corrupt.
+    bool is_peer_disconnect = error.is_errno() && (error.code() == EPIPE || error.code() == ECONNRESET || error.code() == ENOTCONN || error.code() == ESHUTDOWN);
+    if (!is_peer_disconnect)
+        remove();
 
     if (m_on_send_error)
         m_on_send_error(m_bytes_sent);

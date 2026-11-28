@@ -609,6 +609,95 @@ AK::Duration calculate_stale_while_revalidate_lifetime(HeaderList const& headers
     return {};
 }
 
+struct ParsedNoCacheDirective {
+    bool has_unqualified_no_cache { false };
+    Vector<ByteString> excluded_fields;
+};
+
+static ParsedNoCacheDirective parse_response_no_cache_directive(StringView cache_control)
+{
+    ParsedNoCacheDirective result;
+    GenericLexer lexer { cache_control };
+    size_t directive_start { 0 };
+
+    auto unquote_directive_value = [](StringView raw_value) -> ByteString {
+        raw_value = raw_value.trim(HTTP_WHITESPACE);
+        if (raw_value.length() >= 2 && raw_value.starts_with('"') && raw_value.ends_with('"')) {
+            StringBuilder builder;
+            auto inner = raw_value.substring_view(1, raw_value.length() - 2);
+            for (size_t i = 0; i < inner.length(); ++i) {
+                if (inner[i] == '\\' && i + 1 < inner.length())
+                    ++i;
+                builder.append(inner[i]);
+            }
+            return builder.to_byte_string();
+        }
+        return raw_value;
+    };
+
+    while (true) {
+        lexer.consume_until(is_any_of("\","sv));
+
+        if (!lexer.is_eof() && lexer.peek() == '"') {
+            auto quoted_string_start = lexer.tell();
+            lexer.consume_quoted_string('\\');
+
+            if (quoted_string_start == lexer.tell()) {
+                result.has_unqualified_no_cache = true;
+                return result;
+            }
+
+            if (!lexer.is_eof())
+                continue;
+        }
+
+        auto directive = cache_control.substring_view(directive_start, lexer.tell() - directive_start);
+        StringView value;
+        bool has_argument = false;
+        if (auto index = directive.find_any_of("=\""sv); index.has_value() && directive[*index] == '=') {
+            has_argument = true;
+            value = directive.substring_view(*index + 1);
+            directive = directive.substring_view(0, *index);
+        }
+
+        if (directive.trim(HTTP_WHITESPACE).equals_ignoring_ascii_case("no-cache"sv)) {
+            if (!has_argument) {
+                result.has_unqualified_no_cache = true;
+            } else {
+                auto unquoted = unquote_directive_value(value);
+                bool found_field = false;
+                unquoted.view().for_each_split_view(',', SplitBehavior::Nothing, [&](StringView field_name) {
+                    field_name = field_name.trim(HTTP_WHITESPACE);
+                    if (!field_name.is_empty()) {
+                        result.excluded_fields.append(field_name);
+                        found_field = true;
+                    }
+                });
+                if (!found_field)
+                    result.has_unqualified_no_cache = true;
+            }
+        }
+
+        if (lexer.is_eof())
+            return result;
+
+        VERIFY(lexer.peek() == ',');
+        lexer.ignore(1);
+        directive_start = lexer.tell();
+    }
+}
+
+void remove_no_cache_excluded_fields(HeaderList& response_headers)
+{
+    auto response_cache_control = response_headers.get("Cache-Control"sv);
+    if (!response_cache_control.has_value())
+        return;
+
+    auto no_cache = parse_response_no_cache_directive(*response_cache_control);
+    for (auto const& field_name : no_cache.excluded_fields)
+        response_headers.delete_(field_name);
+}
+
 CacheLifetimeStatus cache_lifetime_status(HeaderList const& request_headers, HeaderList const& response_headers, AK::Duration freshness_lifetime, AK::Duration current_age)
 {
     auto revalidation_status = [&](auto revalidation_type) {
@@ -623,11 +712,19 @@ CacheLifetimeStatus cache_lifetime_status(HeaderList const& request_headers, Hea
 
     // https://httpwg.org/specs/rfc9111.html#cache-response-directive.no-cache
     // The no-cache response directive, in its unqualified form (without an argument), indicates that the response MUST
-    // NOT be used to satisfy any other request without forwarding it for validation and receiving a successful response
-    //
-    // FIXME: Handle the qualified form of the no-cache directive, which may allow us to re-use the response.
-    if (response_cache_control.has_value() && contains_cache_control_directive(*response_cache_control, "no-cache"sv))
-        return revalidation_status(CacheLifetimeStatus::MustRevalidate);
+    // NOT be used to satisfy any other request without forwarding it for validation and receiving a successful response.
+    // Its qualified form (listing field names) allows reusing the response if those fields have been excluded.
+    if (response_cache_control.has_value()) {
+        auto no_cache = parse_response_no_cache_directive(*response_cache_control);
+        if (no_cache.has_unqualified_no_cache)
+            return revalidation_status(CacheLifetimeStatus::MustRevalidate);
+
+        bool has_restricted_field = any_of(no_cache.excluded_fields, [&](auto const& field_name) {
+            return response_headers.contains(field_name);
+        });
+        if (has_restricted_field)
+            return revalidation_status(CacheLifetimeStatus::MustRevalidate);
+    }
 
     // AD-HOC: RFC 9111 deprecates Pragma, but clients still send it. Keep the rule of RFC 7234:
     //         https://www.rfc-editor.org/rfc/rfc7234#section-5.4
@@ -732,6 +829,8 @@ void store_header_and_trailer_fields(HeaderList& stored_headers, HeaderList cons
         if (!is_header_exempted_from_storage(header.name))
             stored_headers.append(header);
     }
+
+    remove_no_cache_excluded_fields(stored_headers);
 }
 
 // https://httpwg.org/specs/rfc9110.html#field.etag
@@ -846,6 +945,8 @@ void update_header_fields(HeaderList& stored_headers, HeaderList const& received
         if (!is_header_exempted_from_update(updated_header.name))
             stored_headers.append({ updated_header.name, updated_header.value });
     }
+
+    remove_no_cache_excluded_fields(stored_headers);
 }
 
 bool contains_cache_control_directive(StringView cache_control, StringView directive)
@@ -985,9 +1086,9 @@ Optional<Vector<ByteString>> normalize_request_vary_header_values(StringView hea
     if (!request_headers.contains(header))
         return {};
 
-    // FIXME: Find a definitive list of headers that are allowed to be normalized. The Cookie header, for example,
-    //        cannot be normalized as order and case matters. So we err on the side of caution here.
-    if (!header.is_one_of_ignoring_ascii_case("Accept"sv, "Accept-Encoding"sv, "Accept-Language"sv))
+    // Only RFC 9110 §12.5 proactive content-negotiation request headers have order-independent, case-insensitive list
+    // semantics safe to normalize for Vary matching; headers like Cookie, Authorization, or Origin must be compared verbatim.
+    if (!header.is_one_of_ignoring_ascii_case("Accept"sv, "Accept-Charset"sv, "Accept-Encoding"sv, "Accept-Language"sv))
         return Vector { request_headers.get(header).release_value() };
 
     Vector<ByteString> values;

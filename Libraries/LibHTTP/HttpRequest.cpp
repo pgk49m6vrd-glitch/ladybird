@@ -87,12 +87,21 @@ ErrorOr<HttpRequest, HttpRequest::ParseError> HttpRequest::from_raw_request(Read
         state = new_state;
     };
 
+    static constexpr size_t MAX_METHOD_LENGTH = 32;
+    static constexpr size_t MAX_REQUEST_TARGET_LENGTH = 64 * KiB;
+    static constexpr size_t MAX_PROTOCOL_LENGTH = 32;
+    static constexpr size_t MAX_HEADER_COUNT = 256;
+    static constexpr size_t MAX_TOTAL_HEADER_BYTES = 64 * KiB;
+    static constexpr size_t MAX_BODY_SIZE = 64 * MiB;
+
+    size_t total_header_bytes = 0;
+    size_t header_count = 0;
+
     while (index < raw_request.size()) {
-        // FIXME: Figure out what the appropriate limitations should be.
-        if (buffer.size() > 65536)
-            return ParseError::RequestTooLarge;
         switch (state) {
         case State::InMethod:
+            if (buffer.size() > MAX_METHOD_LENGTH)
+                return ParseError::RequestTooLarge;
             if (peek() == ' ') {
                 consume();
                 commit_and_advance_to(method, State::InResource);
@@ -101,6 +110,8 @@ ErrorOr<HttpRequest, HttpRequest::ParseError> HttpRequest::from_raw_request(Read
             buffer.append(consume());
             break;
         case State::InResource:
+            if (buffer.size() > MAX_REQUEST_TARGET_LENGTH)
+                return ParseError::RequestTooLarge;
             if (peek() == ' ') {
                 consume();
                 commit_and_advance_to(resource, State::InProtocol);
@@ -109,6 +120,8 @@ ErrorOr<HttpRequest, HttpRequest::ParseError> HttpRequest::from_raw_request(Read
             buffer.append(consume());
             break;
         case State::InProtocol:
+            if (buffer.size() > MAX_PROTOCOL_LENGTH)
+                return ParseError::RequestTooLarge;
             if (peek(0) == '\r' && peek(1) == '\n') {
                 consume();
                 consume();
@@ -118,15 +131,20 @@ ErrorOr<HttpRequest, HttpRequest::ParseError> HttpRequest::from_raw_request(Read
             buffer.append(consume());
             break;
         case State::InHeaderName:
+            if (total_header_bytes + buffer.size() > MAX_TOTAL_HEADER_BYTES)
+                return ParseError::RequestTooLarge;
             if (peek(0) == ':' && peek(1) == ' ') {
                 consume();
                 consume();
+                total_header_bytes += buffer.size();
                 commit_and_advance_to(current_header.name, State::InHeaderValue);
                 break;
             }
             buffer.append(consume());
             break;
         case State::InHeaderValue:
+            if (total_header_bytes + buffer.size() > MAX_TOTAL_HEADER_BYTES)
+                return ParseError::RequestTooLarge;
             if (peek(0) == '\r' && peek(1) == '\n') {
                 consume();
                 consume();
@@ -139,10 +157,17 @@ ErrorOr<HttpRequest, HttpRequest::ParseError> HttpRequest::from_raw_request(Read
                     next_state = State::InBody;
                 }
 
+                total_header_bytes += buffer.size();
+                if (++header_count > MAX_HEADER_COUNT || total_header_bytes > MAX_TOTAL_HEADER_BYTES)
+                    return ParseError::RequestTooLarge;
+
                 commit_and_advance_to(current_header.value, next_state);
 
-                if (current_header.name.equals_ignoring_ascii_case("Content-Length"sv))
+                if (current_header.name.equals_ignoring_ascii_case("Content-Length"sv)) {
                     content_length = current_header.value.to_number<unsigned>();
+                    if (content_length.has_value() && *content_length > MAX_BODY_SIZE)
+                        return ParseError::RequestTooLarge;
+                }
 
                 headers->append({ move(current_header.name), move(current_header.value) });
                 break;
@@ -150,6 +175,8 @@ ErrorOr<HttpRequest, HttpRequest::ParseError> HttpRequest::from_raw_request(Read
             buffer.append(consume());
             break;
         case State::InBody:
+            if (buffer.size() >= MAX_BODY_SIZE)
+                return ParseError::RequestTooLarge;
             buffer.append(consume());
             if (index == raw_request.size()) {
                 // End of data, so store the body

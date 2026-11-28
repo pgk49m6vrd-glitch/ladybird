@@ -281,3 +281,46 @@ TEST_CASE(overflowing_max_age_saturates)
     EXPECT(HTTP::is_cacheable(302, *headers));
     EXPECT_EQ(HTTP::calculate_freshness_lifetime(302, *headers).to_seconds(), 2'147'483'648);
 }
+
+TEST_CASE(qualified_no_cache_directive_allows_reuse_when_excluded)
+{
+    auto request_headers = HTTP::HeaderList::create();
+    auto raw_response_headers = HTTP::HeaderList::create({
+        { "Cache-Control", "max-age=60, no-cache=\"X-Secret, X-Other\"" },
+        { "ETag", "\"v1\"" },
+        { "X-Secret", "sensitive" },
+        { "X-Public", "visible" },
+    });
+
+    // If the restricted header is still present, revalidation is required.
+    EXPECT_EQ(HTTP::cache_lifetime_status(*request_headers, *raw_response_headers, AK::Duration::from_seconds(60), AK::Duration::from_seconds(5)), HTTP::CacheLifetimeStatus::MustRevalidate);
+
+    // Storing response headers excludes the nominated fields, allowing reuse while fresh.
+    auto stored_headers = HTTP::HeaderList::create();
+    HTTP::store_header_and_trailer_fields(*stored_headers, *raw_response_headers);
+    EXPECT(!stored_headers->contains("X-Secret"sv));
+    EXPECT(stored_headers->contains("X-Public"sv));
+    EXPECT_EQ(HTTP::cache_lifetime_status(*request_headers, *stored_headers, AK::Duration::from_seconds(60), AK::Duration::from_seconds(5)), HTTP::CacheLifetimeStatus::Fresh);
+
+    // Mixed qualified and unqualified no-cache still requires revalidation.
+    auto mixed_headers = HTTP::HeaderList::create({
+        { "Cache-Control", "max-age=60, no-cache=\"X-Secret\", no-cache" },
+        { "ETag", "\"v1\"" },
+    });
+    EXPECT_EQ(HTTP::cache_lifetime_status(*request_headers, *mixed_headers, AK::Duration::from_seconds(60), AK::Duration::from_seconds(5)), HTTP::CacheLifetimeStatus::MustRevalidate);
+
+    // Empty qualified argument falls back safely to unqualified revalidation.
+    auto empty_qualified_headers = HTTP::HeaderList::create({
+        { "Cache-Control", "max-age=60, no-cache=\"\"" },
+        { "ETag", "\"v1\"" },
+    });
+    EXPECT_EQ(HTTP::cache_lifetime_status(*request_headers, *empty_qualified_headers, AK::Duration::from_seconds(60), AK::Duration::from_seconds(5)), HTTP::CacheLifetimeStatus::MustRevalidate);
+}
+
+TEST_CASE(vary_key_normalizes_accept_charset)
+{
+    auto response_headers = HTTP::HeaderList::create({ { "Vary", "Accept-Charset" } });
+    auto first = HTTP::create_vary_key(*HTTP::HeaderList::create({ { "Accept-Charset", "utf-8, iso-8859-1;q=0.5" } }), *response_headers);
+    auto second = HTTP::create_vary_key(*HTTP::HeaderList::create({ { "Accept-Charset", "ISO-8859-1;q=0.5, UTF-8" } }), *response_headers);
+    EXPECT(first == second);
+}

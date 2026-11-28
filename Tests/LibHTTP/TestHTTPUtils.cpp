@@ -258,4 +258,72 @@ TEST_CASE(extract_header_values)
     // Other headers: returned as a single-element list regardless of content.
     auto result = HTTP::Header { "Content-Type"sv, "text/html; charset=utf-8"sv }.extract_header_values();
     EXPECT_EQ(result, (Vector<ByteString> { "text/html; charset=utf-8" }));
+
+    // Access-Control-Max-Age = delta-seconds (1*DIGIT).
+    EXPECT_EQ((HTTP::Header { "Access-Control-Max-Age"sv, "600"sv }.extract_header_values()), (Vector<ByteString> { "600" }));
+    EXPECT_EQ((HTTP::Header { "Access-Control-Max-Age"sv, "0"sv }.extract_header_values()), (Vector<ByteString> { "0" }));
+    EXPECT_EQ((HTTP::Header { "Access-Control-Max-Age"sv, ""sv }.extract_header_values()), OptionalNone {});
+    EXPECT_EQ((HTTP::Header { "Access-Control-Max-Age"sv, "-1"sv }.extract_header_values()), OptionalNone {});
+    EXPECT_EQ((HTTP::Header { "Access-Control-Max-Age"sv, "10, 20"sv }.extract_header_values()), OptionalNone {});
+
+    // Access-Control-Allow-Credentials = "true" (case-sensitive).
+    EXPECT_EQ((HTTP::Header { "Access-Control-Allow-Credentials"sv, "true"sv }.extract_header_values()), (Vector<ByteString> { "true" }));
+    EXPECT_EQ((HTTP::Header { "Access-Control-Allow-Credentials"sv, "TRUE"sv }.extract_header_values()), OptionalNone {});
+    EXPECT_EQ((HTTP::Header { "Access-Control-Allow-Credentials"sv, "false"sv }.extract_header_values()), OptionalNone {});
+
+    // Access-Control-Request-Method = token.
+    EXPECT_EQ((HTTP::Header { "Access-Control-Request-Method"sv, "POST"sv }.extract_header_values()), (Vector<ByteString> { "POST" }));
+    EXPECT_EQ((HTTP::Header { "Access-Control-Request-Method"sv, "GET, POST"sv }.extract_header_values()), OptionalNone {});
+}
+
+TEST_CASE(extract_header_list_values_single_header_abnf)
+{
+    auto single_location = HTTP::HeaderList::create({ { "Location", "https://example.com/a" } });
+    auto single_result = single_location->extract_header_list_values("Location"sv);
+    EXPECT(single_result.has<Vector<ByteString>>());
+    EXPECT_EQ(single_result.get<Vector<ByteString>>(), (Vector<ByteString> { "https://example.com/a" }));
+
+    auto duplicate_location = HTTP::HeaderList::create({
+        { "Location", "https://example.com/a" },
+        { "Location", "https://example.com/b" },
+    });
+    EXPECT(duplicate_location->extract_header_list_values("Location"sv).has<HTTP::HeaderList::ExtractHeaderParseFailure>());
+
+    auto duplicate_max_age = HTTP::HeaderList::create({
+        { "Access-Control-Max-Age", "60" },
+        { "Access-Control-Max-Age", "120" },
+    });
+    EXPECT(duplicate_max_age->extract_header_list_values("Access-Control-Max-Age"sv).has<HTTP::HeaderList::ExtractHeaderParseFailure>());
+
+    auto multi_allow_methods = HTTP::HeaderList::create({
+        { "Access-Control-Allow-Methods", "GET" },
+        { "Access-Control-Allow-Methods", "POST" },
+    });
+    auto multi_result = multi_allow_methods->extract_header_list_values("Access-Control-Allow-Methods"sv);
+    EXPECT(multi_result.has<Vector<ByteString>>());
+    EXPECT_EQ(multi_result.get<Vector<ByteString>>(), (Vector<ByteString> { "GET", "POST" }));
+}
+
+TEST_CASE(extract_length)
+{
+    auto valid = HTTP::HeaderList::create({ { "Content-Length", "42" } });
+    EXPECT_EQ(valid->extract_length().get<u64>(), 42u);
+
+    auto duplicate_matching = HTTP::HeaderList::create({
+        { "Content-Length", "42" },
+        { "Content-Length", "42" },
+    });
+    EXPECT_EQ(duplicate_matching->extract_length().get<u64>(), 42u);
+
+    auto duplicate_mismatch = HTTP::HeaderList::create({
+        { "Content-Length", "42" },
+        { "Content-Length", "43" },
+    });
+    EXPECT(duplicate_mismatch->extract_length().has<HTTP::HeaderList::ExtractLengthFailure>());
+
+    auto non_digit = HTTP::HeaderList::create({ { "Content-Length", "+42" } });
+    EXPECT(non_digit->extract_length().has<Empty>());
+
+    auto overflow = HTTP::HeaderList::create({ { "Content-Length", "999999999999999999999999999999" } });
+    EXPECT(overflow->extract_length().has<HTTP::HeaderList::ExtractLengthFailure>());
 }

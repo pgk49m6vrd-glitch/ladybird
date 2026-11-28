@@ -12,6 +12,7 @@
 #include <LibIPC/Encoder.h>
 #include <LibURL/PublicSuffixData.h>
 #include <LibURL/URL.h>
+#include <LibUnicode/IDNA.h>
 
 namespace HTTP::Cookie {
 
@@ -67,15 +68,34 @@ Optional<String> canonicalize_domain(URL::URL const& url)
     if (!url.host().has_value())
         return {};
 
+    // IP addresses are not domain names and bypass IDNA label conversion.
+    if (url.host()->has<IPv4Address>() || url.host()->has<IPv6Address>())
+        return MUST(String::from_utf8(url.serialized_host())).to_ascii_lowercase();
+
     // 1. Convert the host name to a sequence of individual domain name labels.
     // 2. All labels must be one of U-label, A-label, or Non-Reserved LDH (NR-LDH) label (see Section 2.3.1 of [RFC5890]).
     //    If any label is not one of these then abort this algorithm and fail to canonicalize the host name.
     // 3. Convert each U-label to an A-label (see Section 2.3.2.1 of [RFC5890]).
     // 4. If any label is a Fake A-label then abort this algorithm and fail to canonicalize the host name.
     // 5. Concatenate the resulting labels, separated by a %x2E (".") character.
-    // FIXME: Implement the above conversions.
+    auto host = url.serialized_host();
+    if (host.is_empty())
+        return String {};
 
-    return MUST(String::from_utf8(url.serialized_host())).to_ascii_lowercase();
+    Unicode::IDNA::ToAsciiOptions options {
+        .check_hyphens = Unicode::IDNA::CheckHyphens::No,
+        .check_bidi = Unicode::IDNA::CheckBidi::Yes,
+        .check_joiners = Unicode::IDNA::CheckJoiners::Yes,
+        .use_std3_ascii_rules = Unicode::IDNA::UseStd3AsciiRules::No,
+        .transitional_processing = Unicode::IDNA::TransitionalProcessing::No,
+        .verify_dns_length = Unicode::IDNA::VerifyDnsLength::No,
+        .ignore_invalid_punycode = Unicode::IDNA::IgnoreInvalidPunycode::No,
+    };
+    auto ascii_host = Unicode::IDNA::to_ascii(Utf8View { host }, options);
+    if (ascii_host.is_error())
+        return {};
+
+    return ascii_host.release_value().to_ascii_lowercase();
 }
 
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.1.3
