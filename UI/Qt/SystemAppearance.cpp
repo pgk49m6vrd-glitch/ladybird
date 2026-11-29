@@ -22,6 +22,8 @@
 #    undef signals
 #    include <gio/gio.h>
 #    pragma pop_macro("signals")
+#elif defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
 #endif
 
 namespace Ladybird {
@@ -133,9 +135,21 @@ bool SystemAppearance::query_system_prefers_dark() const
 #    if defined(AK_OS_LINUX)
     if (s_portal_prefers_dark.has_value())
         return *s_portal_prefers_dark;
+#    elif defined(AK_OS_WINDOWS)
+    DWORD apps_use_light_theme = 1;
+    DWORD data_size = sizeof(apps_use_light_theme);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme",
+            RRF_RT_REG_DWORD,
+            nullptr,
+            &apps_use_light_theme,
+            &data_size)
+        == ERROR_SUCCESS) {
+        return apps_use_light_theme == 0;
+    }
 #    endif
-    // FIXME: Ask the platform directly where there is no settings portal. While the interface theme overrides Qt's
-    //        color scheme, Qt reports the override, so we keep the appearance we last saw from the system.
     if (m_interface_theme != WebView::ThemePreference::System)
         return m_prefers_dark;
     return QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;
@@ -368,11 +382,18 @@ bool SystemAppearance::prefers_reduced_motion()
         return true;
     return s_portal_animation_duration_factor.has_value() && *s_portal_animation_duration_factor <= 0;
 }
+#    elif defined(AK_OS_WINDOWS)
+bool SystemAppearance::prefers_reduced_motion()
+{
+    BOOL client_area_animation = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &client_area_animation, 0))
+        return !client_area_animation;
+    return false;
+}
 #    else
 bool SystemAppearance::prefers_reduced_motion()
 {
-    // FIXME: Ask the platform.
-    return false;
+    return QGuiApplication::styleHints()->accessibility()->motionPreference() == Qt::MotionPreference::ReducedMotion;
 }
 #    endif
 #endif

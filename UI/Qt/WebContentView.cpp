@@ -664,10 +664,6 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         Web::UIEvents::KeyCode serenity_key;
     };
 
-    // FIXME: Qt does not differentiate between left-and-right modifier keys. Unfortunately, it seems like we would have
-    //        to inspect event.nativeScanCode() / event.nativeVirtualKey() to do so, which has platform-dependent values.
-    //        For now, we default to left keys.
-
     // https://doc.qt.io/qt-6/qt.html#Key-enum
     static constexpr Mapping mappings[] = {
         { Qt::Key_0, Web::UIEvents::Key_0 },
@@ -781,13 +777,60 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key_event(QKeyEvent const& eve
         { Qt::Key_Z, Web::UIEvents::Key_Z },
     };
 
+    // Qt reports generic Key_Shift / Key_Control / Key_Alt / Key_Meta without side information, so inspect the
+    // platform-native virtual key (XKB keysym on X11/Wayland, Carbon keycode on macOS, Win32 VK/scancode on Windows).
+    auto native_virtual_key = event.nativeVirtualKey();
 #if defined(AK_OS_MACOS)
     // Qt reports the Command key as Key_Control and the Control key as Key_Meta on macOS, just as it swaps their
     // modifiers (see get_modifiers_from_qt_keyboard_modifiers()), so swap them back.
+    constexpr quint32 kVK_RightCommand = 0x36;
+    constexpr quint32 kVK_RightShift = 0x3C;
+    constexpr quint32 kVK_RightOption = 0x3D;
+    constexpr quint32 kVK_RightControl = 0x3E;
+    if (event.key() == Qt::Key_Shift)
+        return native_virtual_key == kVK_RightShift ? Web::UIEvents::Key_RightShift : Web::UIEvents::Key_LeftShift;
+    if (event.key() == Qt::Key_Alt)
+        return native_virtual_key == kVK_RightOption ? Web::UIEvents::Key_RightAlt : Web::UIEvents::Key_LeftAlt;
     if (event.key() == Qt::Key_Control)
-        return Web::UIEvents::Key_LeftSuper;
+        return native_virtual_key == kVK_RightCommand ? Web::UIEvents::Key_RightSuper : Web::UIEvents::Key_LeftSuper;
     if (event.key() == Qt::Key_Meta)
-        return Web::UIEvents::Key_LeftControl;
+        return native_virtual_key == kVK_RightControl ? Web::UIEvents::Key_RightControl : Web::UIEvents::Key_LeftControl;
+#elif defined(AK_OS_WINDOWS)
+    auto native_scan_code = event.nativeScanCode();
+    constexpr quint32 vk_rshift = 0xA1;
+    constexpr quint32 vk_rcontrol = 0xA3;
+    constexpr quint32 vk_rmenu = 0xA5;
+    constexpr quint32 vk_rwin = 0x5C;
+    constexpr quint32 scancode_rshift = 0x36;
+    constexpr quint32 scancode_rcontrol = 0x11D;
+    constexpr quint32 scancode_ralt = 0x138;
+    if (event.key() == Qt::Key_Shift)
+        return (native_virtual_key == vk_rshift || native_scan_code == scancode_rshift) ? Web::UIEvents::Key_RightShift : Web::UIEvents::Key_LeftShift;
+    if (event.key() == Qt::Key_Control)
+        return (native_virtual_key == vk_rcontrol || native_scan_code == scancode_rcontrol) ? Web::UIEvents::Key_RightControl : Web::UIEvents::Key_LeftControl;
+    if (event.key() == Qt::Key_Alt)
+        return (native_virtual_key == vk_rmenu || native_scan_code == scancode_ralt) ? Web::UIEvents::Key_RightAlt : Web::UIEvents::Key_LeftAlt;
+    if (event.key() == Qt::Key_AltGr)
+        return Web::UIEvents::Key_RightAlt;
+    if (event.key() == Qt::Key_Meta)
+        return native_virtual_key == vk_rwin ? Web::UIEvents::Key_RightSuper : Web::UIEvents::Key_LeftSuper;
+#else
+    constexpr quint32 xk_shift_r = 0xFFE2;
+    constexpr quint32 xk_control_r = 0xFFE4;
+    constexpr quint32 xk_meta_r = 0xFFE8;
+    constexpr quint32 xk_alt_r = 0xFFEA;
+    constexpr quint32 xk_super_r = 0xFFEC;
+    constexpr quint32 xk_iso_level3_shift = 0xFE03;
+    if (event.key() == Qt::Key_Shift)
+        return native_virtual_key == xk_shift_r ? Web::UIEvents::Key_RightShift : Web::UIEvents::Key_LeftShift;
+    if (event.key() == Qt::Key_Control)
+        return native_virtual_key == xk_control_r ? Web::UIEvents::Key_RightControl : Web::UIEvents::Key_LeftControl;
+    if (event.key() == Qt::Key_Alt)
+        return (native_virtual_key == xk_alt_r || native_virtual_key == xk_iso_level3_shift) ? Web::UIEvents::Key_RightAlt : Web::UIEvents::Key_LeftAlt;
+    if (event.key() == Qt::Key_AltGr)
+        return Web::UIEvents::Key_RightAlt;
+    if (event.key() == Qt::Key_Meta)
+        return (native_virtual_key == xk_super_r || native_virtual_key == xk_meta_r) ? Web::UIEvents::Key_RightSuper : Web::UIEvents::Key_LeftSuper;
 #endif
 
     for (auto const& mapping : mappings) {
@@ -2438,6 +2481,42 @@ static QCursor make_zoom_cursor(bool zoom_in, qreal device_pixel_ratio)
     return QCursor { pixmap, qRound(lens_center.x()), qRound(lens_center.y()) };
 }
 
+static QCursor make_eyedropper_cursor(qreal device_pixel_ratio)
+{
+    static constexpr int size = 24;
+    static constexpr QPoint hotspot { 3, 20 };
+
+    QPixmap pixmap { qRound(size * device_pixel_ratio), qRound(size * device_pixel_ratio) };
+    pixmap.setDevicePixelRatio(device_pixel_ratio);
+    pixmap.fill(Qt::transparent);
+
+    QPainter painter { &pixmap };
+    painter.setRenderHint(QPainter::Antialiasing);
+    QPolygonF tube;
+    tube << QPointF { 3.5, 20.5 }
+         << QPointF { 5.5, 15.5 }
+         << QPointF { 14.0, 7.0 }
+         << QPointF { 17.0, 10.0 }
+         << QPointF { 8.5, 18.5 };
+    auto draw_shape = [&](QColor const& color, qreal width) {
+        painter.setPen(QPen { color, width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin });
+        painter.setBrush(Qt::NoBrush);
+        painter.drawPolygon(tube);
+        painter.setPen(QPen { color, width + 0.5, Qt::SolidLine, Qt::RoundCap });
+        painter.drawLine(QPointF { 12.5, 5.5 }, QPointF { 18.5, 11.5 });
+        painter.setPen(QPen { color, width + 3.0, Qt::SolidLine, Qt::RoundCap });
+        painter.drawLine(QPointF { 16.5, 7.5 }, QPointF { 19.5, 4.5 });
+    };
+    draw_shape(Qt::white, 3.5);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor { 255, 255, 255, 180 });
+    painter.drawPolygon(tube);
+    draw_shape(Qt::black, 1.5);
+    painter.end();
+
+    return QCursor { pixmap, hotspot.x(), hotspot.y() };
+}
+
 void WebContentView::update_cursor(Gfx::Cursor cursor)
 {
     cursor.visit([this](Gfx::StandardCursor standard_cursor) {
@@ -2514,7 +2593,8 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
             setCursor(make_zoom_cursor(false, devicePixelRatioF()));
             break;
         case Gfx::StandardCursor::Eyedropper:
-            // FIXME: No corresponding Qt cursor, default to Arrow
+            setCursor(make_eyedropper_cursor(devicePixelRatioF()));
+            break;
         default:
             setCursor(Qt::ArrowCursor);
             break;

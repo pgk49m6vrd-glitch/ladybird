@@ -829,23 +829,7 @@ Tab& BrowserWindow::create_restored_tab(RestoredSessionTab const& restored, int 
 
 Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, Optional<u64> hub_view_id)
 {
-    cancel_window_close_preflight();
-    if (!hub_view_id.has_value())
-        return create_new_tab(activate_tab, TabLocation::end());
-
-    auto* tab = new Tab(this, hub_view_id);
-
-    // FIXME: Merge with other overload
-    if (m_current_tab == nullptr) {
-        set_current_tab(tab);
-    }
-
-    m_tabs_container->add_tab(tab, "New Tab");
-    if (activate_tab == Web::HTML::ActivateTab::Yes)
-        m_tabs_container->set_current_tab(tab);
-
-    initialize_tab(tab);
-    return *tab;
+    return create_new_tab(activate_tab, TabLocation::end(), hub_view_id);
 }
 
 FullscreenMode& BrowserWindow::fullscreen_mode()
@@ -863,11 +847,11 @@ bool BrowserWindow::has_chrome_in_titlebar()
     return use_native_macos_window_controls() || uses_client_side_decorations();
 }
 
-Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location)
+Tab& BrowserWindow::create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation location, Optional<u64> hub_view_id)
 {
     cancel_window_close_preflight();
 
-    auto* tab = new Tab(this);
+    auto* tab = new Tab(this, hub_view_id);
 
     if (m_current_tab == nullptr) {
         set_current_tab(tab);

@@ -985,15 +985,12 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
 
         m_hub_connection = nullptr;
         auto exit_status = TRY(process.wait_for_termination());
-#    if !defined(AK_OS_WINDOWS)
-        // FIXME: Ask on Windows as well, once the Hub can end an unresponsive browser there.
         if (exit_status == WebView::BrowserProcess::unresponsive_browser_exit_status) {
             if (user_wants_to_replace_unresponsive_browser()) {
                 replace_browser_from_before = time_before_round;
                 continue;
             }
         }
-#    endif
         m_exit_status_if_done = exit_status;
         return {};
     }

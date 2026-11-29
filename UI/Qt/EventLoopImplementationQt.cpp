@@ -265,7 +265,22 @@ void SignalHandlers::dispatch()
 
 int SignalHandlers::add(Function<void(int)>&& handler)
 {
-    int id = ++signals_info()->next_signal_id; // TODO: worry about wrapping and duplicates?
+    auto& info = *signals_info();
+    auto id_in_use = [&](int candidate) {
+        for (auto const& [_, handlers] : info.signal_handlers) {
+            if (handlers->m_handlers.contains(candidate) || handlers->m_handlers_pending.contains(candidate))
+                return true;
+        }
+        return m_handlers.contains(candidate) || m_handlers_pending.contains(candidate);
+    };
+
+    int id = 0;
+    do {
+        if (info.next_signal_id == NumericLimits<int>::max())
+            info.next_signal_id = 0;
+        id = ++info.next_signal_id;
+    } while (id_in_use(id));
+
     if (m_calling_handlers)
         m_handlers_pending.set(id, move(handler));
     else
@@ -418,24 +433,36 @@ static void qt_notifier_activated(Core::Notifier& notifier)
 
 static NonnullOwnPtr<QObject> make_socket_notifier(Core::Notifier& notifier)
 {
-    QSocketNotifier::Type type;
-    switch (notifier.type()) {
-    case Core::Notifier::Type::Read:
-        type = QSocketNotifier::Read;
-        break;
-    case Core::Notifier::Type::Write:
-        type = QSocketNotifier::Write;
-        break;
-    default:
-        TODO();
+    auto type = notifier.type();
+    bool watch_read = has_flag(type, Core::Notifier::Type::Read);
+    bool watch_write = has_flag(type, Core::Notifier::Type::Write);
+    bool watch_exception = has_flag(type, Core::Notifier::Type::Error) || has_flag(type, Core::Notifier::Type::HangUp);
+
+    auto attach_notifier = [&notifier](QSocketNotifier* socket_notifier) {
+        QObject::connect(socket_notifier, &QSocketNotifier::activated, [weak_notifier = notifier.make_weak_ptr()] {
+            if (auto strong_notifier = weak_notifier.strong_ref())
+                qt_notifier_activated(static_cast<Core::Notifier&>(*strong_notifier));
+        });
+    };
+
+    size_t notifier_count = static_cast<size_t>(watch_read) + static_cast<size_t>(watch_write) + static_cast<size_t>(watch_exception);
+    if (notifier_count == 1) {
+        auto qt_type = watch_read ? QSocketNotifier::Read
+            : watch_write         ? QSocketNotifier::Write
+                                  : QSocketNotifier::Exception;
+        auto socket_notifier = make<QSocketNotifier>(notifier.fd(), qt_type);
+        attach_notifier(socket_notifier.ptr());
+        return socket_notifier;
     }
 
-    auto socket_notifier = make<QSocketNotifier>(notifier.fd(), type);
-    QObject::connect(socket_notifier, &QSocketNotifier::activated, [weak_notifier = notifier.make_weak_ptr()] {
-        if (auto notifier = weak_notifier.strong_ref())
-            qt_notifier_activated(static_cast<Core::Notifier&>(*notifier));
-    });
-    return socket_notifier;
+    auto container = make<QObject>();
+    if (watch_read)
+        attach_notifier(new QSocketNotifier(notifier.fd(), QSocketNotifier::Read, container.ptr()));
+    if (watch_write)
+        attach_notifier(new QSocketNotifier(notifier.fd(), QSocketNotifier::Write, container.ptr()));
+    if (watch_exception)
+        attach_notifier(new QSocketNotifier(notifier.fd(), QSocketNotifier::Exception, container.ptr()));
+    return container;
 }
 
 void EventLoopManagerQt::register_notifier(Core::Notifier& notifier)
