@@ -10,6 +10,7 @@
 #include <LibDevTools/Actors/NetworkEventActor.h>
 #include <LibDevTools/DevToolsServer.h>
 #include <LibTextCodec/Decoder.h>
+#include <LibURL/Parser.h>
 
 namespace DevTools {
 
@@ -372,12 +373,73 @@ void NetworkEventActor::get_event_timings(Message const& message)
     send_response(message, move(response));
 }
 
+StringView NetworkEventActor::http_version() const
+{
+    switch (m_timing_info.http_version_alpn_identifier) {
+    case Requests::ALPNHttpVersion::Http1_0:
+        return "HTTP/1.0"sv;
+    case Requests::ALPNHttpVersion::Http1_1:
+        return "HTTP/1.1"sv;
+    case Requests::ALPNHttpVersion::Http2_TLS:
+    case Requests::ALPNHttpVersion::Http2_TCP:
+        return "HTTP/2"sv;
+    case Requests::ALPNHttpVersion::Http3:
+        return "HTTP/3"sv;
+    case Requests::ALPNHttpVersion::None:
+        return "HTTP/1.1"sv;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static bool is_tls_network_error(Requests::NetworkError error)
+{
+    switch (error) {
+    case Requests::NetworkError::SSLHandshakeFailed:
+    case Requests::NetworkError::SSLVerificationFailed:
+    case Requests::NetworkError::SSLSelfSignedCertificate:
+    case Requests::NetworkError::SSLCertificateUnknownIssuer:
+    case Requests::NetworkError::SSLCertificateExpired:
+    case Requests::NetworkError::SSLCertificateNotYetValid:
+    case Requests::NetworkError::SSLCertificateNameMismatch:
+    case Requests::NetworkError::SSLCertificateInvalid:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void NetworkEventActor::get_security_info(Message const& message)
 {
-    // FIXME: Get actual TLS/SSL security information from the connection
+    auto parsed_url = URL::Parser::basic_parse(m_url);
+    bool is_secure_scheme = parsed_url.has_value() && parsed_url->scheme().is_one_of("https"sv, "wss"sv);
+    bool used_tls = is_secure_scheme || m_timing_info.secure_connect_start_microseconds > 0;
+
+    JsonObject security_info;
+    StringView state = "insecure"sv;
+
+    if (used_tls) {
+        if (m_network_error.has_value() && is_tls_network_error(*m_network_error)) {
+            state = "broken"sv;
+            security_info.set("errorMessage"sv, Requests::network_error_to_string(*m_network_error));
+        } else {
+            state = "secure"sv;
+            bool has_hsts = false;
+            for (auto const& header : m_response_headers) {
+                if (header.name.equals_ignoring_ascii_case("strict-transport-security"sv)) {
+                    has_hsts = true;
+                    break;
+                }
+            }
+            security_info.set("hsts"sv, has_hsts);
+            security_info.set("hpkp"sv, false);
+        }
+    }
+
+    security_info.set("state"sv, state);
+
     JsonObject response;
-    response.set("securityInfo"sv, JsonObject {});
-    response.set("state"sv, "insecure"sv);
+    response.set("securityInfo"sv, move(security_info));
+    response.set("state"sv, state);
     send_response(message, move(response));
 }
 

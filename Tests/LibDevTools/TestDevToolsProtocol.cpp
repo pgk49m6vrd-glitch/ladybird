@@ -5714,10 +5714,21 @@ TEST_CASE(network_event_reports_request_metadata)
     auto headers_update = read_resource(client, "network-event"sv, "resources-updated-array"sv);
     EXPECT_EQ(headers_update.get_integer<u64>("browsingContextID"sv).value(), 42u);
     EXPECT_EQ(headers_update.get_integer<u64>("innerWindowId"sv).value(), inner_window_id);
+    auto const& header_updates = headers_update.get_object("resourceUpdates"sv).value();
+    EXPECT_EQ(header_updates.get_string("remoteAddress"sv).value(), "example.test"sv);
+    EXPECT_EQ(header_updates.get_integer<u64>("remotePort"sv).value(), 443u);
+    EXPECT_EQ(header_updates.get_string("httpVersion"sv).value(), "HTTP/1.1"sv);
 
     auto completion_update = read_resource(client, "network-event"sv, "resources-updated-array"sv);
     EXPECT_EQ(completion_update.get_integer<u64>("browsingContextID"sv).value(), 42u);
     EXPECT_EQ(completion_update.get_integer<u64>("innerWindowId"sv).value(), inner_window_id);
+    auto const& completion_updates = completion_update.get_object("resourceUpdates"sv).value();
+    EXPECT(completion_updates.get_bool("securityInfoAvailable"sv).value());
+
+    auto network_actor = network_event.get_string("actor"sv).release_value();
+    auto security_info = client.request(network_actor, "getSecurityInfo"sv);
+    EXPECT_EQ(security_info.get_string("state"sv).value(), "secure"sv);
+    EXPECT_EQ(security_info.get_object("securityInfo"sv)->get_string("state"sv).value(), "secure"sv);
 }
 
 TEST_CASE(network_event_reports_non_utf8_response_headers)

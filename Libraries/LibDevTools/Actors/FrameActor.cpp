@@ -21,6 +21,7 @@
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/DevToolsServer.h>
 #include <LibTextCodec/Decoder.h>
+#include <LibURL/Parser.h>
 #include <LibWebCommon/WebView/ConsoleOutput.h>
 
 namespace DevTools {
@@ -660,11 +661,16 @@ void FrameActor::on_network_response_headers_received(DevToolsDelegate::NetworkR
     resource_updates.set("headersSize"sv, headers_size);
     resource_updates.set("mimeType"sv, mime_type);
     resource_updates.set("fromCache"sv, loaded_from_cache);
-    // FIXME: Get actual HTTP version from response
-    resource_updates.set("httpVersion"sv, "HTTP/1.1"sv);
-    // FIXME: Get actual remote address and port from connection
-    resource_updates.set("remoteAddress"sv, String {});
-    resource_updates.set("remotePort"sv, 0);
+    resource_updates.set("httpVersion"sv, actor.http_version());
+    String remote_address;
+    u16 remote_port = 0;
+    if (auto parsed_url = URL::Parser::basic_parse(actor.url()); parsed_url.has_value()) {
+        if (parsed_url->host().has_value())
+            remote_address = MUST(String::from_utf8(parsed_url->serialized_host()));
+        remote_port = parsed_url->port_or_default();
+    }
+    resource_updates.set("remoteAddress"sv, move(remote_address));
+    resource_updates.set("remotePort"sv, remote_port);
     auto waiting_time = max<i64>(0, (UnixDateTime::now() - actor.start_time()).to_milliseconds());
     resource_updates.set("waitingTime"sv, waiting_time);
     // Mark headers as available
@@ -716,12 +722,14 @@ void FrameActor::on_network_request_finished(DevToolsDelegate::NetworkRequestCom
 
     // Build resource updates object with content and timing info
     JsonObject resource_updates;
+    resource_updates.set("httpVersion"sv, actor.http_version());
     resource_updates.set("contentSize"sv, static_cast<i64>(data.body_size));
     resource_updates.set("transferredSize"sv, static_cast<i64>(data.body_size));
     resource_updates.set("totalTime"sv, total_time);
     // Mark as complete
     resource_updates.set("responseContentAvailable"sv, true);
     resource_updates.set("eventTimingsAvailable"sv, true);
+    resource_updates.set("securityInfoAvailable"sv, true);
 
     JsonObject update_entry;
     update_entry.set("resourceId"sv, static_cast<i64>(data.request_id));

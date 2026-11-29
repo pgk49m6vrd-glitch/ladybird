@@ -13,6 +13,7 @@
 #include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/DevToolsServer.h>
 #include <LibWebCommon/DOM/NodeType.h>
+#include <LibWebCommon/Namespace.h>
 #include <LibWebCommon/WebView/Mutation.h>
 
 namespace DevTools {
@@ -692,8 +693,7 @@ JsonValue WalkerActor::serialize_node(JsonObject const& node) const
     serialized.set("shadowRootMode"sv, JsonValue {});
     serialized.set("traits"sv, JsonObject {});
 
-    // FIXME: De-duplicate this string. LibDevTools currently cannot depend on LibWeb.
-    serialized.set("namespaceURI"sv, "http://www.w3.org/1999/xhtml"sv);
+    serialized.set("namespaceURI"sv, Web::Namespace::HTML_URI);
 
     if (!is_top_level_document) {
         if (auto parent = m_dom_node_to_parent_map.get(&node); parent.has_value() && parent.value()) {
