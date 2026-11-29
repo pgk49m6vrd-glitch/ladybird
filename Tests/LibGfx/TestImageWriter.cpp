@@ -157,3 +157,32 @@ TEST_CASE(test_png)
     TRY_OR_FAIL((test_roundtrip<Gfx::PNGWriter, Gfx::PNGImageDecoderPlugin>(TRY_OR_FAIL(create_test_rgb_bitmap()))));
     TRY_OR_FAIL((test_roundtrip<Gfx::PNGWriter, Gfx::PNGImageDecoderPlugin>(TRY_OR_FAIL(create_test_rgba_bitmap()))));
 }
+
+TEST_CASE(test_png_srgb_and_gamma)
+{
+    auto bitmap = TRY_OR_FAIL(create_test_rgb_bitmap());
+
+    Gfx::PNGWriter::Options options {};
+    options.srgb_rendering_intent = Gfx::PNGSRGBRenderingIntent::Perceptual;
+    options.gamma = 45455;
+
+    auto encoded_data = TRY_OR_FAIL(encode_bitmap<Gfx::PNGWriter>(*bitmap, options));
+    auto encoded_view = StringView { encoded_data.bytes() };
+    EXPECT(encoded_view.contains("sRGB"sv));
+    EXPECT(encoded_view.contains("gAMA"sv));
+
+    auto decoded = TRY_OR_FAIL(expect_single_frame_of_size(*TRY_OR_FAIL(Gfx::PNGImageDecoderPlugin::create(encoded_data)), bitmap->size()));
+    expect_bitmaps_equal(*decoded, *bitmap);
+
+    // iCCP and sRGB are mutually exclusive per PNG spec.
+    u8 dummy_icc[] = { 1, 2, 3, 4 };
+    Gfx::PNGWriter::Options conflicting_options {};
+    conflicting_options.icc_data = ReadonlyBytes { dummy_icc, sizeof(dummy_icc) };
+    conflicting_options.srgb_rendering_intent = Gfx::PNGSRGBRenderingIntent::RelativeColorimetric;
+    EXPECT(encode_bitmap<Gfx::PNGWriter>(*bitmap, conflicting_options).is_error());
+
+    // gAMA must be non-zero.
+    Gfx::PNGWriter::Options zero_gamma_options {};
+    zero_gamma_options.gamma = 0;
+    EXPECT(encode_bitmap<Gfx::PNGWriter>(*bitmap, zero_gamma_options).is_error());
+}

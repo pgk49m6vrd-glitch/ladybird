@@ -133,6 +133,13 @@ ErrorOr<Optional<ReadonlyBytes>> BMPImageDecoderPlugin::icc_data()
         return Error::from_string_literal("BMPImageDecoderPlugin: ICC profile data out of bounds");
     case ImageDecoders::FFI::BMPICCProfile::Embedded:
         return m_context->data.slice(info.icc_profile_offset, info.icc_profile_size);
+    case ImageDecoders::FFI::BMPICCProfile::Synthesized: {
+        size_t len = 0;
+        auto const* ptr = ImageDecoders::FFI::bmp_rust_synthesized_icc_profile(m_context->decoder, &len);
+        if (!ptr || len == 0)
+            return OptionalNone {};
+        return ReadonlyBytes { ptr, len };
+    }
     }
     VERIFY_NOT_REACHED();
 }

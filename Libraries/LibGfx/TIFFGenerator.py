@@ -118,7 +118,7 @@ class ExtraSample(EnumWithExportName):
     UnassociatedAlpha = 2
 
 
-tag_fields = ["id", "types", "counts", "default", "name", "associated_enum", "is_required"]
+tag_fields = ["id", "types", "counts", "default", "name", "associated_enum", "is_required", "allowed_bitmask"]
 
 Tag = namedtuple(
     "Tag",
@@ -126,7 +126,6 @@ Tag = namedtuple(
     defaults=(None,) * len(tag_fields),
 )
 
-# FIXME: Some tag have only a few allowed values, we should ensure that
 known_tags: List[Tag] = [
     Tag("256", [TIFFType.UnsignedShort, TIFFType.UnsignedLong], [1], None, "ImageWidth", is_required=True),
     Tag("257", [TIFFType.UnsignedShort, TIFFType.UnsignedLong], [1], None, "ImageLength", is_required=True),
@@ -153,7 +152,7 @@ known_tags: List[Tag] = [
     Tag("283", [TIFFType.UnsignedRational], [1], None, "YResolution"),
     Tag("284", [TIFFType.UnsignedShort], [1], PlanarConfiguration.Chunky, "PlanarConfiguration", PlanarConfiguration),
     Tag("285", [TIFFType.ASCII], [], None, "PageName"),
-    Tag("292", [TIFFType.UnsignedLong], [1], 0, "T4Options"),
+    Tag("292", [TIFFType.UnsignedLong], [1], 0, "T4Options", allowed_bitmask=0x7),
     Tag("296", [TIFFType.UnsignedShort], [1], ResolutionUnit.Inch, "ResolutionUnit", ResolutionUnit),
     Tag("305", [TIFFType.ASCII], [], None, "Software"),
     Tag("306", [TIFFType.ASCII], [20], None, "DateTime"),
@@ -497,6 +496,22 @@ def generate_tag_handler(tag: Tag) -> str:
             TRY(value[i].visit(
                 []({tiff_type_to_cpp(tag.types[0])} const& v) -> ErrorOr<void> {{
                     if ({not_in_value_list})
+                        return Error::from_string_literal("TIFFImageDecoderPlugin: Invalid value for tag {tag.name}");
+                    return {{}};
+                }},
+                [&](auto const&) -> ErrorOr<void> {{
+                    VERIFY_NOT_REACHED();
+                }})
+            );
+        }}
+"""
+
+    elif tag.allowed_bitmask is not None:
+        check_value = Rf"""
+        for (u32 i = 0; i < value.size(); ++i) {{
+            TRY(value[i].visit(
+                []({tiff_type_to_cpp(tag.types[0])} const& v) -> ErrorOr<void> {{
+                    if ((v & ~{tag.allowed_bitmask}u) != 0)
                         return Error::from_string_literal("TIFFImageDecoderPlugin: Invalid value for tag {tag.name}");
                     return {{}};
                 }},

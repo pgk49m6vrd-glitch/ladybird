@@ -12,6 +12,7 @@
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <AK/FlyString.h>
+#include <AK/Math.h>
 #include <AK/Once.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
@@ -78,7 +79,7 @@ public:
     u16 width() const { return m_style.width; }
     bool contains_glyph(u32 code_point) const { return m_typeface->glyph_id_for_code_point(code_point) > 0; }
     u32 glyph_id_for_code_point(u32 code_point) const { return m_typeface->glyph_id_for_code_point(code_point); }
-    int x_height() const { return m_point_height; } // FIXME: Read from font
+    int x_height() const { return static_cast<int>(AK::round(m_pixel_metrics.x_height)); }
     float width(Utf16View const&) const;
     FlyString const& family() const { return m_typeface->family(); }
 

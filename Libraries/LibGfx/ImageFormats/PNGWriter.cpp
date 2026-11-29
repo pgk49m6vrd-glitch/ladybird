@@ -13,10 +13,23 @@ namespace Gfx {
 
 ErrorOr<ByteBuffer> PNGWriter::encode(Gfx::Bitmap const& bitmap, Options options)
 {
+    if (options.icc_data.has_value() && options.srgb_rendering_intent.has_value())
+        return Error::from_string_literal("PNGWriter: iCCP and sRGB chunks are mutually exclusive");
+    if (options.gamma.has_value() && *options.gamma == 0)
+        return Error::from_string_literal("PNGWriter: gAMA value must be non-zero");
+
     FFI::PNGEncodeOptions ffi_options {};
     if (options.icc_data.has_value()) {
         ffi_options.icc_profile = options.icc_data->data();
         ffi_options.icc_profile_len = options.icc_data->size();
+    }
+    if (options.srgb_rendering_intent.has_value()) {
+        ffi_options.has_srgb = true;
+        ffi_options.srgb_rendering_intent = to_underlying(*options.srgb_rendering_intent);
+    }
+    if (options.gamma.has_value()) {
+        ffi_options.has_gamma = true;
+        ffi_options.gamma = *options.gamma;
     }
     if (options.cicp.has_value()) {
         auto const& cicp = *options.cicp;

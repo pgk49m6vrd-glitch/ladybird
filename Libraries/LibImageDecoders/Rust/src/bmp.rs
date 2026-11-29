@@ -22,6 +22,10 @@ mod compression {
 }
 
 // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wmf/3c289fe1-c42e-42f6-b125-4b5fc49a2b20
+const COLOR_SPACE_CALIBRATED_RGB: u32 = 0x0000_0000;
+const COLOR_SPACE_SRGB: u32 = 0x7352_4742; // 'sRGB'
+const COLOR_SPACE_WINDOWS: u32 = 0x5769_6E20; // 'Win '
+const COLOR_SPACE_PROFILE_LINKED: u32 = 0x4C49_4E4B; // 'LINK'
 const COLOR_SPACE_PROFILE_EMBEDDED: u32 = 0x4D42_4544; // 'MBED'
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +69,7 @@ pub enum BMPBitmapFormat {
 pub enum BMPICCProfile {
     Absent,
     Embedded,
+    Synthesized,
     OutOfBounds,
 }
 
@@ -197,6 +202,9 @@ struct DIBHeader {
     number_of_palette_colors: u32,
     masks: Vec<u32>,
     color_space: u32,
+    endpoints: [[i32; 3]; 3],
+    gammas: [u32; 3],
+    intent: u32,
     profile_data: u32,
     profile_size: u32,
 }
@@ -213,6 +221,7 @@ pub struct BMPDecoder {
     compression: u32,
     number_of_palette_colors: u32,
     masks: Vec<ColorMask>,
+    synthesized_icc_profile: Option<Vec<u8>>,
 }
 
 fn decode_file_header(data: &[u8]) -> Option<usize> {
@@ -329,17 +338,252 @@ fn decode_v3_dib(reader: &mut Reader, dib: &mut DIBHeader) -> Option<()> {
 
 fn decode_v4_dib(reader: &mut Reader, dib: &mut DIBHeader) -> Option<()> {
     dib.color_space = reader.read_u32()?;
-    // Red, green and blue endpoints, then gamma values.
-    reader.skip(36 + 12)
+    for endpoint in &mut dib.endpoints {
+        for coordinate in endpoint {
+            *coordinate = reader.read_i32()?;
+        }
+    }
+    for gamma in &mut dib.gammas {
+        *gamma = reader.read_u32()?;
+    }
+    Some(())
 }
 
 fn decode_v5_dib(reader: &mut Reader, dib: &mut DIBHeader) -> Option<()> {
-    // Intent.
-    reader.skip(4)?;
+    dib.intent = reader.read_u32()?;
     dib.profile_data = reader.read_u32()?;
     dib.profile_size = reader.read_u32()?;
     // Reserved.
     reader.skip(4)
+}
+
+fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            out[row][col] = a[row][0] * b[0][col] + a[row][1] * b[1][col] + a[row][2] * b[2][col];
+        }
+    }
+    out
+}
+
+fn mat3_mul_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mat3_determinant(m: [[f64; 3]; 3]) -> f64 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+fn mat3_inverse(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let det = mat3_determinant(m);
+    if !det.is_finite() || det.abs() < 1e-6 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some([
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
+        ],
+    ])
+}
+
+fn to_s15_fixed_16(value: f64) -> Option<i32> {
+    if !value.is_finite() || !(-32768.0..=32767.0).contains(&value) {
+        return None;
+    }
+    Some((value * 65536.0).round() as i32)
+}
+
+fn build_calibrated_rgb_icc_profile(endpoints: [[i32; 3]; 3], gammas: [u32; 3], intent: u32) -> Option<Vec<u8>> {
+    // Reject missing or implausible gammas (for example all-zero or 0xFFFF_FFFF placeholder fields).
+    for raw_gamma in gammas {
+        let gamma = f64::from(raw_gamma) / 65536.0;
+        if raw_gamma == 0 || !(0.01..=100.0).contains(&gamma) {
+            return None;
+        }
+    }
+
+    let scale_2_30 = f64::from(1u32 << 30);
+    let mut primaries = [[0.0; 3]; 3];
+    let mut column_sums = [0.0; 3];
+    for channel in 0..3 {
+        for component in 0..3 {
+            let value = f64::from(endpoints[channel][component]) / scale_2_30;
+            if !value.is_finite() || value < 0.0 {
+                return None;
+            }
+            primaries[channel][component] = value;
+            column_sums[channel] += value;
+        }
+        if column_sums[channel] < 1e-6 {
+            return None;
+        }
+    }
+
+    // Standard D65 and ICC PCS D50 white points (Y = 1.0).
+    const WHITE_D65: [f64; 3] = [0.950_455_927_051_671_6, 1.0, 1.089_057_750_759_878_4];
+    const WHITE_D50: [f64; 3] = [0.964_202_88, 1.0, 0.824_905_40];
+
+    // Columns of `raw_matrix` are the red, green, and blue endpoints.
+    let raw_matrix = [
+        [primaries[0][0], primaries[1][0], primaries[2][0]],
+        [primaries[0][1], primaries[1][1], primaries[2][1]],
+        [primaries[0][2], primaries[1][2], primaries[2][2]],
+    ];
+
+    // BMP writers use either normalized CIE chromaticities (x + y + z = 1 for each primary, assuming D65 white)
+    // or CIE XYZ tristimulus columns whose sum gives the color space's white point.
+    let is_chromaticity = column_sums.iter().all(|&sum| (sum - 1.0).abs() < 1e-2);
+    let (rgb_to_xyz, source_white) = if is_chromaticity {
+        let inv = mat3_inverse(raw_matrix)?;
+        let scales = mat3_mul_vec(inv, WHITE_D65);
+        if scales.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+            return None;
+        }
+        let matrix = [
+            [raw_matrix[0][0] * scales[0], raw_matrix[0][1] * scales[1], raw_matrix[0][2] * scales[2]],
+            [raw_matrix[1][0] * scales[0], raw_matrix[1][1] * scales[1], raw_matrix[1][2] * scales[2]],
+            [raw_matrix[2][0] * scales[0], raw_matrix[2][1] * scales[1], raw_matrix[2][2] * scales[2]],
+        ];
+        (matrix, WHITE_D65)
+    } else {
+        let white_y = raw_matrix[1][0] + raw_matrix[1][1] + raw_matrix[1][2];
+        if !white_y.is_finite() || white_y < 1e-6 {
+            return None;
+        }
+        let inv_y = 1.0 / white_y;
+        let matrix = [
+            [raw_matrix[0][0] * inv_y, raw_matrix[0][1] * inv_y, raw_matrix[0][2] * inv_y],
+            [raw_matrix[1][0] * inv_y, raw_matrix[1][1] * inv_y, raw_matrix[1][2] * inv_y],
+            [raw_matrix[2][0] * inv_y, raw_matrix[2][1] * inv_y, raw_matrix[2][2] * inv_y],
+        ];
+        if mat3_determinant(matrix).abs() < 1e-6 {
+            return None;
+        }
+        let white = [
+            matrix[0][0] + matrix[0][1] + matrix[0][2],
+            1.0,
+            matrix[2][0] + matrix[2][1] + matrix[2][2],
+        ];
+        (matrix, white)
+    };
+
+    // Chromatically adapt from `source_white` to the ICC D50 PCS illuminant using the Bradford transform.
+    const BRADFORD: [[f64; 3]; 3] = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    const BRADFORD_INV: [[f64; 3]; 3] = [
+        [0.986_992_9, -0.147_054_3, 0.159_962_7],
+        [0.432_305_3, 0.518_360_3, 0.049_291_2],
+        [-0.008_528_7, 0.040_042_8, 0.968_486_7],
+    ];
+    let cone_src = mat3_mul_vec(BRADFORD, source_white);
+    let cone_dst = mat3_mul_vec(BRADFORD, WHITE_D50);
+    if cone_src.iter().any(|&c| !c.is_finite() || c.abs() < 1e-6) {
+        return None;
+    }
+    let scale_diag = [
+        [cone_dst[0] / cone_src[0], 0.0, 0.0],
+        [0.0, cone_dst[1] / cone_src[1], 0.0],
+        [0.0, 0.0, cone_dst[2] / cone_src[2]],
+    ];
+    let adapt = mat3_mul(BRADFORD_INV, mat3_mul(scale_diag, BRADFORD));
+    let rgb_to_xyz_d50 = mat3_mul(adapt, rgb_to_xyz);
+
+    let mut xyz_tags = [[0i32; 3]; 3];
+    for channel in 0..3 {
+        for component in 0..3 {
+            xyz_tags[channel][component] = to_s15_fixed_16(rgb_to_xyz_d50[component][channel])?;
+        }
+    }
+
+    let icc_intent: u32 = match intent {
+        1 => 2, // LCS_GM_BUSINESS -> Saturation
+        2 => 1, // LCS_GM_GRAPHICS -> Media-relative colorimetric
+        8 => 3, // LCS_GM_ABS_COLORIMETRIC -> ICC-absolute colorimetric
+        _ => 0, // LCS_GM_IMAGES / default -> Perceptual
+    };
+
+    const HEADER_SIZE: u32 = 128;
+    const TAG_COUNT: u32 = 7;
+    const TAG_TABLE_END: u32 = HEADER_SIZE + 4 + TAG_COUNT * 12; // 216
+    const XYZ_TAG_SIZE: u32 = 20;
+    const PARA_TAG_SIZE: u32 = 16;
+    const PROFILE_SIZE: u32 = TAG_TABLE_END + 4 * XYZ_TAG_SIZE + 3 * PARA_TAG_SIZE; // 344
+
+    let mut profile = Vec::with_capacity(PROFILE_SIZE as usize);
+    profile.resize(HEADER_SIZE as usize, 0);
+    profile[0..4].copy_from_slice(&PROFILE_SIZE.to_be_bytes());
+    profile[8..12].copy_from_slice(&0x0420_0000u32.to_be_bytes()); // ICC v4.2
+    profile[12..16].copy_from_slice(b"mntr");
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile[36..40].copy_from_slice(b"acsp");
+    profile[64..68].copy_from_slice(&icc_intent.to_be_bytes());
+    // D50 PCS illuminant as s15Fixed16Number.
+    profile[68..72].copy_from_slice(&0x0000_F6D6u32.to_be_bytes());
+    profile[72..76].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    profile[76..80].copy_from_slice(&0x0000_D32Du32.to_be_bytes());
+
+    let tag_entries: [(&[u8; 4], u32, u32); 7] = [
+        (b"wtpt", TAG_TABLE_END, XYZ_TAG_SIZE),
+        (b"rXYZ", TAG_TABLE_END + XYZ_TAG_SIZE, XYZ_TAG_SIZE),
+        (b"gXYZ", TAG_TABLE_END + 2 * XYZ_TAG_SIZE, XYZ_TAG_SIZE),
+        (b"bXYZ", TAG_TABLE_END + 3 * XYZ_TAG_SIZE, XYZ_TAG_SIZE),
+        (b"rTRC", TAG_TABLE_END + 4 * XYZ_TAG_SIZE, PARA_TAG_SIZE),
+        (b"gTRC", TAG_TABLE_END + 4 * XYZ_TAG_SIZE + PARA_TAG_SIZE, PARA_TAG_SIZE),
+        (b"bTRC", TAG_TABLE_END + 4 * XYZ_TAG_SIZE + 2 * PARA_TAG_SIZE, PARA_TAG_SIZE),
+    ];
+    profile.extend_from_slice(&TAG_COUNT.to_be_bytes());
+    for (sig, offset, size) in tag_entries {
+        profile.extend_from_slice(sig);
+        profile.extend_from_slice(&offset.to_be_bytes());
+        profile.extend_from_slice(&size.to_be_bytes());
+    }
+
+    let write_xyz_tag = |out: &mut Vec<u8>, xyz: [i32; 3]| {
+        out.extend_from_slice(b"XYZ ");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        for value in xyz {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    };
+    write_xyz_tag(&mut profile, [0x0000_F6D6, 0x0001_0000, 0x0000_D32D]);
+    for xyz in xyz_tags {
+        write_xyz_tag(&mut profile, xyz);
+    }
+
+    for raw_gamma in gammas {
+        profile.extend_from_slice(b"para");
+        profile.extend_from_slice(&0u32.to_be_bytes());
+        profile.extend_from_slice(&0u16.to_be_bytes()); // Function type 0: Y = X^g
+        profile.extend_from_slice(&0u16.to_be_bytes());
+        profile.extend_from_slice(&raw_gamma.to_be_bytes());
+    }
+
+    debug_assert_eq!(profile.len(), PROFILE_SIZE as usize);
+    Some(profile)
 }
 
 fn is_valid_bitmask_combination(dib_type: DIBType, dib: &DIBHeader) -> bool {
@@ -403,6 +647,9 @@ fn decode_dib(data: &[u8], included_in_ico: bool) -> Option<(BMPDecoder, BMPImag
         number_of_palette_colors: 0,
         masks: Vec::new(),
         color_space: 0,
+        endpoints: [[0; 3]; 3],
+        gammas: [0; 3],
+        intent: 0,
         profile_data: 0,
         profile_size: 0,
     };
@@ -462,19 +709,31 @@ fn decode_dib(data: &[u8], included_in_ico: bool) -> Option<(BMPDecoder, BMPImag
     let mut icc_profile = BMPICCProfile::Absent;
     let mut icc_profile_offset = 0;
     let mut icc_profile_size = 0;
-    // FIXME: Handle linked profiles, the sRGB color spaces, and calibrated RGB endpoints.
-    if dib_type == DIBType::V5
-        && dib.color_space == COLOR_SPACE_PROFILE_EMBEDDED
-        && dib.profile_data != 0
-        && dib.profile_size != 0
-    {
-        let offset = header_size as u64 + u64::from(dib.profile_data);
-        if offset + u64::from(dib.profile_size) > data.len() as u64 {
-            icc_profile = BMPICCProfile::OutOfBounds;
-        } else {
-            icc_profile = BMPICCProfile::Embedded;
-            icc_profile_offset = offset as usize;
-            icc_profile_size = dib.profile_size as usize;
+    let mut synthesized_icc_profile = None;
+    if dib_type >= DIBType::V4 {
+        match dib.color_space {
+            COLOR_SPACE_PROFILE_EMBEDDED if dib_type == DIBType::V5 && dib.profile_data != 0 && dib.profile_size != 0 => {
+                let offset = header_size as u64 + u64::from(dib.profile_data);
+                if offset + u64::from(dib.profile_size) > data.len() as u64 {
+                    icc_profile = BMPICCProfile::OutOfBounds;
+                } else {
+                    icc_profile = BMPICCProfile::Embedded;
+                    icc_profile_offset = offset as usize;
+                    icc_profile_size = dib.profile_size as usize;
+                }
+            }
+            COLOR_SPACE_CALIBRATED_RGB => {
+                if let Some(profile) = build_calibrated_rgb_icc_profile(dib.endpoints, dib.gammas, dib.intent) {
+                    icc_profile = BMPICCProfile::Synthesized;
+                    icc_profile_size = profile.len();
+                    synthesized_icc_profile = Some(profile);
+                }
+            }
+            // Both 'sRGB' and 'Win ' denote standard sRGB, which is Ladybird's default image color space.
+            COLOR_SPACE_SRGB | COLOR_SPACE_WINDOWS => {}
+            // Linked profiles reference local filesystem paths; never read external files from untrusted images.
+            COLOR_SPACE_PROFILE_LINKED => {}
+            _ => {}
         }
     }
 
@@ -521,6 +780,7 @@ fn decode_dib(data: &[u8], included_in_ico: bool) -> Option<(BMPDecoder, BMPImag
         compression: dib.compression,
         number_of_palette_colors: dib.number_of_palette_colors,
         masks,
+        synthesized_icc_profile,
     };
     let info = BMPImageInfo {
         width,
@@ -1020,3 +1280,85 @@ pub unsafe extern "C" fn bmp_rust_decode(
         decoder.decode(data, output, stride).is_some()
     })
 }
+
+/// # Safety
+/// - `decoder` must be a valid pointer returned by `bmp_rust_decoder_new`.
+/// - `out_len` must be a valid writable pointer.
+/// - The returned pointer remains valid until `decoder` is freed with `bmp_rust_decoder_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bmp_rust_synthesized_icc_profile(
+    decoder: *const BMPDecoder,
+    out_len: *mut usize,
+) -> *const u8 {
+    catch_panic_or(std::ptr::null(), || {
+        let Some(out_len) = (unsafe { out_len.as_mut() }) else {
+            return std::ptr::null();
+        };
+        let Some(decoder) = (unsafe { decoder.as_ref() }) else {
+            *out_len = 0;
+            return std::ptr::null();
+        };
+        let Some(profile) = decoder.synthesized_icc_profile.as_deref() else {
+            *out_len = 0;
+            return std::ptr::null();
+        };
+        *out_len = profile.len();
+        profile.as_ptr()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_fxpt2dot30(v: f64) -> i32 {
+        (v * f64::from(1u32 << 30)).round() as i32
+    }
+
+    fn read_s15_fixed_16(bytes: &[u8]) -> f64 {
+        f64::from(i32::from_be_bytes(*bytes.first_chunk::<4>().unwrap())) / 65536.0
+    }
+
+    #[test]
+    fn calibrated_rgb_chromaticities_produce_srgb_d50_matrix() {
+        let endpoints = [
+            [to_fxpt2dot30(0.64), to_fxpt2dot30(0.33), to_fxpt2dot30(0.03)],
+            [to_fxpt2dot30(0.30), to_fxpt2dot30(0.60), to_fxpt2dot30(0.10)],
+            [to_fxpt2dot30(0.15), to_fxpt2dot30(0.06), to_fxpt2dot30(0.79)],
+        ];
+        let gamma_2_2 = (2.2 * 65536.0) as u32;
+        let profile = build_calibrated_rgb_icc_profile(endpoints, [gamma_2_2; 3], 0).unwrap();
+        assert_eq!(profile.len(), 344);
+        assert_eq!(&profile[36..40], b"acsp");
+        // rXYZ starts at 216 + 20 = 236, payload after "XYZ " + 4 zero bytes starts at 244.
+        let rx = read_s15_fixed_16(&profile[244..248]);
+        let ry = read_s15_fixed_16(&profile[248..252]);
+        let rz = read_s15_fixed_16(&profile[252..256]);
+        assert!((rx - 0.4361).abs() < 0.002, "rx={rx}");
+        assert!((ry - 0.2225).abs() < 0.002, "ry={ry}");
+        assert!((rz - 0.0139).abs() < 0.002, "rz={rz}");
+    }
+
+    #[test]
+    fn calibrated_rgb_tristimulus_produces_srgb_d50_matrix() {
+        let endpoints = [
+            [to_fxpt2dot30(0.4124), to_fxpt2dot30(0.2126), to_fxpt2dot30(0.0193)],
+            [to_fxpt2dot30(0.3576), to_fxpt2dot30(0.7152), to_fxpt2dot30(0.1192)],
+            [to_fxpt2dot30(0.1805), to_fxpt2dot30(0.0722), to_fxpt2dot30(0.9505)],
+        ];
+        let gamma_2_2 = (2.2 * 65536.0) as u32;
+        let profile = build_calibrated_rgb_icc_profile(endpoints, [gamma_2_2; 3], 2).unwrap();
+        assert_eq!(u32::from_be_bytes(*profile[64..68].first_chunk::<4>().unwrap()), 1);
+        let rx = read_s15_fixed_16(&profile[244..248]);
+        let ry = read_s15_fixed_16(&profile[248..252]);
+        assert!((rx - 0.4361).abs() < 0.002, "rx={rx}");
+        assert!((ry - 0.2225).abs() < 0.002, "ry={ry}");
+    }
+
+    #[test]
+    fn degenerate_calibrated_rgb_returns_none() {
+        assert!(build_calibrated_rgb_icc_profile([[0; 3]; 3], [0xFFFF_FFFF; 3], 0).is_none());
+        assert!(build_calibrated_rgb_icc_profile([[0; 3]; 3], [0x0002_3333; 3], 0).is_none());
+    }
+}
+

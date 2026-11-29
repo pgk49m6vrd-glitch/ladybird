@@ -14,6 +14,10 @@ pub struct PNGEncodeOptions {
     /// The data for an iCCP chunk, or null.
     pub icc_profile: *const u8,
     pub icc_profile_len: usize,
+    pub has_srgb: bool,
+    pub srgb_rendering_intent: u8,
+    pub has_gamma: bool,
+    pub gamma: u32,
     pub has_cicp: bool,
     pub cicp_color_primaries: u8,
     pub cicp_transfer_function: u8,
@@ -96,6 +100,12 @@ pub unsafe extern "C" fn png_rust_encode(
     if width == 0 || height == 0 || stride < row_bytes {
         return false;
     }
+    if (!options.icc_profile.is_null() && options.has_srgb)
+        || (options.has_srgb && options.srgb_rendering_intent > 3)
+        || (options.has_gamma && options.gamma == 0)
+    {
+        return false;
+    }
     let len = stride * (height as usize - 1) + row_bytes;
     // SAFETY: The caller guarantees that `pixels` is valid for `len` bytes.
     let pixels = unsafe { ak::slice_from_raw_parts(pixels, len) };
@@ -122,6 +132,12 @@ pub unsafe extern "C" fn png_rust_encode(
     let Ok(mut writer) = encoder.write_header() else {
         return false;
     };
+    if options.has_srgb && writer.write_chunk(chunk::sRGB, &[options.srgb_rendering_intent]).is_err() {
+        return false;
+    }
+    if options.has_gamma && writer.write_chunk(chunk::gAMA, &options.gamma.to_be_bytes()).is_err() {
+        return false;
+    }
     if options.has_cicp {
         let cicp = [
             options.cicp_color_primaries,

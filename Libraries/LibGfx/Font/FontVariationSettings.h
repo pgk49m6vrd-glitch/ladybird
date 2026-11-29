@@ -30,7 +30,6 @@ struct FontVariationAxis {
     }
 };
 
-// FIXME: Support other named axes like 'slnt', 'ital', 'opsz', 'GRAD', etc.
 struct FontVariationSettings {
     HashMap<FourCC, float> axes;
 
@@ -52,6 +51,24 @@ struct FontVariationSettings {
     void set_optical_sizing(float value)
     {
         axes.set(FourCC("opsz"), value);
+    }
+
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/dvaraxistag_slnt
+    void set_slant(float value)
+    {
+        axes.set(FourCC("slnt"), value);
+    }
+
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/dvaraxistag_ital
+    void set_italic(float value)
+    {
+        axes.set(FourCC("ital"), value);
+    }
+
+    // https://learn.microsoft.com/en-us/typography/opentype/spec/dvaraxistag_grad
+    void set_grade(float value)
+    {
+        axes.set(FourCC("GRAD"), value);
     }
 
     bool is_empty() const { return axes.is_empty(); }
