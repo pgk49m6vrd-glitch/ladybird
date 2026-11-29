@@ -321,6 +321,10 @@ static WebView::DOMNodeProperties make_applied_style_rules()
 static WebView::DOMNodeProperties make_layout()
 {
     JsonObject properties;
+    properties.set("top"sv, "10px"sv);
+    properties.set("right"sv, "20px"sv);
+    properties.set("bottom"sv, "30px"sv);
+    properties.set("left"sv, "40px"sv);
     properties.set("width"sv, "100px"sv);
     properties.set("height"sv, "50px"sv);
     properties.set("border-top-width"sv, 1);
@@ -5594,6 +5598,10 @@ TEST_CASE(styles_and_stylesheets)
     layout_request.set("type"sv, "getLayout"sv);
     layout_request.set("node"sv, div_actor);
     auto layout = client.request(move(layout_request));
+    EXPECT_EQ(layout.get_string("top"sv).value(), "10px"sv);
+    EXPECT_EQ(layout.get_string("right"sv).value(), "20px"sv);
+    EXPECT_EQ(layout.get_string("bottom"sv).value(), "30px"sv);
+    EXPECT_EQ(layout.get_string("left"sv).value(), "40px"sv);
     EXPECT_EQ(layout.get_string("width"sv).value(), "100px"sv);
     EXPECT_EQ(layout.get_string("margin-top"sv).value(), "5px"sv);
 

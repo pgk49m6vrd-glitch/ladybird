@@ -7,6 +7,7 @@
 #include <LibDevTools/Actors/AccessibilityNodeActor.h>
 #include <LibDevTools/Actors/AccessibilityWalkerActor.h>
 #include <LibDevTools/Actors/TabActor.h>
+#include <LibDevTools/DevToolsDelegate.h>
 #include <LibDevTools/DevToolsServer.h>
 
 namespace DevTools {
@@ -45,15 +46,24 @@ void AccessibilityWalkerActor::handle_message(Message const& message)
     }
 
     if (message.type == "highlightAccessible"sv) {
-        // FIXME: Highlight things.
+        auto highlighted = false;
+        if (auto accessible = message.data.get_string("accessible"sv); accessible.has_value()) {
+            if (auto node = accessibility_node(*accessible); node.has_value()) {
+                if (auto tab = m_tab.strong_ref()) {
+                    devtools().delegate().highlight_dom_node(tab->description(), node->identifier.id, {});
+                    highlighted = true;
+                }
+            }
+        }
         JsonObject response;
-        response.set("value"sv, false);
+        response.set("value"sv, highlighted);
         send_response(message, move(response));
         return;
     }
 
     if (message.type == "unhighlight"sv) {
-        // FIXME: Unhighlight things.
+        if (auto tab = m_tab.strong_ref())
+            devtools().delegate().clear_highlighted_dom_node(tab->description());
         send_response(message, JsonObject {});
         return;
     }
@@ -136,6 +146,14 @@ Optional<Node> AccessibilityWalkerActor::accessibility_node(StringView actor)
     auto identifier = NodeIdentifier::for_node(node);
 
     return Node { .node = node, .identifier = move(identifier), .tab = tab.release_nonnull() };
+}
+
+Optional<Node> AccessibilityWalkerActor::accessibility_node_by_id(Web::UniqueNodeID node_id)
+{
+    auto actor = m_node_id_to_actor_map.get(node_id);
+    if (!actor.has_value())
+        return {};
+    return accessibility_node(*actor);
 }
 
 Optional<Node> AccessibilityWalkerActor::parent_of_accessibility_node_for(WeakPtr<AccessibilityWalkerActor> const& weak_walker, Node const& accessibility_node)

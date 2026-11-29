@@ -21,7 +21,9 @@
 #endif
 #include <LibFileSystem/FileSystem.h>
 
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#else
 #    include <unistd.h>
 #endif
 
@@ -322,11 +324,19 @@ FirefoxClient::~FirefoxClient()
 
 bool FirefoxClient::is_running() const
 {
+    if (!m_process_id.has_value())
+        return false;
+
 #if defined(AK_OS_WINDOWS)
-    // FIXME: Implement actual live-process detection for this PID on Windows.
-    return m_process_id.has_value();
+    HANDLE process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(*m_process_id));
+    if (!process_handle)
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD exit_code = 0;
+    bool running = GetExitCodeProcess(process_handle, &exit_code) && exit_code == STILL_ACTIVE;
+    CloseHandle(process_handle);
+    return running;
 #else
-    return m_process_id.has_value() && !Core::System::kill(*m_process_id, 0).is_error();
+    return !Core::System::kill(*m_process_id, 0).is_error();
 #endif
 }
 

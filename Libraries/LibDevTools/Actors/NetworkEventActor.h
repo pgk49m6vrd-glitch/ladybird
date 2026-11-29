@@ -27,6 +27,7 @@ public:
     u64 request_id() const { return m_request_id; }
     u64 browsing_context_id() const { return m_browsing_context_id; }
     u64 inner_window_id() const { return m_inner_window_id; }
+    UnixDateTime start_time() const { return m_start_time; }
 
     void set_request_info(String url, String method, UnixDateTime start_time, Vector<HTTP::Header> request_headers, ByteBuffer request_body, Optional<String> initiator_type);
     void set_browsing_context_ids(u64 browsing_context_id, u64 inner_window_id);

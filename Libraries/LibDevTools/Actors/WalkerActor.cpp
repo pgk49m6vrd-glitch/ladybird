@@ -474,11 +474,19 @@ void WalkerActor::handle_message(Message const& message)
         if (auto selected_node = find_node_by_selector(ancestor_node->node, *selector); selected_node.has_value()) {
             response.set("node"sv, serialize_node(*selected_node));
 
-            if (auto parent = m_dom_node_to_parent_map.get(&selected_node.value()); parent.value() && parent.value() != &ancestor_node->node) {
-                // FIXME: Should this be a stack of nodes leading to `ancestor_node`?
+            Vector<JsonObject const*> ancestor_chain;
+            auto const* current = &selected_node.value();
+            while (true) {
+                auto parent = m_dom_node_to_parent_map.get(current);
+                if (!parent.has_value() || !parent.value() || parent.value() == &ancestor_node->node)
+                    break;
+                ancestor_chain.append(parent.value());
+                current = parent.value();
+            }
+            if (!ancestor_chain.is_empty()) {
                 JsonArray new_parents;
-                new_parents.must_append(serialize_node(*parent.value()));
-
+                for (size_t i = ancestor_chain.size(); i-- > 0;)
+                    new_parents.must_append(serialize_node(*ancestor_chain[i]));
                 response.set("newParents"sv, move(new_parents));
             }
         }

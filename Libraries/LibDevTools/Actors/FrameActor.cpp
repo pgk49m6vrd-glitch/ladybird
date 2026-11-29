@@ -665,8 +665,8 @@ void FrameActor::on_network_response_headers_received(DevToolsDelegate::NetworkR
     // FIXME: Get actual remote address and port from connection
     resource_updates.set("remoteAddress"sv, String {});
     resource_updates.set("remotePort"sv, 0);
-    // FIXME: Calculate actual waiting time (time between request sent and first byte received)
-    resource_updates.set("waitingTime"sv, 0);
+    auto waiting_time = max<i64>(0, (UnixDateTime::now() - actor.start_time()).to_milliseconds());
+    resource_updates.set("waitingTime"sv, waiting_time);
     // Mark headers as available
     resource_updates.set("responseHeadersAvailable"sv, true);
 

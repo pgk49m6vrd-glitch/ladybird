@@ -16,6 +16,7 @@ set(SOURCES
     Actors/IndexedDBActor.cpp
     Actors/InspectorActor.cpp
     Actors/LayoutInspectorActor.cpp
+    Actors/LongStringActor.cpp
     Actors/NetworkEventActor.cpp
     Actors/NetworkParentActor.cpp
     Actors/NodeActor.cpp

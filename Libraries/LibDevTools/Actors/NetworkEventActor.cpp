@@ -329,19 +329,24 @@ void NetworkEventActor::get_response_content(Message const& message)
 
 void NetworkEventActor::get_event_timings(Message const& message)
 {
-    // Convert microseconds to milliseconds for HAR format
-    auto dns_time = (m_timing_info.domain_lookup_end_microseconds - m_timing_info.domain_lookup_start_microseconds) / 1000;
-    auto connect_time = (m_timing_info.connect_end_microseconds - m_timing_info.connect_start_microseconds) / 1000;
+    auto duration_ms = [](i64 start_us, i64 end_us) -> i64 {
+        return max<i64>(0, end_us - start_us) / 1000;
+    };
+
+    // Convert microseconds to milliseconds for HAR format.
+    auto blocked_time = max<i64>(0, m_timing_info.domain_lookup_start_microseconds) / 1000;
+    auto dns_time = duration_ms(m_timing_info.domain_lookup_start_microseconds, m_timing_info.domain_lookup_end_microseconds);
+    auto connect_time = duration_ms(m_timing_info.connect_start_microseconds, m_timing_info.connect_end_microseconds);
     auto ssl_time = m_timing_info.secure_connect_start_microseconds > 0
-        ? (m_timing_info.connect_end_microseconds - m_timing_info.secure_connect_start_microseconds) / 1000
+        ? duration_ms(m_timing_info.secure_connect_start_microseconds, m_timing_info.connect_end_microseconds)
         : 0;
-    auto send_time = (m_timing_info.response_start_microseconds - m_timing_info.request_start_microseconds) / 1000;
-    // FIXME: Calculate actual time waiting for server response (TTFB)
-    auto wait_time = 0;
-    auto receive_time = (m_timing_info.response_end_microseconds - m_timing_info.response_start_microseconds) / 1000;
+    auto send_time = duration_ms(m_timing_info.connect_end_microseconds, m_timing_info.request_start_microseconds);
+    // Time from starting the request transfer (CURLINFO_PRETRANSFER_TIME_T) to first response byte (CURLINFO_STARTTRANSFER_TIME_T).
+    auto wait_time = duration_ms(m_timing_info.request_start_microseconds, m_timing_info.response_start_microseconds);
+    auto receive_time = duration_ms(m_timing_info.response_start_microseconds, m_timing_info.response_end_microseconds);
 
     JsonObject timings;
-    timings.set("blocked"sv, 0);
+    timings.set("blocked"sv, blocked_time);
     timings.set("dns"sv, dns_time);
     timings.set("connect"sv, connect_time);
     timings.set("ssl"sv, ssl_time);
@@ -349,12 +354,21 @@ void NetworkEventActor::get_event_timings(Message const& message)
     timings.set("wait"sv, wait_time);
     timings.set("receive"sv, receive_time);
 
-    auto total_time = dns_time + connect_time + send_time + wait_time + receive_time;
+    JsonObject offsets;
+    offsets.set("blocked"sv, 0);
+    offsets.set("dns"sv, m_timing_info.domain_lookup_start_microseconds / 1000);
+    offsets.set("connect"sv, m_timing_info.connect_start_microseconds / 1000);
+    offsets.set("ssl"sv, m_timing_info.secure_connect_start_microseconds / 1000);
+    offsets.set("send"sv, m_timing_info.connect_end_microseconds / 1000);
+    offsets.set("wait"sv, m_timing_info.request_start_microseconds / 1000);
+    offsets.set("receive"sv, m_timing_info.response_start_microseconds / 1000);
+
+    auto total_time = blocked_time + dns_time + connect_time + send_time + wait_time + receive_time;
 
     JsonObject response;
     response.set("timings"sv, move(timings));
     response.set("totalTime"sv, total_time);
-    response.set("offsets"sv, JsonObject {});
+    response.set("offsets"sv, move(offsets));
     send_response(message, move(response));
 }
 

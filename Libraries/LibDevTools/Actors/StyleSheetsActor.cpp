@@ -6,6 +6,7 @@
 
 #include <AK/JsonObject.h>
 #include <LibDevTools/Actors/InspectorActor.h>
+#include <LibDevTools/Actors/LongStringActor.h>
 #include <LibDevTools/Actors/StyleSheetsActor.h>
 #include <LibDevTools/Actors/TabActor.h>
 #include <LibDevTools/DevToolsDelegate.h>
@@ -89,10 +90,14 @@ void StyleSheetsActor::style_sheet_source_received(Web::CSS::StyleSheetIdentifie
     if (!pending_message.has_value())
         return;
 
-    // FIXME: Support the `longString` message type so that we don't have to send the entire style sheet
-    //        source at once for large sheets.
     JsonObject response;
-    response.set("text"sv, source.to_utf8());
+    if (source.length_in_code_units() >= LongStringActor::LONG_STRING_LENGTH) {
+        auto& long_string = devtools().register_actor<LongStringActor>(move(source));
+        add_child_actor(long_string);
+        response.set("text"sv, long_string.serialize());
+    } else {
+        response.set("text"sv, source.to_utf8());
+    }
     send_response(*pending_message, move(response));
 }
 

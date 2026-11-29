@@ -31,6 +31,7 @@ class HighlighterActor;
 class IndexedDBActor;
 class InspectorActor;
 class LayoutInspectorActor;
+class LongStringActor;
 class NetworkEventActor;
 class NetworkParentActor;
 class NodeActor;

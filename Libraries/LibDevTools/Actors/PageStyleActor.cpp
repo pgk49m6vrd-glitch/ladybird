@@ -37,8 +37,10 @@ static void received_layout(JsonObject& response, JsonValue const& node_box_sizi
         response.set(key, node_box_sizing.as_object().get(key).value_or(String {}));
     };
 
-    // FIXME: This response should also contain "top", "right", "bottom", and "left", but our box model metrics in
-    //        WebContent do not provide this information.
+    set_computed_value("top"sv);
+    set_computed_value("right"sv);
+    set_computed_value("bottom"sv);
+    set_computed_value("left"sv);
 
     set_computed_value("width"sv);
     set_computed_value("height"sv);

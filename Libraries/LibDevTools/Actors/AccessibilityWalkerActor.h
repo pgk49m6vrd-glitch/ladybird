@@ -25,6 +25,7 @@ public:
 
     static Optional<Node> accessibility_node_for(WeakPtr<AccessibilityWalkerActor> const&, StringView actor);
     Optional<Node> accessibility_node(StringView actor);
+    Optional<Node> accessibility_node_by_id(Web::UniqueNodeID);
 
     static Optional<Node> parent_of_accessibility_node_for(WeakPtr<AccessibilityWalkerActor> const&, Node const&);
     Optional<Node> parent_of_accessibility_node(Node const&);

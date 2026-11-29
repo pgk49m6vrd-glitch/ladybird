@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <AK/HashMap.h>
 #include <AK/NonnullRefPtr.h>
+#include <AK/String.h>
 #include <LibDevTools/Actor.h>
 #include <LibDevTools/Forward.h>
 
@@ -23,6 +25,10 @@ private:
     PreferenceActor(DevToolsServer&, String name);
 
     virtual void handle_message(Message const&) override;
+
+    HashMap<String, bool> m_bool_prefs;
+    HashMap<String, i64> m_int_prefs;
+    HashMap<String, String> m_char_prefs;
 };
 
 }
