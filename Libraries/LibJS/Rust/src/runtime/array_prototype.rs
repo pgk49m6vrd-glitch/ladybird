@@ -19,7 +19,9 @@ use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{call_function_object, construct, get_function_realm, length_of_array_like};
-use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, compare_array_elements, sort_indexed_properties};
+use crate::runtime::array::{
+    ARRAY_OBJECT_METHODS, Array, FastSort, Holes, compare_array_elements, sort_indexed_properties,
+};
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
@@ -1107,7 +1109,12 @@ impl ArrayPrototype {
         };
 
         // 5. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, skip-holes).
-        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::SkipHoles)?;
+        let fast_sort = if comparefn_function.is_none() {
+            FastSort::DefaultArray
+        } else {
+            FastSort::None
+        };
+        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::SkipHoles, fast_sort)?;
 
         // 6. Let itemCount be the number of elements in sortedList.
         let item_count = sorted_list.len() as u64;
@@ -1509,7 +1516,13 @@ impl ArrayPrototype {
         };
 
         // 6. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
-        let sorted_list = sort_indexed_properties(vm, &object, length, &sort_compare, Holes::ReadThroughHoles)?;
+        let fast_sort = if comparefn_function.is_none() {
+            FastSort::DefaultArray
+        } else {
+            FastSort::None
+        };
+        let sorted_list =
+            sort_indexed_properties(vm, &object, length, &sort_compare, Holes::ReadThroughHoles, fast_sort)?;
 
         // 7. Let j be 0.
         // 8. Repeat, while j < len,

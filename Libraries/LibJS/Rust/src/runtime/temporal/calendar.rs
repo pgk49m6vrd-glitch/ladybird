@@ -1511,8 +1511,7 @@ pub fn non_iso_calendar_date_to_iso(
         fields_month as u8
     };
 
-    // 6. Let daysInMonth be CalendarDaysInMonth(calendar, fields.[[Year]], fields.[[Month]]).
-    // FIXME: Spec issue: We should use the `month` value that we just constrained.
+    // 6. Let daysInMonth be CalendarDaysInMonth(calendar, fields.[[Year]], month).
     let days_in_month = calendar_days_in_month(calendar, fields_year, month);
 
     // 7. If fields.[[Day]] > daysInMonth, then

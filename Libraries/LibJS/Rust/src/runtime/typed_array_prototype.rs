@@ -15,8 +15,8 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{call_function_object, checked_js_string_length_sum, species_constructor};
-use crate::runtime::array::{Holes, sort_indexed_properties};
-use crate::runtime::array_buffer::{ElementType, Order, clone_array_buffer};
+use crate::runtime::array::{FastSort, Holes, sort_indexed_properties};
+use crate::runtime::array_buffer::{ElementType, Order, clone_array_buffer, numeric_to_raw_bytes};
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::completion::{Must, ThrowCompletionOr};
@@ -1044,43 +1044,13 @@ impl TypedArrayPrototype {
         // 17. Set final to min(final, len).
         final_ = final_.min(length);
 
-        // The int32 fast path uses a bulk memcpy — so it's only safe for a non-shared buffer; a shared buffer falls through
+        // The fast path uses a bulk memcpy — so it's only safe for a non-shared buffer; a shared buffer falls through
         // to the per-element SetValueInBuffer loop below (a tear-free relaxed-atomic write per element).
-        if value.is_int32() && !typed_array.viewed_array_buffer().is_shared_array_buffer() {
-            let int_value = value.as_i32();
-            let fast_fill = |element: &[u8]| fast_typed_array_fill(&typed_array, k, final_, element);
-            match typed_array.kind() {
-                Kind::Uint8Array => {
-                    fast_fill(&(int_value as u8).to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                Kind::Uint16Array => {
-                    fast_fill(&(int_value as u16).to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                Kind::Uint32Array => {
-                    fast_fill(&(int_value as u32).to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                Kind::Int8Array => {
-                    fast_fill(&(int_value as i8).to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                Kind::Int16Array => {
-                    fast_fill(&(int_value as i16).to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                Kind::Int32Array => {
-                    fast_fill(&int_value.to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                Kind::Uint8ClampedArray => {
-                    fast_fill(&(int_value.clamp(0, 255) as u8).to_le_bytes());
-                    return Ok(Value::from_object(typed_array));
-                }
-                // FIXME: Support more TypedArray kinds.
-                _ => {}
-            }
+        if !typed_array.viewed_array_buffer().is_shared_array_buffer() {
+            let element_type = typed_array.kind().element_type();
+            let raw_bytes = numeric_to_raw_bytes(vm, element_type, value, cfg!(target_endian = "little"));
+            fast_typed_array_fill(&typed_array, k, final_, &raw_bytes[..element_type.size()]);
+            return Ok(Value::from_object(typed_array));
         }
 
         // 18. Repeat, while k < final,
@@ -2204,8 +2174,19 @@ impl TypedArrayPrototype {
         };
 
         // 7. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
-        let sorted_list =
-            sort_indexed_properties(vm, &typed_array, length as u64, &sort_compare, Holes::ReadThroughHoles)?;
+        let fast_sort = if comparefn.is_none() {
+            FastSort::TypedArrayNumeric
+        } else {
+            FastSort::None
+        };
+        let sorted_list = sort_indexed_properties(
+            vm,
+            &typed_array,
+            length as u64,
+            &sort_compare,
+            Holes::ReadThroughHoles,
+            fast_sort,
+        )?;
 
         // 8. Let j be 0.
         // 9. Repeat, while j < len,
@@ -2483,8 +2464,19 @@ impl TypedArrayPrototype {
         };
 
         // 8. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
-        let sorted_list =
-            sort_indexed_properties(vm, &typed_array, length as u64, &sort_compare, Holes::ReadThroughHoles)?;
+        let fast_sort = if comparefn.is_none() {
+            FastSort::TypedArrayNumeric
+        } else {
+            FastSort::None
+        };
+        let sorted_list = sort_indexed_properties(
+            vm,
+            &typed_array,
+            length as u64,
+            &sort_compare,
+            Holes::ReadThroughHoles,
+            fast_sort,
+        )?;
 
         // 9. Let j be 0.
         // 10. Repeat, while j < len,

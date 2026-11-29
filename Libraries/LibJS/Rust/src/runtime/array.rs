@@ -513,6 +513,68 @@ pub enum Holes {
     ReadThroughHoles,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastSort {
+    None,
+    DefaultArray,
+    TypedArrayNumeric,
+}
+
+fn format_i32_ascii(value: i32, buffer: &mut [u8; 12]) -> &[u8] {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut position = buffer.len();
+    if magnitude == 0 {
+        position -= 1;
+        buffer[position] = b'0';
+    } else {
+        while magnitude > 0 {
+            position -= 1;
+            buffer[position] = b'0' + (magnitude % 10) as u8;
+            magnitude /= 10;
+        }
+        if negative {
+            position -= 1;
+            buffer[position] = b'-';
+        }
+    }
+    &buffer[position..]
+}
+
+fn compare_i32_lexicographically(lhs: i32, rhs: i32) -> core::cmp::Ordering {
+    if lhs == rhs {
+        return core::cmp::Ordering::Equal;
+    }
+    let mut lhs_buffer = [0u8; 12];
+    let mut rhs_buffer = [0u8; 12];
+    format_i32_ascii(lhs, &mut lhs_buffer).cmp(format_i32_ascii(rhs, &mut rhs_buffer))
+}
+
+fn compare_typed_array_values(lhs: Value, rhs: Value) -> core::cmp::Ordering {
+    if lhs.is_bigint() {
+        return lhs.as_bigint().big_integer().cmp(rhs.as_bigint().big_integer());
+    }
+    match (lhs.is_nan(), rhs.is_nan()) {
+        (true, true) => return core::cmp::Ordering::Equal,
+        (true, false) => return core::cmp::Ordering::Greater,
+        (false, true) => return core::cmp::Ordering::Less,
+        (false, false) => {}
+    }
+    let lhs_f64 = lhs.as_f64();
+    let rhs_f64 = rhs.as_f64();
+    if lhs_f64 < rhs_f64 {
+        core::cmp::Ordering::Less
+    } else if lhs_f64 > rhs_f64 {
+        core::cmp::Ordering::Greater
+    } else if lhs.is_negative_zero() && rhs.is_positive_zero() {
+        core::cmp::Ordering::Less
+    } else if lhs.is_positive_zero() && rhs.is_negative_zero() {
+        core::cmp::Ordering::Greater
+    } else {
+        core::cmp::Ordering::Equal
+    }
+}
+
 // 23.1.3.30.1 SortIndexedProperties ( obj, len, SortCompare, holes ), https://tc39.es/ecma262/#sec-sortindexedproperties
 pub fn sort_indexed_properties<'vm>(
     vm: &'vm Vm,
@@ -520,9 +582,14 @@ pub fn sort_indexed_properties<'vm>(
     length: u64,
     sort_compare: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
     holes: Holes,
+    fast_sort: FastSort,
 ) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
     // 1. Let items be a new empty List.
     let items = MarkedVec::new(vm);
+    let mut all_strings = fast_sort == FastSort::DefaultArray;
+    let mut all_int32 = fast_sort == FastSort::DefaultArray;
+    let mut all_numbers = fast_sort == FastSort::TypedArrayNumeric;
+    let mut all_bigints = fast_sort == FastSort::TypedArrayNumeric;
 
     // 2. Let k be 0.
     // 3. Repeat, while k < len,
@@ -549,6 +616,19 @@ pub fn sort_indexed_properties<'vm>(
             // i. Let kValue be ? Get(obj, Pk).
             let k_value = object.get(vm, &property_key)?;
 
+            if all_strings && !k_value.is_string() {
+                all_strings = false;
+            }
+            if all_int32 && !k_value.is_int32() {
+                all_int32 = false;
+            }
+            if all_numbers && !k_value.is_number() {
+                all_numbers = false;
+            }
+            if all_bigints && !k_value.is_bigint() {
+                all_bigints = false;
+            }
+
             // ii. Append kValue to items.
             items.push(k_value);
         }
@@ -558,28 +638,56 @@ pub fn sort_indexed_properties<'vm>(
 
     // 4. Sort items using an implementation-defined sequence of calls to SortCompare. If any such call returns an abrupt completion, stop before performing any further calls to SortCompare or steps in this algorithm and return that Completion Record.
 
-    // Perform sorting by merge sort. This isn't as efficient compared to quick sort, but
-    // quicksort can't be used in all cases because the spec requires Array.prototype.sort()
-    // to be stable. FIXME: when initially scanning through the array, maintain a flag
-    // for if an unstable sort would be indistinguishable from a stable sort (such as just
-    // just strings or numbers), and in that case use quick sort instead for better performance.
+    // When no custom comparator is supplied and every element belongs to a primitive domain where equal sort keys
+    // are indistinguishable (all strings or all Int32s under default lexicographical sort, or all Numbers / all BigInts
+    // under TypedArray numeric sort), an unstable in-place sort is unobservable and avoids merge-sort allocations.
+    if items.len() > 1 {
+        if all_strings {
+            items
+                .values_mut()
+                .sort_unstable_by(|lhs, rhs| {
+                    compare_code_units_ordering(
+                        lhs.as_string().utf16_string_view(),
+                        rhs.as_string().utf16_string_view(),
+                    )
+                });
+            return Ok(items);
+        }
+        if all_int32 {
+            items
+                .values_mut()
+                .sort_unstable_by(|lhs, rhs| compare_i32_lexicographically(lhs.as_i32(), rhs.as_i32()));
+            return Ok(items);
+        }
+        if all_numbers || all_bigints {
+            items
+                .values_mut()
+                .sort_unstable_by(|lhs, rhs| compare_typed_array_values(*lhs, *rhs));
+            return Ok(items);
+        }
+    }
+
     array_merge_sort(vm, sort_compare, &items)?;
 
     // 5. Return items.
     Ok(items)
 }
 
-/// AK::Utf16View::operator<=>: the code units in order, then the lengths.
-fn compare_code_units(lhs: Utf16View<'_>, rhs: Utf16View<'_>) -> f64 {
+fn compare_code_units_ordering(lhs: Utf16View<'_>, rhs: Utf16View<'_>) -> core::cmp::Ordering {
     let common_length = lhs.length_in_code_units().min(rhs.length_in_code_units());
     for index in 0..common_length {
         let lhs_code_unit = lhs.code_unit_at(index);
         let rhs_code_unit = rhs.code_unit_at(index);
         if lhs_code_unit != rhs_code_unit {
-            return if lhs_code_unit < rhs_code_unit { -1.0 } else { 1.0 };
+            return lhs_code_unit.cmp(&rhs_code_unit);
         }
     }
-    match lhs.length_in_code_units().cmp(&rhs.length_in_code_units()) {
+    lhs.length_in_code_units().cmp(&rhs.length_in_code_units())
+}
+
+/// AK::Utf16View::operator<=>: the code units in order, then the lengths.
+fn compare_code_units(lhs: Utf16View<'_>, rhs: Utf16View<'_>) -> f64 {
+    match compare_code_units_ordering(lhs, rhs) {
         core::cmp::Ordering::Less => -1.0,
         core::cmp::Ordering::Equal => 0.0,
         core::cmp::Ordering::Greater => 1.0,

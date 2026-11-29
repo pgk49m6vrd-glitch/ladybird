@@ -610,9 +610,11 @@ fn print_proxy_object(
 ) -> io::Result<()> {
     print_type(print_context, "Proxy")?;
     js_out(print_context, "\n  target: ")?;
-    print_value(print_context, Value::from_object(proxy_object.target()), seen_objects)?;
+    let target = proxy_object.target().map_or(Value::NULL, Value::from_object);
+    print_value(print_context, target, seen_objects)?;
     js_out(print_context, "\n  handler: ")?;
-    print_value(print_context, Value::from_object(proxy_object.handler()), seen_objects)
+    let handler = proxy_object.handler().map_or(Value::NULL, Value::from_object);
+    print_value(print_context, handler, seen_objects)
 }
 
 fn print_string_property(

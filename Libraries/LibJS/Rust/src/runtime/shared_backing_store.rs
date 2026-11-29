@@ -226,11 +226,45 @@ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
     .collect()
 }
 
-// FIXME: Find out on Windows when a pipe has lost its reader. Until then, the stores of a message stay for as long as
-//        the process does.
 #[cfg(windows)]
-fn take_pins_nothing_holds(_: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
-    Vec::new()
+fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
+    use core::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_NO_DATA: u32 = 232;
+
+    unsafe extern "system" {
+        fn WriteFile(
+            file: *mut c_void,
+            buffer: *const u8,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    // A zero-byte WriteFile on a Windows anonymous pipe write handle does not write data or block when the buffer is
+    // full, and immediately fails with ERROR_BROKEN_PIPE / ERROR_NO_DATA once all read handles have been closed.
+    pins.extract_if(.., |pin| {
+        let mut written = 0u32;
+        // SAFETY: `pin.write_end` is an open Windows pipe handle; writing 0 bytes does not dereference the buffer.
+        let ok = unsafe {
+            WriteFile(
+                pin.write_end.as_raw_handle(),
+                core::ptr::null(),
+                0,
+                &raw mut written,
+                core::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return false;
+        }
+        matches!(unsafe { GetLastError() }, ERROR_BROKEN_PIPE | ERROR_NO_DATA)
+    })
+    .collect()
 }
 
 /// Lets go of the stores of the messages that are gone. A message that is destroyed in this process calls this. One that

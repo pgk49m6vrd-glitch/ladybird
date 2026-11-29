@@ -17,7 +17,7 @@ pub struct ValueTraitsKey(pub Value);
 
 impl Hash for ValueTraitsKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let mut value = self.0;
+        let value = self.0;
         assert!(!value.is_empty());
         if value.is_string() {
             for code_unit in value.as_string().utf16_string_view().code_units() {
@@ -31,22 +31,29 @@ impl Hash for ValueTraitsKey {
             return;
         }
 
-        // In the IEEE 754 standard a NaN value is encoded as any value from 0x7ff0000000000001 to 0x7fffffffffffffff,
-        // with the least significant bits (referred to as the 'payload') carrying some kind of diagnostic information
-        // indicating the source of the NaN. Since ECMA262 does not differentiate between different kinds of NaN values,
-        // Sets and Maps must not differentiate between them either.
-        // This is achieved by replacing any NaN value by a canonical qNaN.
-        if value.is_nan() {
-            value = Value::from_f64(f64::NAN);
-        }
-
         // NB: A cell may move, so it is hashed by its identity, not its address.
         if value.is_cell() {
+            state.write_u8(1);
             value.as_cell().hash(state);
             return;
         }
 
-        // FIXME: Is this the best way to hash doubles & ints?
+        // Hash all numbers (both Int32 and Double representations) via canonical IEEE-754 f64 bits so that equal
+        // numbers always produce identical hashes regardless of boxing representation, while keeping +0.0 and -0.0
+        // distinct as required by SameValue and collapsing all NaN payloads to a single canonical qNaN.
+        if value.is_number() {
+            state.write_u8(2);
+            let bits = if value.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                value.as_f64().to_bits()
+            };
+            state.write_u64(bits);
+            return;
+        }
+
+        // Undefined, Null, and Boolean values each have a unique NaN-boxed bit pattern.
+        state.write_u8(3);
         state.write_u64(value.0);
     }
 }

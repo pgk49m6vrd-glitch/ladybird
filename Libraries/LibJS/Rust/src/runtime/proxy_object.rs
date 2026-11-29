@@ -16,7 +16,7 @@ use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
-use crate::layout::member::Member;
+use crate::layout::member::NullableMember;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
@@ -80,9 +80,9 @@ fn fully_populated<T>(field: Option<T>) -> T {
 #[derive(Trace)]
 pub struct ProxyObject {
     base: FunctionObject,
-    target: Member<Object>,  // [[ProxyTarget]]
-    handler: Member<Object>, // [[ProxyHandler]]
-    is_revoked: Cell<bool>,
+    target: NullableMember<Object>,  // [[ProxyTarget]]
+    handler: NullableMember<Object>, // [[ProxyHandler]]
+    has_constructor: bool,
 }
 
 const _: () = assert!(size_of::<ProxyObject>() == 48);
@@ -193,6 +193,8 @@ impl ProxyObject {
     }
 
     fn new(vm: &Vm, realm: Gc<Realm>, target: Gc<Object>, handler: Gc<Object>, prototype: Gc<Object>) -> ProxyObject {
+        let is_callable = target.is_function();
+        let has_constructor = is_callable && target.has_constructor();
         let proxy_object = ProxyObject {
             base: FunctionObject::new_with_prototype(
                 vm,
@@ -201,13 +203,13 @@ impl ProxyObject {
                 Some(prototype),
                 MayInterfereWithIndexedPropertyAccess::Yes,
             ),
-            target: Member::new(target),
-            handler: Member::new(handler),
-            is_revoked: Cell::new(false),
+            target: NullableMember::new(Some(target)),
+            handler: NullableMember::new(Some(handler)),
+            has_constructor,
         };
 
-        // A Proxy is callable iff its target is callable.
-        if !target.is_function() {
+        // A Proxy is callable iff its initial target is callable.
+        if !is_callable {
             proxy_object.clear_is_function();
         }
 
@@ -218,20 +220,21 @@ impl ProxyObject {
         proxy_object
     }
 
-    pub fn target(&self) -> Gc<Object> {
+    pub fn target(&self) -> Option<Gc<Object>> {
         self.target.get()
     }
 
-    pub fn handler(&self) -> Gc<Object> {
+    pub fn handler(&self) -> Option<Gc<Object>> {
         self.handler.get()
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.is_revoked.get()
+        self.target.get().is_none()
     }
 
     pub fn revoke(&self) {
-        self.is_revoked.set(true);
+        self.target.set(None);
+        self.handler.set(None);
     }
 
     // 10.5 Proxy Object Internal Methods and Internal Slots, https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots
@@ -242,13 +245,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "getPrototypeOf").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.getPrototypeOf)?;
@@ -294,13 +294,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "setPrototypeOf").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.setPrototypeOf)?;
@@ -353,13 +350,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "isExtensible").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.isExtensible)?;
@@ -392,13 +386,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "preventExtensions").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.preventExtensions)?;
@@ -438,13 +429,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "getOwnPropertyDescriptor").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.getOwnPropertyDescriptor)?;
@@ -567,13 +555,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "defineProperty").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.defineProperty)?;
@@ -676,13 +661,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // NOTE: We need to protect ourselves from a Proxy with the handler's prototype set to the
         // Proxy itself, which would by default bounce between these functions indefinitely and lead to
@@ -759,13 +741,10 @@ impl ProxyObject {
         assert!(!receiver.is_empty());
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // NOTE: We need to protect ourselves from a Proxy with its (or handler's) prototype set to the
         // Proxy itself, which would by default bounce between these functions indefinitely and lead to
@@ -845,13 +824,10 @@ impl ProxyObject {
         assert!(!receiver.is_empty());
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // NOTE: We need to protect ourselves from a Proxy with its prototype set to the
         // Proxy itself, which would by default bounce between these functions indefinitely and lead to
@@ -933,13 +909,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "deleteProperty").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.deleteProperty)?;
@@ -995,13 +968,10 @@ impl ProxyObject {
         let proxy = as_proxy_object(object);
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // 5. Let trap be ? GetMethod(handler, "ownKeys").
         let trap = Value::from_object(handler).get_method(vm, &vm.names.ownKeys)?;
@@ -1169,13 +1139,10 @@ impl ProxyObject {
         let realm = vm.current_realm().expect("there is a current realm");
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // NOTE: A Proxy exotic object only has a [[Call]] internal method if the initial value of its [[ProxyTarget]] internal slot is an object that has a [[Call]] internal method.
         assert!(proxy.is_function());
@@ -1211,11 +1178,7 @@ impl ProxyObject {
     fn has_constructor(&self) -> bool {
         // Note: A Proxy exotic object only has a [[Construct]] internal method if the initial value of
         //       its [[ProxyTarget]] internal slot is an object that has a [[Construct]] internal method.
-        if !self.is_function() {
-            return false;
-        }
-
-        self.target.get().has_constructor()
+        self.has_constructor
     }
 
     // 10.5.13 [[Construct]] ( argumentsList, newTarget ), https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-construct-argumentslist-newtarget
@@ -1231,13 +1194,10 @@ impl ProxyObject {
         let realm = vm.current_realm().expect("there is a current realm");
 
         // 1. Perform ? ValidateNonRevokedProxy(O).
-        proxy.validate_non_revoked_proxy(vm)?;
-
         // 2. Let target be O.[[ProxyTarget]].
         // 3. Let handler be O.[[ProxyHandler]].
         // 4. Assert: handler is an Object.
-        let target = proxy.target.get();
-        let handler = proxy.handler.get();
+        let (target, handler) = proxy.validate_non_revoked_proxy(vm)?;
 
         // NOTE: A Proxy exotic object only has a [[Construct]] internal method if the initial value of its [[ProxyTarget]] internal slot is an object that has a [[Construct]] internal method.
         assert!(proxy.is_function());
@@ -1280,22 +1240,24 @@ impl ProxyObject {
         Ok(new_object.as_object())
     }
 
-    // 10.5.14 ValidateNonRevokedProxy ( proxy )
-    pub fn validate_non_revoked_proxy(&self, vm: &Vm) -> ThrowCompletionOr<()> {
-        // FIXME: The spec expects us to model a revoked proxy by having ProxyTarget and ProxyHandler be nullable.
-
+    // 10.5.14 ValidateNonRevokedProxy ( proxy ), https://tc39.es/ecma262/#sec-validatenonrevokedproxy
+    pub fn validate_non_revoked_proxy(&self, vm: &Vm) -> ThrowCompletionOr<(Gc<Object>, Gc<Object>)> {
         // 1. If proxy.[[ProxyTarget]] is null, throw a TypeError exception.
-        // 2. Assert: proxy.[[ProxyHandler]] is not null.
-        if self.is_revoked() {
+        let Some(target) = self.target.get() else {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::ProxyRevoked, &[]);
-        }
+        };
+
+        // 2. Assert: proxy.[[ProxyHandler]] is not null.
+        let handler = self.handler.get().expect("non-revoked proxy has [[ProxyHandler]]");
 
         // 3. Return unused.
-        Ok(())
+        Ok((target, handler))
     }
 
     fn get_stack_frame_info(object: &Object, vm: &Vm, stack_frame_info: &mut StackFrameInfo) -> ThrowCompletionOr<()> {
-        let target = as_proxy_object(object).target.get();
+        let Some(target) = as_proxy_object(object).target.get() else {
+            return Ok(());
+        };
         assert!(target.is_function());
         target.get_stack_frame_info(vm, stack_frame_info)
     }

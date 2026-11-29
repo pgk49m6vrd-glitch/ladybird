@@ -229,8 +229,9 @@ impl FunctionConstructor {
             prototype,
         );
 
-        // FIXME: Remove the name argument from create() and do this instead.
         // 29. Perform SetFunctionName(F, "anonymous").
+        // NOTE: `function_data` already carries the "anonymous" name parsed from `source_text`, and
+        //       `create_from_function_data_with_prototype` exposes it on `F` without a separate name argument.
 
         let names = &vm.names;
 

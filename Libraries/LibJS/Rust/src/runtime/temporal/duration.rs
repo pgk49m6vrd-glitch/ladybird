@@ -124,11 +124,7 @@ impl DurationFields {
 /// A field as a Temporal.Duration keeps it: finite and integral, with negative zero normalized.
 fn normalize_field(value: f64) -> f64 {
     assert!(value.is_finite());
-    // FIXME: test-js contains a small number of cases where a Temporal.Duration is constructed with a non-integral
-    //        double. Eliminate these and VERIFY(trunc(value) == value) instead.
-    if value.trunc() != value {
-        return value.trunc();
-    }
+    assert!(value.trunc() == value);
     if value == 0.0 {
         return 0.0;
     }
