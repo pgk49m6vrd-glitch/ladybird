@@ -233,8 +233,17 @@ static void install_async_wait_hooks(JS::VM& vm)
     vm.set_async_wait_hooks(hooks);
 }
 
+static thread_local Optional<HTML::AgentType> s_current_agent_type;
+
+HTML::AgentType current_agent_type()
+{
+    VERIFY(s_current_agent_type.has_value());
+    return *s_current_agent_type;
+}
+
 void initialize_agent(HTML::AgentType type)
 {
+    s_current_agent_type = type;
     auto new_vm = JS::VM::create();
     auto& vm = *new_vm;
     if (type == HTML::AgentType::SimilarOriginWindow) {
@@ -900,6 +909,7 @@ void shut_down_agent()
     ak_kmalloc_collect();
     ladybird_did_end_short_lived_thread();
 
+    s_current_agent_type.clear();
     --s_worker_agent_count;
 }
 

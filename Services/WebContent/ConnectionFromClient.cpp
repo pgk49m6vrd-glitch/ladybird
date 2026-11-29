@@ -52,6 +52,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
+#include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -65,6 +66,7 @@
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/Focus.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -1701,6 +1703,11 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
         auto serialize_property = [&](Web::CSS::PropertyID property_id) {
             return computed_values->computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal);
         };
+        serialized.set("top"sv, serialize_property(Web::CSS::PropertyID::Top));
+        serialized.set("right"sv, serialize_property(Web::CSS::PropertyID::Right));
+        serialized.set("bottom"sv, serialize_property(Web::CSS::PropertyID::Bottom));
+        serialized.set("left"sv, serialize_property(Web::CSS::PropertyID::Left));
+
         serialized.set("box-sizing"sv, serialize_property(Web::CSS::PropertyID::BoxSizing));
         serialized.set("display"sv, serialize_property(Web::CSS::PropertyID::Display));
         serialized.set("float"sv, serialize_property(Web::CSS::PropertyID::Float));
@@ -3520,13 +3527,51 @@ void ConnectionFromClient::set_preferred_motion(Web::PageId page_id, Web::CSS::P
         page->set_preferred_motion(motion);
 }
 
-void ConnectionFromClient::set_preferred_languages(Web::PageId, Vector<String> preferred_languages)
+void ConnectionFromClient::set_preferred_languages(Web::PageId page_id, Vector<String> preferred_languages)
 {
-    // FIXME: Whenever the user agent needs to make the navigator.languages attribute of a Window or WorkerGlobalScope
+    if (preferred_languages == Web::current_loader_config()->config.preferred_languages)
+        return;
+
+    // https://html.spec.whatwg.org/multipage/system-state.html#language-preferences
+    // Whenever the user agent needs to make the navigator.languages attribute of a Window or WorkerGlobalScope
     // object global return a new set of language tags, the user agent must queue a global task on the DOM manipulation
     // task source given global to fire an event named languagechange at global, and wait until that task begins to be
     // executed before actually returning a new value.
-    Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+    auto page = this->page(page_id);
+    if (!page.has_value() || !page->page().has_local_traversable()) {
+        Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+        return;
+    }
+
+    auto traversable = page->page().local_traversable();
+    auto active_window = traversable->active_window();
+    if (!active_window) {
+        Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+        return;
+    }
+
+    Web::HTML::queue_global_task(
+        Web::HTML::Task::Source::DOMManipulation,
+        Web::HTML::relevant_global_object(*active_window),
+        GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *traversable }, move(preferred_languages)), [](auto& traversable, auto& preferred_languages) {
+            Web::update_loader_config([&](auto& config) { config.preferred_languages = preferred_languages; });
+
+            Vector<GC::Root<Web::HTML::Window>> windows;
+            if (auto window = traversable->active_window())
+                windows.append(*window);
+            if (auto document = traversable->active_document()) {
+                for (auto& navigable : document->descendant_navigables()) {
+                    if (auto* local_navigable = as_if<Web::HTML::LocalNavigable>(navigable.ptr())) {
+                        if (auto child_window = local_navigable->active_window())
+                            windows.append(*child_window);
+                    }
+                }
+            }
+            for (auto& window : windows) {
+                auto& global = Web::HTML::relevant_global_object(*window);
+                window->dispatch_event(Web::DOM::Event::create(global, Web::HTML::EventNames::languagechange));
+            }
+        }));
 }
 
 void ConnectionFromClient::set_browsing_behavior(Web::PageId page_id, WebView::BrowsingBehavior browsing_behavior)

@@ -50,6 +50,7 @@ HTML::Script* active_script();
 // Sets up the agent of the current thread, with its VM, heap and event loop. Any thread that has none can host one,
 // but a process has one window agent at most. What belongs to the process, such as the plugins, is not set up by this.
 WEB_API void initialize_agent(HTML::AgentType);
+WEB_API HTML::AgentType current_agent_type();
 
 // Agents that start after this inherit it.
 WEB_API void set_collect_garbage_on_every_allocation_in_new_agents(bool);

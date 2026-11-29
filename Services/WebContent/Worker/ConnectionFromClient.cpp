@@ -16,6 +16,7 @@
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
+#include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
@@ -163,7 +164,24 @@ void ConnectionFromClient::set_navigator_compatibility_mode(Web::NavigatorCompat
 
 void ConnectionFromClient::set_preferred_languages(Vector<String> preferred_languages)
 {
-    Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+    if (preferred_languages == Web::current_loader_config()->config.preferred_languages)
+        return;
+
+    if (!m_worker_host || !m_worker_host->global_scope()) {
+        Web::update_loader_config([&](auto& config) { config.preferred_languages = move(preferred_languages); });
+        return;
+    }
+
+    auto global_scope = GC::Ref { *m_worker_host->global_scope() };
+    auto& realm = Web::HTML::relevant_realm(*global_scope);
+    Web::HTML::queue_global_task(
+        Web::HTML::Task::Source::DOMManipulation,
+        Web::HTML::relevant_global_object(*global_scope),
+        GC::create_function(realm.heap(), GC::captures(global_scope, move(preferred_languages)), [](auto& global_scope, auto& preferred_languages) {
+            Web::update_loader_config([&](auto& config) { config.preferred_languages = preferred_languages; });
+            auto& global = Web::HTML::relevant_global_object(*global_scope);
+            global_scope->dispatch_event(Web::DOM::Event::create(global, Web::HTML::EventNames::languagechange));
+        }));
 }
 
 void ConnectionFromClient::close_worker()
@@ -333,7 +351,7 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
     bool const is_shared = agent_type == Web::HTML::AgentType::SharedWorker;
     VERIFY(is_shared || agent_type == Web::HTML::AgentType::DedicatedWorker);
 
-    // FIXME: Add an assertion that the agent_type passed here is the same that was passed to initialize_agent()
+    VERIFY(agent_type == Web::Bindings::current_agent_type());
 
     m_worker_host->set_on_script_ready(GC::create_function(GC::Heap::the(), GC::captures(make_weak_ptr<ConnectionFromClient>()), [](auto& connection) {
         if (!connection)
