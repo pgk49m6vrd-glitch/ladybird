@@ -86,6 +86,7 @@ private:
 
     PulseAudioContext*& nullable_instance();
     ErrorOr<void> wait_for_operation(pa_operation*, StringView error_message);
+    void install_subscribe_callback();
 
     pa_threaded_mainloop* m_main_loop { nullptr };
     pa_mainloop_api* m_api { nullptr };
@@ -93,6 +94,7 @@ private:
 
     SampleSpecification m_device_sample_specification;
     Function<void()> m_on_devices_changed;
+    bool m_subscribed { false };
 };
 
 enum class PulseAudioStreamState {

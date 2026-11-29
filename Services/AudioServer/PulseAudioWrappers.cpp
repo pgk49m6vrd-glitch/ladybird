@@ -105,8 +105,7 @@ ErrorOr<NonnullRefPtr<PulseAudioContext>> PulseAudioContext::the()
                 strong_instance_pointer->wait_for_signal();
             VERIFY(strong_instance_pointer->m_device_sample_specification.is_valid());
 
-            // FIXME: We should hook up a callback to update the device sample specification
-            //        when it changes and somehow reinitialize any existing streams.
+            strong_instance_pointer->install_subscribe_callback();
         }
 
         s_pulse_audio_context = strong_instance_pointer;
@@ -192,17 +191,16 @@ void PulseAudioContext::request_device_sample_specification()
     VERIFY(pa_context_get_state(m_context) == PA_CONTEXT_READY);
 
     static constexpr auto set_default_sample_specification = [](PulseAudioContext& context) {
-        context.m_device_sample_specification = SampleSpecification(44100, ChannelMap::stereo());
+        if (!context.m_device_sample_specification.is_valid())
+            context.m_device_sample_specification = SampleSpecification(44100, ChannelMap::stereo());
         context.signal_to_wake();
     };
-
-    m_device_sample_specification = {};
 
     auto* operation = pa_context_get_server_info(
         m_context, [](pa_context*, pa_server_info const* info, void* user_data) {
             auto& context = *reinterpret_cast<PulseAudioContext*>(user_data);
 
-            if (info->default_sink_name == nullptr) {
+            if (!info || info->default_sink_name == nullptr) {
                 set_default_sample_specification(context);
                 return;
             }
@@ -238,6 +236,42 @@ void PulseAudioContext::request_device_sample_specification()
     pa_operation_unref(operation);
 }
 
+void PulseAudioContext::install_subscribe_callback()
+{
+    if (m_subscribed)
+        return;
+
+    pa_context_set_subscribe_callback(
+        m_context, [](pa_context*, pa_subscription_event_type_t event_type, uint32_t, void* user_data) {
+            auto& context = *static_cast<PulseAudioContext*>(user_data);
+            auto facility = event_type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
+            auto change = event_type & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
+
+            // Refresh our cached default sink sample specification whenever server defaults or sinks change.
+            if (facility == PA_SUBSCRIPTION_EVENT_SERVER || (facility == PA_SUBSCRIPTION_EVENT_SINK && change != PA_SUBSCRIPTION_EVENT_CHANGE)) {
+                if (pa_context_get_state(context.m_context) == PA_CONTEXT_READY)
+                    context.request_device_sample_specification();
+            }
+
+            // A sink or source "change" is mostly volume; only the server's defaults changing counts.
+            bool is_device_change = facility == PA_SUBSCRIPTION_EVENT_SERVER || change != PA_SUBSCRIPTION_EVENT_CHANGE;
+            if (is_device_change && context.m_on_devices_changed)
+                context.m_on_devices_changed();
+        },
+        this);
+
+    auto mask = static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SERVER);
+    auto* operation = pa_context_subscribe(
+        m_context, mask, [](pa_context*, int, void* user_data) {
+            static_cast<PulseAudioContext*>(user_data)->signal_to_wake();
+        },
+        this);
+    if (operation != nullptr) {
+        pa_operation_unref(operation);
+        m_subscribed = true;
+    }
+}
+
 ErrorOr<void> PulseAudioContext::wait_for_operation(pa_operation* operation, StringView error_message)
 {
     if (operation == nullptr)
@@ -269,17 +303,9 @@ ErrorOr<void> PulseAudioContext::watch_devices(Function<void()> on_devices_chang
     auto locker = main_loop_locker();
     m_on_devices_changed = move(on_devices_changed);
 
-    pa_context_set_subscribe_callback(
-        m_context, [](pa_context*, pa_subscription_event_type_t event_type, uint32_t, void* user_data) {
-            auto& context = *static_cast<PulseAudioContext*>(user_data);
-            auto facility = event_type & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
-            auto change = event_type & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
-            // A sink or source "change" is mostly volume; only the server's defaults changing counts.
-            bool is_device_change = facility == PA_SUBSCRIPTION_EVENT_SERVER || change != PA_SUBSCRIPTION_EVENT_CHANGE;
-            if (is_device_change && context.m_on_devices_changed)
-                context.m_on_devices_changed();
-        },
-        this);
+    install_subscribe_callback();
+    if (m_subscribed)
+        return {};
 
     auto mask = static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SERVER);
     auto* operation = pa_context_subscribe(
@@ -287,7 +313,9 @@ ErrorOr<void> PulseAudioContext::watch_devices(Function<void()> on_devices_chang
             static_cast<PulseAudioContext*>(user_data)->signal_to_wake();
         },
         this);
-    return wait_for_operation(operation, "Subscribing to PulseAudio device changes failed"sv);
+    TRY(wait_for_operation(operation, "Subscribing to PulseAudio device changes failed"sv));
+    m_subscribed = true;
+    return {};
 }
 
 ErrorOr<void> PulseAudioContext::enumerate_audio_devices(Vector<AudioDeviceInfo>& inputs, Vector<AudioDeviceInfo>& outputs)
