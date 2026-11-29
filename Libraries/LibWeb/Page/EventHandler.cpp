@@ -3017,7 +3017,8 @@ EventResult EventHandler::perform_paste_action(Vector<Clipboard::SystemClipboard
                         // AD-HOC: The spec doesn't say what to do here, but other engines add a file named
                         //         image.png for any PNG inserted via navigator.clipboard. Note that only PNG
                         //         images are supported via that API.
-                        data_store->add_file(essence, text.to_byte_buffer(), "image.png"_utf16);
+                        if (auto buffer = text.to_byte_buffer(); !buffer.is_error())
+                            data_store->add_file(essence, buffer.release_value(), "image.png"_utf16);
                     }
                 },
                 [&](HTML::SelectedFile const& file) {

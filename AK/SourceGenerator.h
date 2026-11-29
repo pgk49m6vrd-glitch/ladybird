@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include <AK/ByteString.h>
 #include <AK/GenericLexer.h>
 #include <AK/HashMap.h>
 #include <AK/String.h>
@@ -133,15 +132,19 @@ public:
         appendln(StringView { pattern, N - 1 });
     }
 
-    // FIXME: These are deprecated.
-    void set(StringView key, ByteString value)
+    void set(StringView key, StringView value)
     {
-        set(key, MUST(String::from_byte_string(value)));
+        set(key, MUST(String::from_utf8(value)));
     }
     template<size_t N>
-    void set(char const (&key)[N], ByteString value)
+    void set(char const (&key)[N], StringView value)
     {
         set(StringView { key, N - 1 }, value);
+    }
+    template<size_t N, size_t M>
+    void set(char const (&key)[N], char const (&value)[M])
+    {
+        set(StringView { key, N - 1 }, StringView { value, M - 1 });
     }
 
 private:

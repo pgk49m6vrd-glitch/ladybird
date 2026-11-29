@@ -874,7 +874,7 @@ Optional<UnixDateTime> UnixDateTime::parse(StringView format, StringView string,
             break;
         case 'y': {
             int year = parse_number();
-            tm.tm_year = year <= 99 && year > 69 ? 1900 + year : 2000 + year;
+            tm.tm_year = year <= 99 && year > 69 ? year : 100 + year;
             break;
         }
         case 'Y': {

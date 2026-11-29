@@ -829,6 +829,8 @@ TEST_CASE(parse_time)
     test("%D %H:%M:%S"sv, "01/23/23 10:50:59"sv, 2023, 1, 23, 10, 50, 59);
     // %y: two-digit year, %C: century
     test("%y %C %m %d %H:%M:%S"sv, "23 20 01 23 10:50:11"sv, 2023, 1, 23, 10, 50, 11);
+    test("%y-%m-%d %H:%M:%S"sv, "94-11-06 08:49:37"sv, 1994, 11, 6, 8, 49, 37);
+    test("%y-%m-%d %H:%M:%S"sv, "23-01-23 10:50:11"sv, 2023, 1, 23, 10, 50, 11);
     // %a/%A: short/long weekday name (parsing ignores names, but test for correct date)
     test("%Y-%m-%d %a"sv, "2023-01-23 Mon"sv, 2023, 1, 23, 0, 0, 0);
     test("%Y-%m-%d %A"sv, "2023-01-23 Monday"sv, 2023, 1, 23, 0, 0, 0);

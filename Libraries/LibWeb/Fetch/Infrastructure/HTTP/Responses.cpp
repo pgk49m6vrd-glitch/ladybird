@@ -149,15 +149,19 @@ ErrorOr<Optional<URL::URL>> Response::location_url(Optional<StringView> request_
 
     // 2. Let location be the result of extracting header list values given `Location` and response’s header list.
     auto location_values_or_failure = m_header_list->extract_header_list_values("Location"sv);
-    auto const* location_values = location_values_or_failure.get_pointer<Vector<ByteString>>();
-
-    if (!location_values || location_values->size() != 1)
+    if (location_values_or_failure.has<HTTP::HeaderList::ExtractHeaderParseFailure>())
+        return Error::from_string_literal("Invalid or duplicate 'Location' header");
+    if (location_values_or_failure.has<Empty>())
         return OptionalNone {};
+
+    auto const& location_values = location_values_or_failure.get<Vector<ByteString>>();
+    if (location_values.size() != 1)
+        return Error::from_string_literal("Invalid or duplicate 'Location' header");
 
     // 3. If location is a header value, then set location to the result of parsing location with response’s URL.
     // NB: The basic URL parser leaves out resolving a blob URL's entry, which no caller reads: redirect fetch and
     //     navigation both end at a blob: location.
-    auto location = URL::Parser::basic_parse(location_values->first(), url());
+    auto location = URL::Parser::basic_parse(location_values.first(), url());
     if (!location.has_value())
         return Error::from_string_literal("Invalid 'Location' header URL");
 
