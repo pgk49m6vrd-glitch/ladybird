@@ -387,15 +387,12 @@ ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, Strin
 
     bool const process_not_found = [&pid]() {
 #if defined(AK_OS_WINDOWS)
-        HANDLE process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *pid);
-        if (process_handle == nullptr)
+        WindowsHandle process_handle { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *pid) };
+        if (!process_handle)
             return true;
 
-        // FIXME: We should create an RAII wrapper around HANDLE objects.
-        ScopeGuard handle_guard = [&process_handle] { CloseHandle(process_handle); };
         DWORD exit_code = 0;
-
-        if (GetExitCodeProcess(process_handle, &exit_code) == 0)
+        if (GetExitCodeProcess(process_handle.get(), &exit_code) == 0)
             return true;
 
         return exit_code != STILL_ACTIVE;

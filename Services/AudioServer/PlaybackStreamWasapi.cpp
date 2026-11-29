@@ -99,14 +99,13 @@ struct PlaybackStreamWASAPI::AudioState : public AtomicRefCounted<PlaybackStream
     WAVEFORMATEXTENSIBLE wave_format;
     UINT32 buffer_frame_count;
     REFERENCE_TIME stream_latency = 0;
-    HANDLE buffer_event = 0;
+    WindowsHandle buffer_event;
 
     PlaybackStreamWASAPI::AudioDataRequestCallback data_request_callback;
 
     Mutex task_queue_mutex;
     Queue<Variant<TaskPlay, TaskDrainAndSuspend, TaskDiscardAndSuspend, TaskResumeFromUnderrun>> task_queue;
-    // FIXME: Create a owning handle type to be shared in the codebase
-    HANDLE task_event = 0;
+    WindowsHandle task_event;
 
     enum class Paused : u8 {
         No,
@@ -127,17 +126,11 @@ struct PlaybackStreamWASAPI::AudioState : public AtomicRefCounted<PlaybackStream
 
 PlaybackStreamWASAPI::AudioState::AudioState()
 {
-    task_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    task_event.reset(CreateEvent(NULL, FALSE, FALSE, NULL));
     VERIFY(task_event);
 }
 
-PlaybackStreamWASAPI::AudioState::~AudioState()
-{
-    if (buffer_event)
-        CloseHandle(buffer_event);
-    if (task_event)
-        CloseHandle(task_event);
-}
+PlaybackStreamWASAPI::AudioState::~AudioState() = default;
 
 PlaybackStreamWASAPI::PlaybackStreamWASAPI(NonnullRefPtr<AudioState> state)
     : m_state(move(state))
@@ -148,8 +141,8 @@ PlaybackStreamWASAPI::~PlaybackStreamWASAPI()
 {
     m_state->exit_requested.store(true, MemoryOrder::memory_order_release);
     // Poke the event to wake the thread up from wait
-    VERIFY(m_state->buffer_event != NULL);
-    SetEvent(m_state->buffer_event);
+    VERIFY(m_state->buffer_event);
+    SetEvent(m_state->buffer_event.get());
 }
 
 NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(OutputState initial_output_state, u32 target_latency_ms, PlaybackStream::AudioDataRequestCallback data_callback)
@@ -252,9 +245,13 @@ NonnullRefPtr<PlaybackStream::CreatePromise> PlaybackStreamWASAPI::create(Output
         CoTaskMemFree(closest_match);
         VERIFY_NOT_REACHED();
     }
-    // TODO: check the actual format of the engine and use it if possible to reduce overhead
-    DWORD stream_flags
-        = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_NOPERSIST;
+    // Use the audio engine's native mix format directly without autoconversion when it already matches 32-bit IEEE float.
+    bool matches_engine_format = device_format->Format.wBitsPerSample == 32
+        && device_format->Samples.wValidBitsPerSample == 32
+        && device_format->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    DWORD stream_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST;
+    if (!matches_engine_format)
+        stream_flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     // For event driven buffering we can't specify the buffer duration.
     TRY_HR(state->audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 0, 0, &state->wave_format.Format, &PlaybackSessionGUID));
     TRY_HR(state->audio_client->GetBufferSize(&state->buffer_frame_count));
@@ -262,13 +259,13 @@ NonnullRefPtr<PlaybackStream::CreatePromise> PlaybackStreamWASAPI::create(Output
     TRY_HR(state->audio_client->GetService(IID_PPV_ARGS(&state->render_client)));
     TRY_HR(state->audio_client->GetService(IID_PPV_ARGS(&state->audio_stream_volume)));
 
-    state->buffer_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    state->buffer_event.reset(CreateEvent(NULL, FALSE, FALSE, NULL));
     if (!state->buffer_event) {
-        promise->reject(Error::from_windows_error(hr));
+        promise->reject(Error::from_windows_error());
         return promise;
     }
 
-    TRY_HR(state->audio_client->SetEventHandle(state->buffer_event));
+    TRY_HR(state->audio_client->SetEventHandle(state->buffer_event.get()));
 
     if (initial_output_state == OutputState::Playing)
         state->paused = AudioState::Paused::No;
@@ -331,7 +328,7 @@ int PlaybackStreamWASAPI::AudioState::render_thread_loop(PlaybackStreamWASAPI::A
     ScopeGuard revert_thread_priority = [&task_handle] { AvRevertMmThreadCharacteristics(task_handle); };
 
     while (!state.exit_requested.load(MemoryOrder::memory_order_acquire)) {
-        Array handles = { state.task_event, state.buffer_event };
+        Array handles = { state.task_event.get(), state.buffer_event.get() };
         DWORD result = WaitForMultipleObjects(handles.size(), handles.data(), FALSE, INFINITE);
         switch (result) {
         case WAIT_OBJECT_0: {
@@ -391,8 +388,20 @@ int PlaybackStreamWASAPI::AudioState::render_thread_loop(PlaybackStreamWASAPI::A
             continue;
 
         u32 padding = 0;
-        // TODO: Try to handle some of the errors.
-        MUST_HR(state.audio_client->GetCurrentPadding(&padding));
+        auto is_device_lost_error = [](HRESULT hr) {
+            return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING || hr == AUDCLNT_E_RESOURCES_INVALIDATED;
+        };
+        HRESULT hr = state.audio_client->GetCurrentPadding(&padding);
+        if (FAILED(hr)) [[unlikely]] {
+            if (is_device_lost_error(hr)) {
+                dbgln_if(AUDIO_DEBUG, "PlaybackStreamWASAPI: Audio output device invalidated (HRESULT={:#x}); stopping render loop", static_cast<u32>(hr));
+                state.paused = Paused::Explicit;
+                break;
+            }
+            if (hr == AUDCLNT_E_BUFFER_ERROR)
+                continue;
+            MUST_HR(move(hr));
+        }
 
         u32 frames_available = state.buffer_frame_count - padding;
         if (frames_available == 0) [[unlikely]]
@@ -400,18 +409,38 @@ int PlaybackStreamWASAPI::AudioState::render_thread_loop(PlaybackStreamWASAPI::A
         auto buffer_starts_playing_at = MonotonicTime::now() + AK::Duration::from_time_units(padding, 1, state.wave_format.Format.nSamplesPerSec) + AK::Duration::from_nanoseconds(static_cast<i64>(state.stream_latency) * 100);
 
         BYTE* buffer;
-        MUST_HR(state.render_client->GetBuffer(frames_available, &buffer));
+        hr = state.render_client->GetBuffer(frames_available, &buffer);
+        if (FAILED(hr)) [[unlikely]] {
+            if (is_device_lost_error(hr)) {
+                dbgln_if(AUDIO_DEBUG, "PlaybackStreamWASAPI: Audio output device invalidated during GetBuffer (HRESULT={:#x}); stopping render loop", static_cast<u32>(hr));
+                state.paused = Paused::Explicit;
+                break;
+            }
+            if (hr == AUDCLNT_E_BUFFER_ERROR || hr == AUDCLNT_E_BUFFER_TOO_LARGE)
+                continue;
+            MUST_HR(move(hr));
+        }
 
         u32 buffer_size = frames_available * block_align;
         auto output_buffer = Bytes(buffer, buffer_size).reinterpret<float>();
         auto floats_written = state.data_request_callback(output_buffer, buffer_starts_playing_at);
         if (floats_written.is_empty()) [[unlikely]] {
-            MUST_HR(state.render_client->ReleaseBuffer(0, AUDCLNT_BUFFERFLAGS_SILENT));
+            hr = state.render_client->ReleaseBuffer(0, AUDCLNT_BUFFERFLAGS_SILENT);
+            if (FAILED(hr) && is_device_lost_error(hr)) {
+                state.paused = Paused::Explicit;
+                break;
+            }
+            MUST_HR(move(hr));
             state.paused = Paused::Underrun;
             drain_buffer_and_stop(state);
         } else {
             frames_available = floats_written.size() / state.wave_format.Format.nChannels;
-            MUST_HR(state.render_client->ReleaseBuffer(frames_available, 0));
+            hr = state.render_client->ReleaseBuffer(frames_available, 0);
+            if (FAILED(hr) && is_device_lost_error(hr)) {
+                state.paused = Paused::Explicit;
+                break;
+            }
+            MUST_HR(move(hr));
         }
     }
 
@@ -427,7 +456,7 @@ NonnullRefPtr<Core::ThreadedPromise<void>> PlaybackStreamWASAPI::resume()
 
     m_state->task_queue_mutex.lock();
     m_state->task_queue.enqueue(move(task));
-    SetEvent(m_state->task_event);
+    SetEvent(m_state->task_event.get());
     m_state->task_queue_mutex.unlock();
 
     return promise;
@@ -440,7 +469,7 @@ NonnullRefPtr<Core::ThreadedPromise<void>> PlaybackStreamWASAPI::drain_buffer_an
 
     m_state->task_queue_mutex.lock();
     m_state->task_queue.enqueue(move(task));
-    SetEvent(m_state->task_event);
+    SetEvent(m_state->task_event.get());
     m_state->task_queue_mutex.unlock();
 
     return promise;
@@ -453,7 +482,7 @@ NonnullRefPtr<Core::ThreadedPromise<void>> PlaybackStreamWASAPI::discard_buffer_
 
     m_state->task_queue_mutex.lock();
     m_state->task_queue.enqueue(move(task));
-    SetEvent(m_state->task_event);
+    SetEvent(m_state->task_event.get());
     m_state->task_queue_mutex.unlock();
 
     return promise;
@@ -466,7 +495,7 @@ void PlaybackStreamWASAPI::notify_data_available()
 
     m_state->task_queue_mutex.lock();
     m_state->task_queue.enqueue(TaskResumeFromUnderrun {});
-    SetEvent(m_state->task_event);
+    SetEvent(m_state->task_event.get());
     m_state->task_queue_mutex.unlock();
 }
 
