@@ -43,7 +43,7 @@ static constexpr size_t shared_pixels_alignment = 64;
     if (pitch < Gfx::Bitmap::minimum_pitch(width, format) || required_size.has_overflow() || required_size.value() > data.size())
         return WebIDL::DataCloneError::create("Invalid ImageBitmap pixel buffer"_utf16);
 
-    NonnullRefPtr<Gfx::Bitmap const> bitmap = TRY_OR_THROW_OOM(vm, Gfx::Bitmap::create_wrapper(format, alpha_type, Gfx::IntSize(width, height), pitch, const_cast<u8*>(data.data())));
+    NonnullRefPtr<Gfx::Bitmap const> bitmap = TRY_OR_THROW_OOM(vm, Gfx::Bitmap::create_wrapper(format, alpha_type, Gfx::IntSize(width, height), pitch, Bytes { const_cast<u8*>(data.data()), data.size() }));
     return bitmap;
 }
 

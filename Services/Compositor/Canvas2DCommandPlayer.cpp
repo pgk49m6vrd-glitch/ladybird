@@ -218,8 +218,7 @@ Optional<SkPaint> Canvas2DCommandPlayer::paint_from(Canvas2DPaint const& style, 
         auto repeat_x = first_is_one_of(style.pattern_repetition, Canvas2DPatternRepetition::Repeat, Canvas2DPatternRepetition::RepeatX);
         auto repeat_y = first_is_one_of(style.pattern_repetition, Canvas2DPatternRepetition::Repeat, Canvas2DPatternRepetition::RepeatY);
 
-        // FIXME: Implement sampling configuration.
-        SkSamplingOptions sampling_options { SkFilterMode::kLinear };
+        auto sampling_options = Gfx::to_skia_sampling_options(style.pattern_scaling_mode);
         Optional<SkMatrix> pattern_matrix;
         if (style.pattern_transform.has_value())
             pattern_matrix = Gfx::to_skia_matrix(*style.pattern_transform);
@@ -260,13 +259,29 @@ struct DrawnShape {
 };
 
 // The rect of the output bitmap that holds all that a draw paints, if it is known.
-static Optional<SkRect> bitmap_rect_of_draw(SkMatrix const& matrix, SkPaint const& paint, DrawnShape const& shape)
+static Optional<SkRect> bitmap_rect_of_draw(SkMatrix const& matrix, SkPaint const& paint, Canvas2DCompositing const& compositing, DrawnShape const& shape)
 {
-    // FIXME: Find the rect of a draw that has a filter.
-    if (!shape.bounds.has_value() || paint.getImageFilter() || !paint.canComputeFastBounds())
+    if (!shape.bounds.has_value() || !paint.canComputeFastBounds())
         return {};
-    SkRect storage;
-    auto rect = matrix.mapRect(paint.computeFastBounds(*shape.bounds, &storage));
+
+    SkRect rect;
+    if (auto const* image_filter = paint.getImageFilter(); image_filter && compositing.filter_in_bitmap_space) {
+        SkPaint unfiltered_paint = paint;
+        unfiltered_paint.setImageFilter(nullptr);
+        if (!unfiltered_paint.canComputeFastBounds())
+            return {};
+        SkRect storage;
+        auto unfiltered_rect = matrix.mapRect(unfiltered_paint.computeFastBounds(*shape.bounds, &storage));
+        if (!unfiltered_rect.isFinite())
+            return {};
+        unfiltered_rect.outset(1, 1);
+        auto filtered_bounds = image_filter->filterBounds(unfiltered_rect.roundOut(), SkMatrix::I(), SkImageFilter::kForward_MapDirection, nullptr);
+        rect = SkRect::Make(filtered_bounds);
+    } else {
+        SkRect storage;
+        rect = matrix.mapRect(paint.computeFastBounds(*shape.bounds, &storage));
+    }
+
     if (!rect.isFinite())
         return {};
     // NB: Antialiasing can reach into the pixels around the shape.
@@ -348,7 +363,7 @@ static void draw_with_compositing(SkCanvas& canvas, SkPaint& paint, Canvas2DComp
         //     the pixels that the shadow does not cover needs the layer to span the clipping region.
         Optional<SkRect> layer_bounds;
         if (!affects_pixels_not_covered_by_source(compositing_and_blending_operator))
-            layer_bounds = bitmap_rect_of_draw(matrix, paint, shape);
+            layer_bounds = bitmap_rect_of_draw(matrix, paint, compositing, shape);
         canvas.save();
         canvas.resetMatrix();
         auto sigma = shadow.blur / 2;

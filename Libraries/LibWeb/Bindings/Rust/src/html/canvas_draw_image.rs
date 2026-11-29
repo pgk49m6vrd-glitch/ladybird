@@ -9,7 +9,7 @@
 use ak::Utf16String;
 use libcompositing_rust::display_list::commands::CanvasId;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libgfx_rust::{AffineTransform, FloatRect, IntSize, ScalingMode};
+use libgfx_rust::{AffineTransform, FloatRect, IntSize};
 
 use super::image_bitmap::ImageBitmap;
 use crate::bindings::conversions::CppInterface;
@@ -247,12 +247,7 @@ impl ContextState {
         // 6. Paint the region of the image argument specified by the source rectangle on the region of the rendering
         //    context's output bitmap specified by the destination rectangle, after applying the current
         //    transformation matrix to the destination rectangle.
-        let scaling_mode = if self.drawing_state().image_smoothing_enabled {
-            // FIXME: Honor the image smoothing quality.
-            ScalingMode::BilinearMipmap
-        } else {
-            ScalingMode::NearestNeighbor
-        };
+        let scaling_mode = self.drawing_state().scaling_mode();
 
         // 7. If image is not origin-clean, then set the CanvasRenderingContext2D's origin-clean flag to false.
         let update_origin_clean = || {

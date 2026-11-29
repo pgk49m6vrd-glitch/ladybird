@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use ak::Utf16String;
-use libgfx_rust::{AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, JoinStyle};
+use libgfx_rust::{AffineTransform, CapStyle, Color, CompositingAndBlendingOperator, JoinStyle, ScalingMode};
 use libjs_rust::api::{Trace, Visitor};
 
 use super::canvas::{CanvasFilterOperation, ResolvedFont, StyleValue};
@@ -190,6 +190,16 @@ impl DrawingState {
             CanvasLineJoin::Round => JoinStyle::Round,
             CanvasLineJoin::Bevel => JoinStyle::Bevel,
             CanvasLineJoin::Miter => JoinStyle::Miter,
+        }
+    }
+
+    pub(crate) fn scaling_mode(&self) -> ScalingMode {
+        if !self.image_smoothing_enabled {
+            return ScalingMode::NearestNeighbor;
+        }
+        match self.image_smoothing_quality {
+            ImageSmoothingQuality::Low => ScalingMode::Bilinear,
+            ImageSmoothingQuality::Medium | ImageSmoothingQuality::High => ScalingMode::BilinearMipmap,
         }
     }
 

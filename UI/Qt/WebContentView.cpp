@@ -1810,7 +1810,7 @@ void WebContentView::start_screenshot()
         auto& overlay = select_screenshot(frame, ScreenshotSelectionOverlay::Purpose::SaveScreenshot);
         overlay.on_finished = [this](QImage screenshot) {
             auto image = screenshot.convertToFormat(QImage::Format_ARGB32);
-            auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Unpremultiplied, { image.width(), image.height() }, image.bytesPerLine(), image.bits()));
+            auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Unpremultiplied, { image.width(), image.height() }, image.bytesPerLine(), Bytes { image.bits(), static_cast<size_t>(image.sizeInBytes()) }));
             save_screenshot(*bitmap);
         };
         overlay.on_full_page_requested = [this] {

@@ -18,7 +18,9 @@ use libcompositing_rust::display_list::canvas_2d_recorder::{AlphaType, ColorSpac
 use libcompositing_rust::display_list::commands::{Canvas2DShadow, CanvasId};
 use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::path::Path;
-use libgfx_rust::{AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, WindingRule};
+use libgfx_rust::{
+    AffineTransform, Color, CompositingAndBlendingOperator, FloatRect, IntRect, IntSize, ScalingMode, WindingRule,
+};
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, GcRefMut, Realm, Trace, Visitor, Vm};
 
 use super::canvas::{Canvas, FontMetricsSource, FontSelection, ResolvedFont, StyleValue, parse_color};
@@ -175,6 +177,7 @@ pub(crate) fn paint_of<'a>(
     recorder: &CanvasRecorder,
     style: &'a FillOrStrokeStyle,
     color_space: PredefinedColorSpace,
+    scaling_mode: ScalingMode,
 ) -> Paint<'a> {
     match style {
         FillOrStrokeStyle::Color(color) => Paint::Color(color.in_color_space),
@@ -184,6 +187,7 @@ pub(crate) fn paint_of<'a>(
             image: pattern.image().map(|frame| recorder.add_image_frame(frame)),
             repetition: pattern.repetition(),
             transform: pattern.transform(),
+            scaling_mode,
         },
     }
 }
@@ -800,7 +804,7 @@ impl ContextState {
         {
             let state = self.drawing_state();
             self.record_draw(&state, |recorder, compositing| {
-                let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space);
+                let paint = paint_of(recorder, &state.fill_style, self.context_attributes.color_space, state.scaling_mode());
                 recorder.fill_path(&path_bytes, &paint, winding_rule, compositing);
             });
         }
@@ -832,7 +836,7 @@ impl ContextState {
                 dash_offset: state.line_dash_offset,
             };
             self.record_draw(&state, |recorder, compositing| {
-                let paint = paint_of(recorder, &state.stroke_style, self.context_attributes.color_space);
+                let paint = paint_of(recorder, &state.stroke_style, self.context_attributes.color_space, state.scaling_mode());
                 recorder.stroke_path(&path_bytes, &paint, &stroke, compositing);
             });
         }

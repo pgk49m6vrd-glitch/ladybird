@@ -107,11 +107,11 @@ NonnullRefPtr<Bitmap const> DecodedImageFrame::bitmap_sharing_pixels() const
 {
 #ifdef AK_OS_MACOS
     if (m_iosurface)
-        return MUST(Bitmap::create_wrapper(m_format, m_alpha_type, m_size, m_pitch, const_cast<u8*>(m_pixels), [iosurface = m_iosurface] { }));
+        return MUST(Bitmap::create_wrapper(m_format, m_alpha_type, m_size, m_pitch, Bytes { const_cast<u8*>(m_pixels), size_in_bytes() }, [iosurface = m_iosurface] { }));
 #endif
     if (m_offset_of_pixels == 0)
         return MUST(Bitmap::create_with_anonymous_buffer(m_format, m_alpha_type, m_shared_memory, m_size));
-    return MUST(Bitmap::create_wrapper(m_format, m_alpha_type, m_size, pitch(), const_cast<u8*>(pixels().data()), [shared_memory = m_shared_memory] { }));
+    return MUST(Bitmap::create_wrapper(m_format, m_alpha_type, m_size, pitch(), Bytes { const_cast<u8*>(pixels().data()), pixels().size() }, [shared_memory = m_shared_memory] { }));
 }
 
 }

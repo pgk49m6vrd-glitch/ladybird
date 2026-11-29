@@ -60,7 +60,7 @@ public:
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create(BitmapFormat, IntSize);
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create(BitmapFormat, AlphaType, IntSize);
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_shareable(BitmapFormat, AlphaType, IntSize);
-    [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_wrapper(BitmapFormat, AlphaType, IntSize, size_t pitch, void*, Function<void()>&& destruction_callback = {});
+    [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_wrapper(BitmapFormat, AlphaType, IntSize, size_t pitch, Bytes, Function<void()>&& destruction_callback = {});
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_with_raw_data(BitmapFormat, AlphaType, ReadonlyBytes, IntSize);
     [[nodiscard]] static ErrorOr<NonnullRefPtr<Bitmap>> create_with_anonymous_buffer(BitmapFormat, AlphaType, Core::AnonymousBuffer, IntSize);
 
@@ -77,8 +77,10 @@ public:
 
     ErrorOr<NonnullRefPtr<Gfx::Bitmap>> cropped(Gfx::IntRect, Gfx::Color outside_color = Gfx::Color::Black) const;
 
-    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_backed_by_anonymous_buffer() const;
-    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_shareable_with_gpu_access() const;
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_backed_by_anonymous_buffer();
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap const>> to_bitmap_backed_by_anonymous_buffer() const;
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap>> to_bitmap_shareable_with_gpu_access();
+    ErrorOr<NonnullRefPtr<Gfx::Bitmap const>> to_bitmap_shareable_with_gpu_access() const;
 
     [[nodiscard]] ShareableBitmap to_shareable_bitmap() const;
 
@@ -163,7 +165,7 @@ public:
 
 private:
     Bitmap(BitmapFormat, AlphaType, IntSize, BackingStore const&);
-    Bitmap(BitmapFormat, AlphaType, IntSize, size_t pitch, void*, Function<void()>&& destruction_callback);
+    Bitmap(BitmapFormat, AlphaType, IntSize, size_t pitch, Bytes, Function<void()>&& destruction_callback);
     Bitmap(BitmapFormat, AlphaType, Core::AnonymousBuffer, IntSize);
 #ifdef AK_OS_MACOS
     Bitmap(BitmapFormat, AlphaType, IntSize, Core::IOSurfaceHandle);

@@ -47,6 +47,7 @@ pub enum Paint<'a> {
         image: Option<ImageFrameResourceId>,
         repetition: Canvas2DPatternRepetition,
         transform: Option<AffineTransform>,
+        scaling_mode: ScalingMode,
     },
 }
 
@@ -173,11 +174,13 @@ impl InlineData {
                 image,
                 repetition,
                 transform,
+                scaling_mode,
             } => {
                 record.kind = Canvas2DPaintKind::Pattern;
                 record.pattern_has_image = image.is_some();
                 record.pattern_image_id = image.unwrap_or_default();
                 record.pattern_repetition = repetition;
+                record.pattern_scaling_mode = scaling_mode;
                 record.pattern_transform = transform.into();
             }
         }
@@ -575,6 +578,7 @@ mod tests {
                 transform: Some(AffineTransform {
                     values: [1.0, 0.0, 0.0, 1.0, 3.0, 4.0],
                 }),
+                scaling_mode: ScalingMode::NearestNeighbor,
             },
             &Stroke {
                 thickness: 2.0,
@@ -591,6 +595,7 @@ mod tests {
         let command = read_command::<Canvas2DStrokePath>(&records[0].1);
         assert!(!command.paint.pattern_has_image);
         assert_eq!(command.paint.pattern_repetition, Canvas2DPatternRepetition::RepeatY);
+        assert_eq!(command.paint.pattern_scaling_mode, ScalingMode::NearestNeighbor);
         assert_eq!(command.paint.pattern_transform.get().unwrap().values[4], 3.0);
         assert_eq!(command.dash_array.size, 8);
     }

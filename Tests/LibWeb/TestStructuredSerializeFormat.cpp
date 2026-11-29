@@ -600,7 +600,7 @@ TEST_CASE(image_bitmap_with_padded_rows_transfers_its_pixels)
 {
     auto& realm = test_realm();
     Array<u32, 6> pixels { 0xffff0000, 0xff00ff00, 0, 0xff0000ff, 0xffffffff, 0 };
-    auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 2, 2 }, 3 * sizeof(u32), pixels.data()));
+    auto bitmap = MUST(Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 2, 2 }, 3 * sizeof(u32), Bytes { reinterpret_cast<u8*>(pixels.data()), sizeof(pixels) }));
     auto wrapper = wrap_image_bitmap(realm, create_image_bitmap(bitmap));
     Array<GC::Ref<JS::Object>, 1> transfer { wrapper };
 

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Checked.h>
 #include <LibGfx/Bitmap.h>
 #include <LibJS/HostClassBuilder.h>
 #include <LibJS/Runtime/VM.h>
@@ -67,7 +68,12 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> ImageData::bitmap() const
     if (!pixels)
         return Error::from_errno(EINVAL);
     Gfx::IntSize size { static_cast<int>(width()), static_cast<int>(height()) };
-    return Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size, size.width() * sizeof(u32), pixels);
+    auto pitch = static_cast<size_t>(size.width()) * sizeof(u32);
+    Checked<size_t> byte_length = pitch;
+    byte_length *= static_cast<size_t>(size.height());
+    if (byte_length.has_overflow())
+        return Error::from_errno(EOVERFLOW);
+    return Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size, pitch, Bytes { pixels, byte_length.value() });
 }
 
 }

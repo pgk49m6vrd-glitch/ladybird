@@ -186,16 +186,22 @@ Bitmap::Bitmap(BitmapFormat format, AlphaType alpha_type, IntSize size, BackingS
     };
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_wrapper(BitmapFormat format, AlphaType alpha_type, IntSize size, size_t pitch, void* data, Function<void()>&& destruction_callback)
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_wrapper(BitmapFormat format, AlphaType alpha_type, IntSize size, size_t pitch, Bytes data, Function<void()>&& destruction_callback)
 {
     if (size_would_overflow(format, size))
         return Error::from_string_literal("Gfx::Bitmap::create_wrapper size overflow");
-    return adopt_ref(*new Bitmap(format, alpha_type, size, pitch, data, move(destruction_callback)));
+    if (pitch < minimum_pitch(size.width(), format))
+        return Error::from_string_literal("Gfx::Bitmap::create_wrapper pitch too small for width");
+    Checked<size_t> required_size = pitch;
+    required_size *= static_cast<size_t>(size.height());
+    if (required_size.has_overflow() || data.size() < required_size.value())
+        return Error::from_string_literal("Gfx::Bitmap::create_wrapper data too small for size");
+    return adopt_nonnull_ref_or_enomem(new (nothrow) Bitmap(format, alpha_type, size, pitch, data, move(destruction_callback)));
 }
 
-Bitmap::Bitmap(BitmapFormat format, AlphaType alpha_type, IntSize size, size_t pitch, void* data, Function<void()>&& destruction_callback)
+Bitmap::Bitmap(BitmapFormat format, AlphaType alpha_type, IntSize size, size_t pitch, Bytes data, Function<void()>&& destruction_callback)
     : m_size(size)
-    , m_data(data)
+    , m_data(data.data())
     , m_pitch(pitch)
     , m_format(format)
     , m_alpha_type(alpha_type)
@@ -203,7 +209,7 @@ Bitmap::Bitmap(BitmapFormat format, AlphaType alpha_type, IntSize size, size_t p
 {
     VERIFY(pitch >= minimum_pitch(size.width(), format));
     VERIFY(!size_would_overflow(format, size));
-    // FIXME: assert that `data` is actually long enough!
+    VERIFY(data.size() >= size_in_bytes(pitch, size.height()));
 }
 
 ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::create_with_anonymous_buffer(BitmapFormat format, AlphaType alpha_type, Core::AnonymousBuffer buffer, IntSize size)
@@ -257,7 +263,7 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> Bitmap::cropped(Gfx::IntRect crop, Gfx::Colo
     if (crop == rect())
         return clone();
 
-    auto new_bitmap = TRY(Gfx::Bitmap::create(format(), alpha_type(), { crop.width(), crop.height() }));
+    auto new_bitmap = TRY(Bitmap::create(format(), alpha_type(), { crop.width(), crop.height() }));
 
     for (int y = 0; y < crop.height(); ++y) {
         for (int x = 0; x < crop.width(); ++x) {
@@ -273,24 +279,41 @@ ErrorOr<NonnullRefPtr<Gfx::Bitmap>> Bitmap::cropped(Gfx::IntRect crop, Gfx::Colo
     return new_bitmap;
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_backed_by_anonymous_buffer() const
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_backed_by_anonymous_buffer()
 {
-    if (m_buffer.is_valid()) {
-        // FIXME: The const_cast here is awkward.
-        return NonnullRefPtr { const_cast<Bitmap&>(*this) };
-    }
+    if (m_buffer.is_valid())
+        return NonnullRefPtr { *this };
     auto bitmap = TRY(Bitmap::create_shareable(format(), alpha_type(), size()));
     for (int y = 0; y < height(); ++y)
         memcpy(bitmap->scanline(y), scanline(y), bitmap->pitch());
     return bitmap;
 }
 
-ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_shareable_with_gpu_access() const
+ErrorOr<NonnullRefPtr<Bitmap const>> Bitmap::to_bitmap_backed_by_anonymous_buffer() const
 {
-    if (is_in_shareable_memory()) {
-        // FIXME: The const_cast here is awkward.
-        return NonnullRefPtr { const_cast<Bitmap&>(*this) };
-    }
+    if (m_buffer.is_valid())
+        return NonnullRefPtr<Bitmap const> { *this };
+    auto bitmap = TRY(Bitmap::create_shareable(format(), alpha_type(), size()));
+    for (int y = 0; y < height(); ++y)
+        memcpy(bitmap->scanline(y), scanline(y), bitmap->pitch());
+    return bitmap;
+}
+
+ErrorOr<NonnullRefPtr<Bitmap>> Bitmap::to_bitmap_shareable_with_gpu_access()
+{
+    if (is_in_shareable_memory())
+        return NonnullRefPtr { *this };
+    auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(format(), alpha_type(), size()));
+    auto const row_size = minimum_pitch(width(), format());
+    for (int y = 0; y < height(); ++y)
+        memcpy(bitmap->scanline_u8(y), scanline_u8(y), row_size);
+    return bitmap;
+}
+
+ErrorOr<NonnullRefPtr<Bitmap const>> Bitmap::to_bitmap_shareable_with_gpu_access() const
+{
+    if (is_in_shareable_memory())
+        return NonnullRefPtr<Bitmap const> { *this };
     auto bitmap = TRY(Bitmap::create_shareable_with_gpu_access(format(), alpha_type(), size()));
     auto const row_size = minimum_pitch(width(), format());
     for (int y = 0; y < height(); ++y)
@@ -307,10 +330,17 @@ Bitmap::~Bitmap()
 
 Gfx::ShareableBitmap Bitmap::to_shareable_bitmap() const
 {
-    auto bitmap_or_error = to_bitmap_backed_by_anonymous_buffer();
+    auto bitmap_or_error = [&]() -> ErrorOr<NonnullRefPtr<Bitmap>> {
+        if (m_buffer.is_valid())
+            return Bitmap::create_with_anonymous_buffer(format(), alpha_type(), m_buffer, size());
+        auto bitmap = TRY(Bitmap::create_shareable(format(), alpha_type(), size()));
+        for (int y = 0; y < height(); ++y)
+            memcpy(bitmap->scanline(y), scanline(y), bitmap->pitch());
+        return bitmap;
+    }();
     if (bitmap_or_error.is_error())
         return {};
-    return Gfx::ShareableBitmap { bitmap_or_error.release_value_but_fixme_should_propagate_errors(), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
+    return Gfx::ShareableBitmap { bitmap_or_error.release_value(), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap };
 }
 
 ErrorOr<BackingStore> Bitmap::allocate_backing_store(BitmapFormat format, IntSize size, InitializeBackingStore initialize_backing_store)
