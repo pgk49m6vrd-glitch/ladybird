@@ -2043,13 +2043,6 @@ pub fn parse_temporal_duration_string(vm: &Vm, iso_string: Utf16View<'_>) -> Thr
     // 22. Let hoursMV be ? ToIntegerWithTruncation(CodePointsToString(hours)).
     let mut hours_value = to_integer(hours)?;
 
-    let remainder_one = |value: &BigFraction| {
-        // FIXME: We should add a generic remainder() method to BigFraction, or a method equivalent to modf(). But for
-        //        now, since we know we are only dividing by powers of 10, we can implement a very situationally specific
-        //        method to extract the fractional part of the BigFraction.
-        let remainder = value.numerator() % value.denominator();
-        BigFraction::new(remainder, value.denominator().clone())
-    };
     fn without_separator(fraction: Utf16View<'_>) -> Utf16View<'_> {
         fraction.substring_view(1, fraction.length_in_code_units() - 1)
     }
@@ -2107,7 +2100,7 @@ pub fn parse_temporal_duration_string(vm: &Vm, iso_string: Utf16View<'_>) -> Thr
     // 27. Else,
     else {
         // a. Let secondsMV be remainder(minutesMV, 1) × 60.
-        &remainder_one(&minutes_value) * &BigFraction::from_double(60.0)
+        &minutes_value.fractional_part() * &BigFraction::from_double(60.0)
     };
 
     // 28. If fSeconds is not empty, then
@@ -2126,14 +2119,14 @@ pub fn parse_temporal_duration_string(vm: &Vm, iso_string: Utf16View<'_>) -> Thr
     // 29. Else,
     else {
         // a. Let millisecondsMV be remainder(secondsMV, 1) × 1000.
-        &remainder_one(&seconds_value) * &BigFraction::from_double(1000.0)
+        &seconds_value.fractional_part() * &BigFraction::from_double(1000.0)
     };
 
     // 30. Let microsecondsMV be remainder(millisecondsMV, 1) × 1000.
-    let microseconds_value = &remainder_one(&milliseconds_value) * &BigFraction::from_double(1000.0);
+    let microseconds_value = &milliseconds_value.fractional_part() * &BigFraction::from_double(1000.0);
 
     // 31. Let nanosecondsMV be remainder(microsecondsMV, 1) × 1000.
-    let nanoseconds_value = &remainder_one(&microseconds_value) * &BigFraction::from_double(1000.0);
+    let nanoseconds_value = &microseconds_value.fractional_part() * &BigFraction::from_double(1000.0);
 
     // 32. If sign contains the code point U+002D (HYPHEN-MINUS), then
     //     a. Let factor be -1.

@@ -209,6 +209,32 @@ impl<V: StoredValue> Storage<V> {
         self.generation += 1;
     }
 
+    /// Copies all live entries of `self` into an empty `destination` in insertion order without searching for
+    /// duplicates, since `self`'s live keys are already unique.
+    pub(crate) fn copy_live_entries_into(&self, destination: &mut Self) {
+        debug_assert!(destination.entries.is_empty() && destination.indices.is_none());
+        let live_count = self.len();
+        if live_count == 0 {
+            return;
+        }
+        destination.entries.reserve_exact(live_count);
+        let mut insertion_id = 0u64;
+        for entry in &self.entries {
+            if !entry.is_removed() {
+                destination.entries.push(StoredEntry {
+                    key: entry.key,
+                    value: entry.value,
+                    insertion_id,
+                });
+                insertion_id += 1;
+            }
+        }
+        destination.next_insertion_id = insertion_id;
+        if live_count > MAX_ENTRY_COUNT_WITHOUT_INDICES {
+            destination.build_indices();
+        }
+    }
+
     pub(crate) fn remove(&mut self, key: Value) -> bool {
         let index = match &mut self.indices {
             Some(indices) => indices.remove(&self.entries, key),

@@ -411,12 +411,13 @@ impl RegExpObject {
             return Utf16String::from_utf8("(?:)");
         }
 
-        // FIXME: Check the 'u' and 'v' flags and escape accordingly
+        let is_unicode_sets = self.flag_bits.get().has(RegExpFlags::UNICODE_SETS);
+
         // NB: Only code points of the BMP are ever escaped, so walking the pattern by code unit gives the same string
         //     as walking it by code point.
         let mut builder = Utf16StringBuilder::new();
         let mut escaped = false;
-        let mut in_character_class = false;
+        let mut character_class_depth = 0usize;
 
         for code_unit in pattern.code_units() {
             if escaped {
@@ -439,14 +440,20 @@ impl RegExpObject {
             }
 
             if code_unit == u16::from(b'[') {
-                in_character_class = true;
+                if is_unicode_sets {
+                    character_class_depth += 1;
+                } else {
+                    character_class_depth = 1;
+                }
             } else if code_unit == u16::from(b']') {
-                in_character_class = false;
+                character_class_depth = character_class_depth.saturating_sub(1);
             }
 
             match code_unit {
                 0x2f => {
-                    if in_character_class {
+                    // Under the 'v' flag (UnicodeSets), '/' is a ClassSetSyntaxCharacter and must be escaped even
+                    // inside character classes; under non-'v' modes, '/' inside a character class stays unescaped.
+                    if character_class_depth > 0 && !is_unicode_sets {
                         builder.append_ascii("/");
                     } else {
                         builder.append_ascii("\\/");
@@ -458,6 +465,10 @@ impl RegExpObject {
                 PARAGRAPH_SEPARATOR => builder.append_ascii("\\u2029"),
                 _ => builder.append_code_unit(code_unit),
             }
+        }
+
+        if escaped {
+            builder.append_ascii("\\");
         }
 
         builder.to_utf16_string()

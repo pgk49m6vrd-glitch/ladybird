@@ -118,14 +118,10 @@ impl Set {
 
     pub fn copy(&self, vm: &Vm) -> Gc<Set> {
         let realm = vm.current_realm().expect("a Set is copied in a realm");
-        // FIXME: This is inefficient: it searches the result for every value. Copy the live entries of the storage
-        //        instead.
         let result = Set::create(vm, realm);
-        let iterator = self.begin();
-        while !iterator.is_end() {
-            result.set_add(vm, iterator.current());
-            iterator.advance();
-        }
+        Storage::modify(&result.storage, vm, |destination| {
+            self.storage.borrow().copy_live_entries_into(destination);
+        });
         result
     }
 }

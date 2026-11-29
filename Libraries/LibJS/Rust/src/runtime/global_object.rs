@@ -26,8 +26,8 @@ use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::string_conversions::parse_first_number_f64;
-use crate::runtime::value_conversions::is_js_whitespace;
-use crate::utf16::Utf16View;
+use crate::runtime::string_prototype::{code_point_at, trim_utf16_view};
+use crate::utf16::{TrimMode, Utf16View};
 
 /// The global object of a realm, which SetDefaultGlobalBindings gives the properties of clause 19. Hosts that need
 /// more extend it.
@@ -291,78 +291,8 @@ fn js_nan() -> Value {
     Value::from_f64(f64::NAN)
 }
 
-/// TrimString(string, start), for a string that is already a String: the string without its leading white space.
-// FIXME: Use the TrimString of the String builtins once they exist.
 fn trim_string_start(string: Utf16View<'_>) -> Utf16View<'_> {
-    let length = string.length_in_code_units();
-    let start = (0..length)
-        .find(|index| !is_js_whitespace(string.code_unit_at(*index)))
-        .unwrap_or(length);
-    string.substring_view(start, length - start)
-}
-
-/// The Record CodePointAt ( string, position ) returns.
-struct CodePoint {
-    is_unpaired_surrogate: bool,
-    code_point: u32,
-    code_unit_count: usize,
-}
-
-// 11.1.4 CodePointAt ( string, position ), https://tc39.es/ecma262/#sec-codepointat
-// FIXME: Use the CodePointAt of the String builtins once they exist.
-fn code_point_at(string: Utf16View<'_>, position: usize) -> CodePoint {
-    // 1. Let size be the length of string.
-    let size = string.length_in_code_units();
-
-    // 2. Assert: position ≥ 0 and position < size.
-    assert!(position < size);
-
-    // 3. Let first be the code unit at index position within string.
-    let first = string.code_unit_at(position);
-
-    // 4. Let cp be the code point whose numeric value is the numeric value of first.
-    let code_point = u32::from(first);
-
-    // 5. If first is neither a leading surrogate nor a trailing surrogate, then
-    if !(0xD800..=0xDFFF).contains(&first) {
-        // a. Return the Record { [[CodePoint]]: cp, [[CodeUnitCount]]: 1, [[IsUnpairedSurrogate]]: false }.
-        return CodePoint {
-            is_unpaired_surrogate: false,
-            code_point,
-            code_unit_count: 1,
-        };
-    }
-
-    // 6. If first is a trailing surrogate or position + 1 = size, then
-    if (0xDC00..=0xDFFF).contains(&first) || position + 1 == size {
-        // a. Return the Record { [[CodePoint]]: cp, [[CodeUnitCount]]: 1, [[IsUnpairedSurrogate]]: true }.
-        return CodePoint {
-            is_unpaired_surrogate: true,
-            code_point,
-            code_unit_count: 1,
-        };
-    }
-
-    // 7. Let second be the code unit at index position + 1 within string.
-    let second = string.code_unit_at(position + 1);
-
-    // 8. If second is not a trailing surrogate, then
-    if !(0xDC00..=0xDFFF).contains(&second) {
-        // a. Return the Record { [[CodePoint]]: cp, [[CodeUnitCount]]: 1, [[IsUnpairedSurrogate]]: true }.
-        return CodePoint {
-            is_unpaired_surrogate: true,
-            code_point,
-            code_unit_count: 1,
-        };
-    }
-
-    // 9. Set cp to UTF16SurrogatePairToCodePoint(first, second).
-    // 10. Return the Record { [[CodePoint]]: cp, [[CodeUnitCount]]: 2, [[IsUnpairedSurrogate]]: false }.
-    CodePoint {
-        is_unpaired_surrogate: false,
-        code_point: 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00),
-        code_unit_count: 2,
-    }
+    trim_utf16_view(string, TrimMode::Left)
 }
 
 fn is_ascii_alphanumeric(code_unit: u16) -> bool {

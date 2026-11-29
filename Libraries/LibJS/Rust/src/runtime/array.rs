@@ -502,13 +502,8 @@ impl Array {
     // NON-STANDARD: Used to inject the ephemeral length property's key
     fn internal_own_property_keys<'vm>(object: &Object, vm: &'vm Vm) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
         let array = as_array(object);
-        let keys = array.ordinary_own_property_keys(vm)?;
-        // FIXME: This is pretty expensive, find a better way to do this
-        keys.insert(
-            array.indexed_real_size(),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, vm.names.length.as_string())),
-        );
-        Ok(keys)
+        let length_key = Value::from_string(PrimitiveString::create_from_fly_string(vm, vm.names.length.as_string()));
+        array.ordinary_own_property_keys_with_leading_string_key(vm, Some(length_key))
     }
 }
 

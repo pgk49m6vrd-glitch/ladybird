@@ -2100,14 +2100,7 @@ pub fn trim_string(vm: &Vm, input_value: Value, where_: TrimMode) -> ThrowComple
     Ok(trim_primitive_string(vm, string, where_))
 }
 
-/// TrimString of the string `S`, which runs no code.
-pub fn trim_primitive_string(vm: &Vm, string: Gc<PrimitiveString>, where_: TrimMode) -> Value {
-    // 3. If where is start, let T be the String value that is a copy of S with leading white space removed.
-    // 4. Else if where is end, let T be the String value that is a copy of S with trailing white space removed.
-    // 5. Else,
-    // a. Assert: where is start+end.
-    // b. Let T be the String value that is a copy of S with both leading and trailing white space removed.
-    let string_view = string.utf16_string_view();
+fn trim_utf16_view_bounds(string_view: Utf16View<'_>, where_: TrimMode) -> (usize, usize) {
     let is_white_space = |index: usize| WHITESPACE_CHARACTER_CODE_UNITS.contains(&string_view.code_unit_at(index));
     let mut start = 0;
     let mut end = string_view.length_in_code_units();
@@ -2121,6 +2114,24 @@ pub fn trim_primitive_string(vm: &Vm, string: Gc<PrimitiveString>, where_: TrimM
             end -= 1;
         }
     }
+    (start, end)
+}
+
+/// TrimString of a UTF-16 view, returning a sub-view without leading/trailing ECMAScript white space.
+pub fn trim_utf16_view(string_view: Utf16View<'_>, where_: TrimMode) -> Utf16View<'_> {
+    let (start, end) = trim_utf16_view_bounds(string_view, where_);
+    string_view.substring_view(start, end - start)
+}
+
+/// TrimString of the string `S`, which runs no code.
+pub fn trim_primitive_string(vm: &Vm, string: Gc<PrimitiveString>, where_: TrimMode) -> Value {
+    // 3. If where is start, let T be the String value that is a copy of S with leading white space removed.
+    // 4. Else if where is end, let T be the String value that is a copy of S with trailing white space removed.
+    // 5. Else,
+    // a. Assert: where is start+end.
+    // b. Let T be the String value that is a copy of S with both leading and trailing white space removed.
+    let string_view = string.utf16_string_view();
+    let (start, end) = trim_utf16_view_bounds(string_view, where_);
 
     // 6. Return T.
     if end - start == string_view.length_in_code_units() {

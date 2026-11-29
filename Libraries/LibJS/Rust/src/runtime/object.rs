@@ -2842,6 +2842,14 @@ impl Object {
 
     // 10.1.11 [[OwnPropertyKeys]] ( ), https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-ownpropertykeys
     pub fn ordinary_own_property_keys<'vm>(&self, vm: &'vm Vm) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
+        self.ordinary_own_property_keys_with_leading_string_key(vm, None)
+    }
+
+    pub fn ordinary_own_property_keys_with_leading_string_key<'vm>(
+        &self,
+        vm: &'vm Vm,
+        leading_string_key: Option<Value>,
+    ) -> ThrowCompletionOr<MarkedVec<'vm, Value>> {
         // 1. Let keys be a new empty List.
         let keys = MarkedVec::new(vm);
 
@@ -2855,6 +2863,10 @@ impl Object {
                     u64::from(index),
                 )));
             }
+        }
+
+        if let Some(leading_key) = leading_string_key {
+            keys.push(leading_key);
         }
 
         // The keys are copied out first, since turning them into values allocates.

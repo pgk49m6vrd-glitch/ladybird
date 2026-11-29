@@ -1998,16 +1998,38 @@ fn flatten_into_array(
     Ok(target_index)
 }
 
-/// Sorts `arr_to_sort` in place with a stable merge sort, stopping at the first comparison that throws.
+/// Sorts `arr_to_sort` in place with a stable sort (insertion sort for small arrays, merge sort otherwise),
+/// stopping at the first comparison that throws.
 pub fn array_merge_sort(
     vm: &Vm,
     compare_func: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
     arr_to_sort: &MarkedVec<'_, Value>,
 ) -> ThrowCompletionOr<()> {
-    // FIXME: it would probably be better to switch to insertion sort for small arrays for
-    // better performance
+    const INSERTION_SORT_THRESHOLD: usize = 16;
+
     let size = arr_to_sort.len();
     if size <= 1 {
+        return Ok(());
+    }
+
+    if size <= INSERTION_SORT_THRESHOLD {
+        // Stable adjacent-swap insertion sort: every element stays inside `arr_to_sort` across comparator calls
+        // (preserving GC roots), and passing `(later, earlier)` matches the merge-sort interop order for
+        // inconsistent comparators such as `() => 1`.
+        for i in 1..size {
+            let mut j = i;
+            while j > 0 {
+                let earlier = arr_to_sort.get(j - 1).expect("j - 1 is below the size");
+                let later = arr_to_sort.get(j).expect("j is below the size");
+                if compare_func(later, earlier)? < 0.0 {
+                    arr_to_sort.set(j - 1, later);
+                    arr_to_sort.set(j, earlier);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
         return Ok(());
     }
 

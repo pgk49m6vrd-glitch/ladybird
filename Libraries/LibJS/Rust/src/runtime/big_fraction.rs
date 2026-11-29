@@ -7,7 +7,7 @@
 //! Crypto::BigFraction, the arbitrary-precision fractions Temporal computes totals and fractional durations with,
 //! over num_bigint, rounding as LibCrypto does.
 
-use core::ops::{Add, Div, Mul, Neg, Sub};
+use core::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
 use num_bigint::Sign;
 use num_integer::Integer;
@@ -177,6 +177,30 @@ impl BigFraction {
         self.denominator /= &gcd;
     }
 
+    /// Splits this fraction into its truncated integer part and its fractional part (`self == int + frac`,
+    /// with `frac` having the same sign as `self` and `|frac| < 1`), analogous to C `modf()`.
+    pub fn modf(&self) -> (SignedBigInteger, BigFraction) {
+        let (integer_part, remainder) = self.numerator.div_rem(&self.denominator);
+        (integer_part, BigFraction::new(remainder, self.denominator.clone()))
+    }
+
+    /// Returns the fractional part of this fraction (the remainder upon division by 1).
+    pub fn fractional_part(&self) -> BigFraction {
+        BigFraction::new(&self.numerator % &self.denominator, self.denominator.clone())
+    }
+
+    /// Returns the truncating remainder `self - trunc(self / divisor) * divisor`.
+    pub fn remainder(&self, divisor: &BigFraction) -> BigFraction {
+        assert!(!divisor.numerator.is_zero());
+
+        let scaled_numerator = &self.numerator * &divisor.denominator;
+        let scaled_divisor = &self.denominator * &divisor.numerator;
+        BigFraction::new(
+            scaled_numerator % scaled_divisor,
+            &self.denominator * &divisor.denominator,
+        )
+    }
+
     /// BigFraction::to_double(): the quotient to 63 bits or more, with a sticky bit for any remainder, converted
     /// with the rounding of UnsignedBigInteger::to_double(), and then scaled back by adjusting the exponent field of
     /// the double directly.
@@ -284,5 +308,13 @@ impl Div for &BigFraction {
         }
         result.reduce();
         result
+    }
+}
+
+impl Rem for &BigFraction {
+    type Output = BigFraction;
+
+    fn rem(self, rhs: &BigFraction) -> BigFraction {
+        self.remainder(rhs)
     }
 }

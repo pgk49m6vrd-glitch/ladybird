@@ -14,7 +14,7 @@ use ak::{ScopeGuard, Utf16FlyString, Utf16String};
 use indexmap::IndexSet;
 use num_bigint::Sign;
 use num_integer::Integer;
-use num_traits::{Signed, Zero};
+use num_traits::Zero;
 
 use crate::bytecode::executable::{Executable, StaticPropertyLookupCacheSite};
 use crate::compile::{CompiledEval, EvalContext, parse_eval};
@@ -2972,20 +2972,10 @@ pub fn get_rounding_increment_option(vm: &Vm, options: &Object) -> ThrowCompleti
     Ok(integer_increment as u64)
 }
 
-// AD-HOC:
-// FIXME: We should add a generic floor() method to our BigInt classes. But for now, since we know we are only dividing
-//        by powers of 10, we can implement a very situationally specific method to compute the floor of a division.
+/// Computes `floor(numerator / denominator)` for any non-zero denominator.
 pub fn big_floor(numerator: &SignedBigInteger, denominator: &SignedBigInteger) -> SignedBigInteger {
-    let (quotient, remainder) = numerator.div_rem(denominator);
-
-    if remainder.is_zero() {
-        return quotient;
-    }
-    if quotient.sign() != Sign::Minus && remainder.is_positive() {
-        return quotient;
-    }
-
-    quotient - 1
+    assert!(!denominator.is_zero());
+    numerator.div_floor(denominator)
 }
 
 // x modulo y, https://tc39.es/ecma262/#eqn-modulo
