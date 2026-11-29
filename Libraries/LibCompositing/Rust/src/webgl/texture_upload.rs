@@ -41,7 +41,8 @@ pub fn texture_export_format(format: u32, r#type: u32) -> Option<ExportFormat> {
         (GL_RGB, GL_UNSIGNED_BYTE) => ExportFormat::RGB888,
         (GL_RGB, GL_UNSIGNED_SHORT_5_6_5) => ExportFormat::RGB565,
         (GL_RGBA, GL_UNSIGNED_BYTE) => ExportFormat::RGBA8888,
-        // FIXME: This is not exactly the same as RGBA.
+        // ExportFormat::RGBA4444 maps to Skia's kARGB_4444_SkColorType, whose 16-bit word layout is
+        // [R:15..12, G:11..8, B:7..4, A:3..0], matching OpenGL GL_RGBA + GL_UNSIGNED_SHORT_4_4_4_4.
         (GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4) => ExportFormat::RGBA4444,
         (GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1) => ExportFormat::RGBA5551,
         (GL_ALPHA, GL_UNSIGNED_BYTE) => ExportFormat::Alpha8,
@@ -65,6 +66,10 @@ mod tests {
         assert_eq!(
             texture_export_format(GL_RGBA, GL_UNSIGNED_BYTE),
             Some(ExportFormat::RGBA8888)
+        );
+        assert_eq!(
+            texture_export_format(GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4),
+            Some(ExportFormat::RGBA4444)
         );
         assert_eq!(
             texture_export_format(GL_RGB, GL_UNSIGNED_SHORT_5_6_5),

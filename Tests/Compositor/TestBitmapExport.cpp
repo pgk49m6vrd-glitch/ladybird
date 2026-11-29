@@ -43,8 +43,6 @@ TEST_CASE(export_bitmap_to_byte_buffer)
         Gfx::BitmapFormat::RGBx8888,
     };
 
-    // FIXME: Some of these test cases seem suspect, particularly with regard to alpha-(un)premultiplication. We should
-    // validate whether these actually have the correct behavior.
     TestData subtests[] = {
         {
             alpha_bitmap_formats,
@@ -52,7 +50,7 @@ TEST_CASE(export_bitmap_to_byte_buffer)
             { 0x00FFFFFF, 0x55FFFFFF, 0xAAFFFFFF, 0xFFFFFFFF },
             Gfx::ExportFormat::Luminance8,
             { Premultiplied::No },
-            { 0x00, 0xFF, 0xFF, 0xFF },
+            { 0xFF, 0xFF, 0xFF, 0xFF },
         },
         {
             alpha_bitmap_formats,
@@ -115,16 +113,32 @@ TEST_CASE(export_bitmap_to_byte_buffer)
             { Premultiplied::No },
             { 0x33FFFFFF, 0x66FFFFFF, 0x99FFFFFF, 0xCCFFFFFF },
             Gfx::ExportFormat::RGB565,
-            { Premultiplied::No, Premultiplied::Yes },
-            { 0xA6, 0x31, 0x2C, 0x63, 0xD3, 0x9C, 0x59, 0xCE },
+            { Premultiplied::No },
+            { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+        },
+        {
+            alpha_bitmap_formats,
+            { Premultiplied::No },
+            { 0x33FFFFFF, 0x66FFFFFF, 0x99FFFFFF, 0xCCFFFFFF },
+            Gfx::ExportFormat::RGB565,
+            { Premultiplied::Yes },
+            { 0x86, 0x31, 0x2C, 0x63, 0xD3, 0x9C, 0x79, 0xCE },
         },
         {
             alpha_bitmap_formats,
             { Premultiplied::Yes },
-            { 0x33FF0000, 0x6600FF00, 0x990000FF, 0xCCFF00FF },
+            { 0x33330000, 0x66006600, 0x99000099, 0xCCCC00CC },
             Gfx::ExportFormat::RGB565,
-            { Premultiplied::No, Premultiplied::Yes },
+            { Premultiplied::No },
             { 0x00, 0xF8, 0xE0, 0x07, 0x1F, 0x00, 0x1F, 0xF8 },
+        },
+        {
+            alpha_bitmap_formats,
+            { Premultiplied::Yes },
+            { 0x33330000, 0x66006600, 0x99000099, 0xCCCC00CC },
+            Gfx::ExportFormat::RGB565,
+            { Premultiplied::Yes },
+            { 0x00, 0x30, 0x20, 0x03, 0x13, 0x00, 0x19, 0xC8 },
         },
         {
             non_alpha_bitmap_formats,

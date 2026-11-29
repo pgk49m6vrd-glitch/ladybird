@@ -64,19 +64,18 @@ static SkColorType export_format_to_skia_color_type(ExportFormat format)
     switch (format) {
     case ExportFormat::Alpha8:
         return SkColorType::kAlpha_8_SkColorType;
-    case ExportFormat::RGB565:
-        return SkColorType::kRGB_565_SkColorType;
     case ExportFormat::RGBA4444:
         return SkColorType::kARGB_4444_SkColorType;
     case ExportFormat::Luminance8:
     case ExportFormat::LuminanceAlpha88:
+    case ExportFormat::RGB565:
     case ExportFormat::RGBA5551:
     case ExportFormat::RGB888:
     case ExportFormat::Luminance32F:
     case ExportFormat::LuminanceAlpha32F:
     case ExportFormat::Alpha32F:
     case ExportFormat::RGB32F:
-        // These need to be converted manually because Skia has no color type for them.
+        // These need to be converted manually because Skia has no matching alpha-preserving color type for them.
         VERIFY_NOT_REACHED();
     case ExportFormat::RGBA8888:
         return SkColorType::kRGBA_8888_SkColorType;
@@ -99,9 +98,9 @@ static ErrorOr<void> draw_bitmap_into_pixels(Bitmap const& bitmap, ColorSpace co
         color_type,
         flags & ExportFlags::PremultiplyAlpha ? SkAlphaType::kPremul_SkAlphaType : SkAlphaType::kUnpremul_SkAlphaType,
         SkColorSpace::MakeSRGB());
-    if (color_type == SkColorType::kRGBA_F32_SkColorType && width == bitmap.width() && height == bitmap.height()) {
+    if (width == bitmap.width() && height == bitmap.height()) {
         if (!image->readPixels(nullptr, image_info, pixels, pitch, 0, 0))
-            return Error::from_string_literal("Failed to read the bitmap into floating-point pixels");
+            return Error::from_string_literal("Failed to read the bitmap into exported pixels");
         if (flags & ExportFlags::FlipY) {
             auto* bytes = static_cast<u8*>(pixels);
             auto row_size = image_info.minRowBytes();
@@ -125,10 +124,13 @@ static ErrorOr<void> draw_bitmap_into_pixels(Bitmap const& bitmap, ColorSpace co
         surface_canvas->scale(1, -1);
     }
 
+    SkPaint paint;
+    paint.setBlendMode(SkBlendMode::kSrc);
     surface_canvas->drawImageRect(
         image.get(),
         dst_rect,
-        Gfx::to_skia_sampling_options(Gfx::ScalingMode::NearestNeighbor));
+        Gfx::to_skia_sampling_options(Gfx::ScalingMode::NearestNeighbor),
+        &paint);
     return {};
 }
 
@@ -195,9 +197,10 @@ ErrorOr<BitmapExportResult> export_bitmap_to_byte_buffer(
                     destination += sizeof(float);
                 }
             }
-        } else if (format == ExportFormat::RGB888 || format == ExportFormat::RGBA5551 || format == ExportFormat::Luminance8 || format == ExportFormat::LuminanceAlpha88) {
+        } else if (format == ExportFormat::RGB565 || format == ExportFormat::RGB888 || format == ExportFormat::RGBA5551 || format == ExportFormat::Luminance8 || format == ExportFormat::LuminanceAlpha88) {
             // Skia has no color type for 24 bit RGB, for 16 bit RGBA with 1 bit of alpha, or for a luminance that's the
-            // red channel (its gray color type weighs all three channels), so we draw into 32 bit RGBA and pack that.
+            // red channel (its gray color type weighs all three channels), and its RGB565 type is always opaque so it
+            // cannot preserve unpremultiplied alpha conversion directly. Draw into 32 bit RGBA and pack from that.
             Checked<size_t> rgba_pitch = width;
             rgba_pitch *= 4;
             if (rgba_pitch.has_overflow() || Checked<size_t>::multiplication_would_overflow(rgba_pitch.value(), height))
@@ -211,6 +214,11 @@ ErrorOr<BitmapExportResult> export_bitmap_to_byte_buffer(
                 for (auto x = 0; x < width; x++) {
                     auto const* source = source_row + (x * 4ull);
                     switch (format) {
+                    case ExportFormat::RGB565: {
+                        u16 pixel = ((source[0] >> 3) << 11) | ((source[1] >> 2) << 5) | (source[2] >> 3);
+                        ByteReader::store(destination_row + (x * 2ull), pixel);
+                        break;
+                    }
                     case ExportFormat::RGB888:
                         destination_row[(x * 3ull) + 0] = source[0];
                         destination_row[(x * 3ull) + 1] = source[1];
