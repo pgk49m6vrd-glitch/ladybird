@@ -101,6 +101,9 @@ pub struct SnapPositionCandidate {
     pub offset: CssPixels,
     pub area: SnapAreaIdentity,
     pub covering_ranges: Vec<CoveringRange>,
+    /// The open range of scroll offsets in this axis at which the snap area overlaps the snapport.
+    pub axis_visible_range_start: CssPixels,
+    pub axis_visible_range_end: CssPixels,
     /// The open range of scroll offsets in the container's other axis at which the snap area overlaps the snapport.
     pub cross_axis_visible_range_start: CssPixels,
     pub cross_axis_visible_range_end: CssPixels,
@@ -211,6 +214,8 @@ fn snap_position_candidate_for_axis(
     // the position resulting from scrolling as much as possible in each relevant axis toward the desired snap position.
     let mut candidate = SnapPositionCandidate {
         offset: offset.clamp(geometry.min_offset, geometry.max_offset),
+        axis_visible_range_start: area_start - geometry.snapport_start - geometry.snapport_size,
+        axis_visible_range_end: area_start + area_size - geometry.snapport_start,
         ..Default::default()
     };
     if area_size > geometry.snapport_size {
@@ -398,9 +403,8 @@ pub fn choose_snap_offset_for_axis(
 
         // NB: Every offset in a covering range is a valid snap position, so such a range contributes the offset in it
         //     nearest the destination. A relative scroll may not select the part of a range it has already traveled
-        //     past, which is the part at or behind the offset it started from.
-        // FIXME: Limit covering ranges to the offsets at which no snap area with scroll-snap-stop: always has entered
-        //        the snapport yet, so a scroll within a covering snap area still stops ahead of such an area.
+        //     past, which is the part at or behind the offset it started from, nor offsets after another snap area
+        //     with `scroll-snap-stop: always` has entered the snapport ahead of the scroll start.
         for covering_range in &candidate.covering_ranges {
             let mut range_start = covering_range.start;
             let mut range_end = covering_range.end;
@@ -409,6 +413,27 @@ pub fn choose_snap_offset_for_axis(
                     range_start = range_start.max(selection.start + SNAP_POSITION_BOUNDARY_TOLERANCE);
                 } else if selection.direction < CssPixels::default() {
                     range_end = range_end.min(selection.start - SNAP_POSITION_BOUNDARY_TOLERANCE);
+                }
+            }
+            if selection.direction != CssPixels::default() {
+                for other in candidates {
+                    if !other.always_stop || other.area == candidate.area {
+                        continue;
+                    }
+                    if cross_axis_offset.is_some_and(|offset| !snap_area_is_visible_at_cross_axis_offset(other, offset))
+                    {
+                        continue;
+                    }
+                    if !is_beyond_in_direction(other.offset, selection.start, selection.direction) {
+                        continue;
+                    }
+                    if selection.direction > CssPixels::default() {
+                        if other.axis_visible_range_start >= selection.start {
+                            range_end = range_end.min(other.axis_visible_range_start);
+                        }
+                    } else if other.axis_visible_range_end <= selection.start {
+                        range_start = range_start.max(other.axis_visible_range_end);
+                    }
                 }
             }
             if range_start > range_end {
@@ -759,3 +784,183 @@ impl MomentumFlingEstimator {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CssPixelPoint, CssPixelRect, CssPixels, SnapAlign, SnapAreaGeometry, SnapAreaIdentity, SnapAxes,
+        SnapContainerGeometry, SnapSelectionStrategy, SnapSelectionStrategyType, SnapStrictness,
+        select_snap_destination,
+    };
+    use crate::visual_context::UniqueNodeId;
+
+    fn area_id(id: i64) -> SnapAreaIdentity {
+        SnapAreaIdentity {
+            node_id: UniqueNodeId(id),
+            pseudo_element_type: 0,
+        }
+    }
+
+    fn px(value: i64) -> CssPixels {
+        CssPixels::from_integer(value)
+    }
+
+    fn horizontal_container(width: i64, max_scroll: i64) -> SnapContainerGeometry {
+        SnapContainerGeometry {
+            snapport: CssPixelRect {
+                x: px(0),
+                y: px(0),
+                width: px(width),
+                height: px(400),
+            },
+            min_scroll_offset: CssPixelPoint { x: px(0), y: px(0) },
+            max_scroll_offset: CssPixelPoint {
+                x: px(max_scroll),
+                y: px(0),
+            },
+            strictness: SnapStrictness::Mandatory,
+            axes: SnapAxes { x: true, y: false },
+            horizontal_writing_mode: true,
+        }
+    }
+
+    #[test]
+    fn covering_range_stops_before_always_stop_area_enters_snapport() {
+        let geometry = horizontal_container(400, 1200);
+        let areas = [
+            // Large covering area [0, 1000] -> covering range [0, 600].
+            SnapAreaGeometry {
+                identity: area_id(1),
+                rect: CssPixelRect {
+                    x: px(0),
+                    y: px(0),
+                    width: px(1000),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: false,
+            },
+            // Always-stop area [700, 800] -> snap position 700, enters snapport at offset 300.
+            SnapAreaGeometry {
+                identity: area_id(2),
+                rect: CssPixelRect {
+                    x: px(700),
+                    y: px(0),
+                    width: px(100),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: true,
+            },
+        ];
+
+        let strategy = SnapSelectionStrategy {
+            r#type: SnapSelectionStrategyType::EndPositionAndDirection,
+            start_offset: Some(CssPixelPoint { x: px(0), y: px(0) }),
+            displacement: CssPixelPoint { x: px(400), y: px(0) },
+            starting_positions_boundary: None,
+        };
+        let result = select_snap_destination(&geometry, &areas, CssPixelPoint { x: px(400), y: px(0) }, &strategy);
+        // Offset 300 is the last covering position before area 2 enters the snapport (distance 100 vs 300 to 700).
+        assert_eq!(result.position.x, px(300));
+    }
+
+    #[test]
+    fn always_stop_covering_area_does_not_block_its_own_covering_range() {
+        let geometry = horizontal_container(400, 1000);
+        let areas = [
+            SnapAreaGeometry {
+                identity: area_id(1),
+                rect: CssPixelRect {
+                    x: px(0),
+                    y: px(0),
+                    width: px(100),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: false,
+            },
+            SnapAreaGeometry {
+                identity: area_id(2),
+                rect: CssPixelRect {
+                    x: px(100),
+                    y: px(0),
+                    width: px(500),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: true,
+            },
+            SnapAreaGeometry {
+                identity: area_id(3),
+                rect: CssPixelRect {
+                    x: px(600),
+                    y: px(0),
+                    width: px(100),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: false,
+            },
+        ];
+
+        // Scrolling further from 100 inside area 2's own covering range [100, 200] lands at 150.
+        let strategy = SnapSelectionStrategy {
+            r#type: SnapSelectionStrategyType::EndPositionAndDirection,
+            start_offset: Some(CssPixelPoint { x: px(100), y: px(0) }),
+            displacement: CssPixelPoint { x: px(50), y: px(0) },
+            starting_positions_boundary: None,
+        };
+        let result = select_snap_destination(&geometry, &areas, CssPixelPoint { x: px(150), y: px(0) }, &strategy);
+        assert_eq!(result.position.x, px(150));
+    }
+
+    #[test]
+    fn covering_range_stops_before_always_stop_area_in_reverse_direction() {
+        let geometry = horizontal_container(400, 1200);
+        let areas = [
+            // Always-stop area [200, 300] -> snap position 200, enters snapport from leading side at offset 300.
+            SnapAreaGeometry {
+                identity: area_id(1),
+                rect: CssPixelRect {
+                    x: px(200),
+                    y: px(0),
+                    width: px(100),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: true,
+            },
+            // Large covering area [200, 1200] -> covering range [200, 800].
+            SnapAreaGeometry {
+                identity: area_id(2),
+                rect: CssPixelRect {
+                    x: px(200),
+                    y: px(0),
+                    width: px(1000),
+                    height: px(400),
+                },
+                align_x: SnapAlign::Start,
+                align_y: SnapAlign::None,
+                always_stop: false,
+            },
+        ];
+
+        let strategy = SnapSelectionStrategy {
+            r#type: SnapSelectionStrategyType::EndPositionAndDirection,
+            start_offset: Some(CssPixelPoint { x: px(700), y: px(0) }),
+            displacement: CssPixelPoint { x: px(-420), y: px(0) },
+            starting_positions_boundary: None,
+        };
+        let result = select_snap_destination(&geometry, &areas, CssPixelPoint { x: px(280), y: px(0) }, &strategy);
+        // Offset 300 is the last covering position before area 1 enters (distance 20 vs 80 to 200).
+        assert_eq!(result.position.x, px(300));
+    }
+}
+

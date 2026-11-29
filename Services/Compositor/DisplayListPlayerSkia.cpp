@@ -780,6 +780,11 @@ static SkGradient::Interpolation to_skia_interpolation(Gfx::GradientInterpolatio
             interpolation.fColorSpace = SkGradient::Interpolation::ColorSpace::kSRGB;
             break;
         case Gfx::RectangularColorSpace::SrgbLinear:
+        case Gfx::RectangularColorSpace::DisplayP3Linear:
+        case Gfx::RectangularColorSpace::XyzD50:
+        case Gfx::RectangularColorSpace::XyzD65:
+            // All linear RGB and CIE XYZ spaces are related by invertible 3x3 linear transforms, so premultiplied
+            // linear interpolation in any of them yields the same result as linear sRGB.
             interpolation.fColorSpace = SkGradient::Interpolation::ColorSpace::kSRGBLinear;
             break;
         case Gfx::RectangularColorSpace::Lab:
@@ -799,12 +804,6 @@ static SkGradient::Interpolation to_skia_interpolation(Gfx::GradientInterpolatio
             break;
         case Gfx::RectangularColorSpace::Rec2020:
             interpolation.fColorSpace = SkGradient::Interpolation::ColorSpace::kRec2020;
-            break;
-        case Gfx::RectangularColorSpace::DisplayP3Linear:
-        case Gfx::RectangularColorSpace::XyzD50:
-        case Gfx::RectangularColorSpace::XyzD65:
-            dbgln("FIXME: Unsupported gradient color space");
-            interpolation.fColorSpace = SkGradient::Interpolation::ColorSpace::kOKLab;
             break;
         case Gfx::RectangularColorSpace::Xyz:
             VERIFY_NOT_REACHED();
