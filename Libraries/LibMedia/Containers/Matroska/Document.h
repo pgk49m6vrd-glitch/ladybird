@@ -110,9 +110,9 @@ public:
                 break;
             case ColorRange::Unspecified:
             case ColorRange::UseCICP:
-                // FIXME: Figure out what UseCICP should do here. Matroska specification did not
-                //        seem to explain in the 'colour' section. When this is fixed, change
-                //        replace_code_points_if_specified to match.
+                // RFC 9559 §5.1.4.1.28.12: Range=3 ("defined by MatrixCoefficients / TransferCharacteristics")
+                // delegates range determination to the bitstream / CICP, so leave it Unspecified here to avoid
+                // overriding the codec bitstream's range flag.
                 video_full_range_flag = VideoFullRangeFlag::Unspecified;
                 break;
             }
@@ -431,11 +431,14 @@ public:
     void set_cluster_position(size_t cluster_position) { m_cluster_position = cluster_position; }
     size_t block_offset() const { return m_block_offset; }
     void set_block_offset(size_t block_offset) { m_block_offset = block_offset; }
+    u64 codec_state() const { return m_codec_state; }
+    void set_codec_state(u64 codec_state) { m_codec_state = codec_state; }
 
 private:
     u64 m_track_number { 0 };
     size_t m_cluster_position { 0 };
     size_t m_block_offset { 0 };
+    u64 m_codec_state { 0 };
 };
 
 class CuePoint {

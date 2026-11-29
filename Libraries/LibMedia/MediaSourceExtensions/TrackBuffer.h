@@ -8,6 +8,7 @@
 
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <LibMedia/TimeRanges.h>
 #include <LibMedia/Track.h>
 
 namespace Media::MediaSourceExtensions {
@@ -48,8 +49,7 @@ public:
     void set_need_random_access_point_flag(bool flag) { m_need_random_access_point_flag = flag; }
 
     // https://w3c.github.io/media-source/#track-buffer-ranges
-    // FIXME: Return a TimeRanges-like structure
-    void track_buffer_ranges() const;
+    Media::TimeRanges track_buffer_ranges() const;
 
 private:
     NonnullRefPtr<SourceBufferDemuxer> m_demuxer;

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Array.h>
 #include <AK/Checked.h>
 #include <AK/Debug.h>
 #include <AK/Function.h>
@@ -12,6 +13,7 @@
 #include <AK/IntegralMath.h>
 #include <AK/Math.h>
 #include <AK/Optional.h>
+#include <AK/QuickSort.h>
 #include <AK/SaturatingMath.h>
 #include <AK/Time.h>
 #include <AK/Utf8View.h>
@@ -40,8 +42,56 @@ DecoderErrorOr<Reader> Reader::from_stream(NonnullRefPtr<MediaStreamCursor> cons
     return reader;
 }
 
+static constexpr Array<u32, 256> make_ieee_crc32_table()
+{
+    Array<u32, 256> table {};
+    for (u32 i = 0; i < 256; ++i) {
+        u32 crc = i;
+        for (size_t bit = 0; bit < 8; ++bit) {
+            if ((crc & 1) != 0)
+                crc = (crc >> 1) ^ 0xEDB88320u;
+            else
+                crc >>= 1;
+        }
+        table[i] = crc;
+    }
+    return table;
+}
+
+static constexpr auto s_ieee_crc32_table = make_ieee_crc32_table();
+
+static u32 update_ieee_crc32(u32 crc, ReadonlyBytes data)
+{
+    for (u8 byte : data)
+        crc = s_ieee_crc32_table[(crc ^ byte) & 0xFFu] ^ (crc >> 8);
+    return crc;
+}
+
+static DecoderErrorOr<void> verify_element_crc32(Streamer& streamer, StringView element_name, u32 expected_crc, u64 data_end)
+{
+    auto start_position = streamer.position();
+    if (start_position > data_end)
+        return DecoderError::format(DecoderErrorCategory::Corrupted, "CRC-32 element extends past the end of {}", element_name);
+
+    u32 crc = 0xFFFFFFFFu;
+    Array<u8, 4096> chunk {};
+    u64 remaining = data_end - start_position;
+    while (remaining > 0) {
+        auto to_read = static_cast<size_t>(min<u64>(remaining, chunk.size()));
+        TRY(streamer.cursor().read_until_filled(chunk.span().trim(to_read)));
+        crc = update_ieee_crc32(crc, chunk.span().trim(to_read));
+        remaining -= to_read;
+    }
+    TRY(streamer.seek_to_position(start_position));
+
+    u32 computed_crc = crc ^ 0xFFFFFFFFu;
+    if (computed_crc != expected_crc)
+        dbgln_if(MATROSKA_DEBUG, "Matroska: CRC-32 mismatch in {} (expected {:#010x}, computed {:#010x}); continuing anyway", element_name, expected_crc, computed_crc);
+    return {};
+}
+
 // Returns the position of the first element that is read from this master element.
-DecoderErrorOr<size_t> Reader::parse_master_element(Streamer& streamer, StringView element_name, Function<DecoderErrorOr<ElementIterationDecision>(u64)> element_consumer)
+DecoderErrorOr<size_t> Reader::parse_master_element(Streamer& streamer, StringView element_name, Function<DecoderErrorOr<ElementIterationDecision>(u64)> element_consumer, VerifyCRC32 verify_crc32)
 {
     auto element_data_size = TRY(streamer.read_element_size());
     dbgln_if(MATROSKA_DEBUG, "{} has {} octets of data.", element_name, element_data_size);
@@ -77,14 +127,15 @@ DecoderErrorOr<size_t> Reader::parse_master_element(Streamer& streamer, StringVi
             // in the [ISO3309] standard and in Section 8.1.1.6.2 of [ITU.V42], with initial value of
             // 0xFFFFFFFF. The CRC value MUST be computed on a little-endian bytestream and MUST use
             // little-endian storage.
+            auto crc_size = TRY(streamer.read_element_size());
+            if (!crc_size.has_value() || crc_size.value() != 4)
+                return DecoderError::corrupted("CRC32 element must have a size of 4 octets"sv);
 
-            // FIXME: Currently we skip the CRC-32 Element instead of checking it. It may be worth
-            //        verifying the contents of the SeekHead, Segment Info, and Tracks Elements.
-            //        Note that Cluster Elements tend to be quite large, so verifying their integrity
-            //        will result in longer buffering times in streamed contexts, so it may not be
-            //        worth the effort checking those. It would also prevent error correction in
-            //        video codecs from taking effect.
-            TRY(streamer.read_unknown_element());
+            auto expected_crc = TRY(streamer.cursor().read_value<u32>(AK::Endianness::Little));
+            if (verify_crc32 == VerifyCRC32::Yes && element_data_end.has_value())
+                TRY(verify_element_crc32(streamer, element_name, expected_crc, element_data_end.value()));
+
+            first_element = false;
             continue;
         }
         if (element_id == EBML_VOID_ELEMENT_ID) {
@@ -241,7 +292,8 @@ DecoderErrorOr<void> Reader::parse_seek_head(Streamer& streamer, HashTable<size_
         }
 
         return ElementIterationDecision::Continue;
-    }));
+    },
+        VerifyCRC32::Yes));
     return {};
 }
 
@@ -378,7 +430,8 @@ DecoderErrorOr<SegmentInformation> Reader::parse_segment_information_element(Str
         }
 
         return ElementIterationDecision::Continue;
-    }));
+    },
+        VerifyCRC32::Yes));
 
     if (segment_information.timestamp_scale() == 0)
         return DecoderError::corrupted("TimestampScale was 0"sv);
@@ -755,7 +808,8 @@ DecoderErrorOr<void> Reader::parse_tracks(Streamer& streamer)
         }
 
         return ElementIterationDecision::Continue;
-    }));
+    },
+        VerifyCRC32::Yes));
 
     fix_track_quirks();
 
@@ -1237,10 +1291,8 @@ static DecoderErrorOr<CueTrackPosition> parse_cue_track_position(Streamer& strea
             dbgln_if(MATROSKA_TRACE_DEBUG, "Read CueTrackPositions relative position {}", track_position.block_offset());
             break;
         case CUE_CODEC_STATE_ID:
-            // Mandatory in spec, but not present in files? 0 means use TrackEntry's codec state.
-            // FIXME: Do something with this value.
-            dbgln_if(MATROSKA_DEBUG, "Found CodecState, skipping");
-            TRY(streamer.read_unknown_element());
+            track_position.set_codec_state(TRY(streamer.read_u64()));
+            dbgln_if(MATROSKA_TRACE_DEBUG, "Read CueTrackPositions codec state {}", track_position.codec_state());
             break;
         case CUE_REFERENCE_ID:
             return DecoderError::not_implemented();
@@ -1326,9 +1378,6 @@ DecoderErrorOr<void> Reader::parse_cues(Streamer& streamer)
         case CUE_POINT_ID: {
             auto cue_point = TRY(parse_cue_point(streamer, m_segment_information.timestamp_scale(), m_tracks));
 
-            // FIXME: Verify that these are already in order of timestamp. If they are not, return a corrupted error for now,
-            //        but if it turns out that Matroska files with out-of-order cue points are valid, sort them instead.
-
             for (auto const& [track_id, track_position] : cue_point.track_positions()) {
                 auto& cue_points_for_track = m_cues.ensure(track_id);
                 cue_points_for_track.append({ cue_point.timestamp(), track_position });
@@ -1341,6 +1390,23 @@ DecoderErrorOr<void> Reader::parse_cues(Streamer& streamer)
 
         return ElementIterationDecision::Continue;
     }));
+
+    // Ensure cue points are ordered by timestamp so cue lookups can rely on monotonic ordering even when muxers emit
+    // out-of-order CuePoints.
+    for (auto& [track_id, cue_points] : m_cues) {
+        bool sorted = true;
+        for (size_t i = 1; i < cue_points.size(); ++i) {
+            if (cue_points[i].timestamp < cue_points[i - 1].timestamp) {
+                sorted = false;
+                break;
+            }
+        }
+        if (!sorted) {
+            quick_sort(cue_points, [](TrackCuePoint const& a, TrackCuePoint const& b) {
+                return a.timestamp < b.timestamp;
+            });
+        }
+    }
 
     return {};
 }

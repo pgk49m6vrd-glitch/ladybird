@@ -18,9 +18,9 @@ TrackBuffer::TrackBuffer(NonnullRefPtr<SourceBufferDemuxer> demuxer, Media::Trac
 TrackBuffer::~TrackBuffer() = default;
 
 // https://w3c.github.io/media-source/#track-buffer-ranges
-void TrackBuffer::track_buffer_ranges() const
+Media::TimeRanges TrackBuffer::track_buffer_ranges() const
 {
-    // FIXME: Return the presentation time ranges occupied by the coded frames currently stored in the track buffer.
+    return m_demuxer->track_buffer_ranges(m_track);
 }
 
 }

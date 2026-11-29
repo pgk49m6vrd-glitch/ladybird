@@ -78,6 +78,7 @@ struct SampleEntry {
     Optional<ParsedCodec> parsed_codec;
     Optional<VideoSampleData> video;
     Optional<AudioSampleData> audio;
+    Optional<Track::Kind> text_kind;
 };
 
 struct TrackFragmentSampleDefaults {
@@ -292,8 +293,8 @@ inline Track track_from_track_entry(TrackEntry const& track_entry, bool is_first
     // https://dev.w3.org/html5/html-sourcing-inband-tracks/#mpeg4
     auto kind = [&] {
         if (track_entry.handler_type == HandlerType::Text) {
-            // FIXME: Source "captions" and "subtitles" from the sample entry's format and its WebVTT or TTML
-            //        metadata.
+            if (auto sample_entry = track_entry.default_sample_entry(); sample_entry.has_value() && sample_entry->text_kind.has_value())
+                return sample_entry->text_kind.value();
             // "metadata": otherwise
             return Track::Kind::Metadata;
         }

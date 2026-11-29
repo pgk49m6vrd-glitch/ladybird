@@ -107,17 +107,29 @@ DecoderErrorOr<SampleIterator::Frames> SampleIterator::get_frames(Block block)
 
         for (int i = 0; i < frame_count - 2; i++) {
             auto frame_size_difference = TRY(streamer.read_variable_size_signed_integer());
-            u64 frame_size;
-            // FIXME: x - (-y) == x + y?
-            if (frame_size_difference < 0)
-                frame_size = previous_frame_size - (-frame_size_difference);
-            else
-                frame_size = previous_frame_size + frame_size_difference;
-            frame_sizes.append(frame_size);
-            frame_size_sum += frame_size;
-            previous_frame_size = frame_size;
+            Checked<u64> frame_size = previous_frame_size;
+            if (frame_size_difference < 0) {
+                u64 magnitude = static_cast<u64>(-(frame_size_difference + 1)) + 1;
+                frame_size -= magnitude;
+            } else {
+                frame_size += static_cast<u64>(frame_size_difference);
+            }
+            if (frame_size.has_overflow())
+                return DecoderError::corrupted("EBML laced frame size underflowed or overflowed"sv);
+
+            Checked<u64> next_sum = frame_size_sum;
+            next_sum += frame_size.value();
+            if (next_sum.has_overflow())
+                return DecoderError::corrupted("EBML laced frame size sum overflowed"sv);
+
+            frame_sizes.append(frame_size.value());
+            frame_size_sum = next_sum.value();
+            previous_frame_size = frame_size.value();
         }
-        frame_sizes.append(block.data_size() - frame_size_sum - (streamer.position() - frames_start_position));
+        auto header_bytes = streamer.position() - frames_start_position;
+        if (frame_size_sum > block.data_size() || header_bytes > block.data_size() - frame_size_sum)
+            return DecoderError::corrupted("EBML laced frames exceed block size"sv);
+        frame_sizes.append(block.data_size() - frame_size_sum - header_bytes);
 
         for (int i = 0; i < frame_count; i++) {
             auto current_frame_size = frame_sizes.at(i);

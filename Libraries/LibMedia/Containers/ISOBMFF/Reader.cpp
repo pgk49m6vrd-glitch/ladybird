@@ -652,6 +652,57 @@ DecoderErrorOr<SampleEntry> Reader::parse_sample_entry(Streamer& streamer, BoxHe
         } else {
             return DecoderError::corrupted("Audio sample entry has an unsupported version"sv);
         }
+    } else if (handler_type == HandlerType::Text) {
+        if (first_is_one_of(header.type, CEA608_SAMPLE_ENTRY, CEA708_SAMPLE_ENTRY)) {
+            entry.text_kind = Track::Kind::Captions;
+            return entry;
+        }
+        if (first_is_one_of(header.type, TEXT_SUBTITLE_SAMPLE_ENTRY, TIMED_TEXT_SAMPLE_ENTRY)) {
+            entry.text_kind = Track::Kind::Subtitles;
+            return entry;
+        }
+        if (header.type == TTML_SAMPLE_ENTRY) {
+            // ISO/IEC 14496-30 XMLSubtitleSampleEntry begins with null-terminated namespace, schema_location, and
+            // auxiliary_mime_types strings. Default to subtitles; treat CEA/caption profiles as captions.
+            entry.text_kind = Track::Kind::Subtitles;
+            auto remaining = header.end_position().value() - streamer.position();
+            if (remaining > 0 && remaining <= MAX_CODEC_CONFIGURATION_SIZE) {
+                auto payload = TRY(streamer.read_bytes(remaining));
+                auto payload_view = StringView { payload.span() };
+                if (payload_view.contains("captions"sv, CaseSensitivity::CaseInsensitive))
+                    entry.text_kind = Track::Kind::Captions;
+            }
+            return entry;
+        }
+        if (header.type == WEBVTT_SAMPLE_ENTRY) {
+            // ISO/IEC 14496-30 WVTTSampleEntry contains child boxes directly after the 8-byte SampleEntry header,
+            // including a WebVTTConfigurationBox ('vttC') whose text header may include a "Kind:" metadata line.
+            entry.text_kind = Track::Kind::Subtitles;
+            TRY(parse_child_boxes(streamer, header, IsTopLevel::No, [&](BoxHeader const& child) -> DecoderErrorOr<IterationDecision> {
+                if (child.type != WEBVTT_CONFIGURATION_BOX)
+                    return IterationDecision::Continue;
+                if (child.content_size.value() > MAX_CODEC_CONFIGURATION_SIZE)
+                    return DecoderError::corrupted("WebVTT configuration box is too large"sv);
+                auto config_bytes = TRY(streamer.read_bytes(child.content_size.value()));
+                StringView { config_bytes.span() }.for_each_split_view('\n', SplitBehavior::Nothing, [&](StringView line) {
+                    line = line.trim_whitespace();
+                    if (!line.starts_with("Kind:"sv, CaseSensitivity::CaseInsensitive))
+                        return;
+                    auto kind_value = line.substring_view(5).trim_whitespace();
+                    if (kind_value.equals_ignoring_ascii_case("captions"sv))
+                        entry.text_kind = Track::Kind::Captions;
+                    else if (kind_value.equals_ignoring_ascii_case("subtitles"sv))
+                        entry.text_kind = Track::Kind::Subtitles;
+                    else if (kind_value.equals_ignoring_ascii_case("descriptions"sv))
+                        entry.text_kind = Track::Kind::Descriptions;
+                    else if (kind_value.equals_ignoring_ascii_case("metadata"sv))
+                        entry.text_kind = Track::Kind::Metadata;
+                });
+                return IterationDecision::Break;
+            }));
+            return entry;
+        }
+        return entry;
     } else {
         // We cannot parse further for formats we don't understand, as the child boxes may be preceded by fields we
         // don't know how to parse (yet).

@@ -137,6 +137,14 @@ constexpr FourCC NCLX_COLOUR_TYPE { "nclx" };
 constexpr FourCC MASTERING_DISPLAY_COLOUR_VOLUME_BOX { "mdcv" };
 constexpr FourCC CONTENT_LIGHT_LEVEL_BOX { "clli" };
 
+constexpr FourCC WEBVTT_SAMPLE_ENTRY { "wvtt" };
+constexpr FourCC WEBVTT_CONFIGURATION_BOX { "vttC" };
+constexpr FourCC TTML_SAMPLE_ENTRY { "stpp" };
+constexpr FourCC TEXT_SUBTITLE_SAMPLE_ENTRY { "sbtt" };
+constexpr FourCC TIMED_TEXT_SAMPLE_ENTRY { "tx3g" };
+constexpr FourCC CEA608_SAMPLE_ENTRY { "c608" };
+constexpr FourCC CEA708_SAMPLE_ENTRY { "c708" };
+
 }
 
 namespace AK {

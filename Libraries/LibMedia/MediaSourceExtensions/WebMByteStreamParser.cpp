@@ -275,31 +275,140 @@ Media::DecoderErrorOr<ParseMediaSegmentResult> WebMByteStreamParser::parse_media
                 auto current_position = streamer.position();
                 TRY(cursor.seek(data_position, AK::SeekMode::SetPosition));
 
-                // FIXME: Support lacing.
-                if (block.lacing() != Block::Lacing::None)
-                    return Media::DecoderError::with_description(Media::DecoderErrorCategory::NotImplemented, "Block lacing is not supported"sv);
-                auto frame_data = TRY(streamer.read_raw_octets(data_size));
+                auto decode_block_frames = [&]() -> Media::DecoderErrorOr<Vector<FixedArray<u8>>> {
+                    Vector<FixedArray<u8>> frames;
+                    if (block.lacing() == Block::Lacing::None) {
+                        frames.append(TRY(streamer.read_raw_octets(data_size)));
+                        return frames;
+                    }
+
+                    auto frames_start_position = streamer.position();
+                    if (data_size < 1)
+                        return Media::DecoderError::corrupted("Laced WebM block missing frame count"sv);
+
+                    if (block.lacing() == Block::Lacing::FixedSize) {
+                        auto frame_count = TRY(streamer.read_octet()) + 1;
+                        auto frames_data_size = data_size - 1;
+                        if ((frames_data_size % frame_count) != 0)
+                            return Media::DecoderError::corrupted("WebM block with fixed-size lacing has non-divisible size"sv);
+                        auto individual_frame_size = frames_data_size / frame_count;
+                        frames.ensure_capacity(frame_count);
+                        for (int i = 0; i < frame_count; ++i)
+                            frames.unchecked_append(TRY(streamer.read_raw_octets(individual_frame_size)));
+                        return frames;
+                    }
+
+                    if (block.lacing() == Block::Lacing::EBML) {
+                        auto frame_count = TRY(streamer.read_octet()) + 1;
+                        Vector<u64> frame_sizes;
+                        frame_sizes.ensure_capacity(frame_count);
+
+                        auto first_frame_size = TRY(streamer.read_variable_size_integer());
+                        frame_sizes.unchecked_append(first_frame_size);
+                        u64 frame_size_sum = first_frame_size;
+                        u64 previous_frame_size = first_frame_size;
+
+                        for (int i = 0; i < frame_count - 2; ++i) {
+                            auto frame_size_difference = TRY(streamer.read_variable_size_signed_integer());
+                            Checked<u64> frame_size = previous_frame_size;
+                            if (frame_size_difference < 0) {
+                                u64 magnitude = static_cast<u64>(-(frame_size_difference + 1)) + 1;
+                                frame_size -= magnitude;
+                            } else {
+                                frame_size += static_cast<u64>(frame_size_difference);
+                            }
+                            if (frame_size.has_overflow())
+                                return Media::DecoderError::corrupted("WebM EBML laced frame size underflowed or overflowed"sv);
+
+                            Checked<u64> next_sum = frame_size_sum;
+                            next_sum += frame_size.value();
+                            if (next_sum.has_overflow())
+                                return Media::DecoderError::corrupted("WebM EBML laced frame size sum overflowed"sv);
+
+                            frame_sizes.unchecked_append(frame_size.value());
+                            frame_size_sum = next_sum.value();
+                            previous_frame_size = frame_size.value();
+                        }
+
+                        auto header_bytes = streamer.position() - frames_start_position;
+                        if (frame_size_sum > data_size || header_bytes > data_size - frame_size_sum)
+                            return Media::DecoderError::corrupted("WebM EBML laced frames exceed block size"sv);
+                        frame_sizes.unchecked_append(data_size - frame_size_sum - header_bytes);
+
+                        frames.ensure_capacity(frame_count);
+                        for (int i = 0; i < frame_count; ++i)
+                            frames.unchecked_append(TRY(streamer.read_raw_octets(frame_sizes[i])));
+                        return frames;
+                    }
+
+                    VERIFY(block.lacing() == Block::Lacing::XIPH);
+                    auto frame_count_minus_one = TRY(streamer.read_octet());
+                    Vector<u64> frame_sizes;
+                    frame_sizes.ensure_capacity(frame_count_minus_one);
+                    u64 frame_size_sum = 0;
+
+                    for (int i = 0; i < frame_count_minus_one; ++i) {
+                        Checked<u64> frame_size = 0;
+                        while (true) {
+                            auto octet = TRY(streamer.read_octet());
+                            frame_size += octet;
+                            if (frame_size.has_overflow())
+                                return Media::DecoderError::corrupted("WebM Xiph laced frame size overflowed"sv);
+                            if (octet < 255)
+                                break;
+                        }
+                        Checked<u64> next_sum = frame_size_sum;
+                        next_sum += frame_size.value();
+                        if (next_sum.has_overflow())
+                            return Media::DecoderError::corrupted("WebM Xiph laced frame size sum overflowed"sv);
+                        frame_sizes.unchecked_append(frame_size.value());
+                        frame_size_sum = next_sum.value();
+                    }
+
+                    auto header_bytes = streamer.position() - frames_start_position;
+                    if (frame_size_sum > data_size || header_bytes > data_size - frame_size_sum)
+                        return Media::DecoderError::corrupted("WebM Xiph laced frames exceed block size"sv);
+
+                    frames.ensure_capacity(frame_count_minus_one + 1);
+                    for (int i = 0; i < frame_count_minus_one; ++i)
+                        frames.unchecked_append(TRY(streamer.read_raw_octets(frame_sizes[i])));
+                    frames.unchecked_append(TRY(streamer.read_raw_octets(data_size - frame_size_sum - header_bytes)));
+                    return frames;
+                };
+
+                auto frames = TRY(decode_block_frames());
                 TRY(cursor.seek(current_position, AK::SeekMode::SetPosition));
 
-                // Every decode sequence begins with the track's configuration, so that a decoder can be created
-                // for the frame that starts it.
-                Optional<FixedArray<u8>> codec_configuration;
-                if (m_tracks_needing_codec_configuration.remove(block.track_number()))
-                    codec_configuration = MUST(FixedArray<u8>::create(codec_initialization_data_for_track(block.track_number())));
+                auto frame_count = frames.size();
+                auto frame_duration = AK::Duration::zero();
+                if (block.duration().has_value() && frame_count > 0) {
+                    frame_duration = AK::Duration::from_nanoseconds(block.duration()->to_nanoseconds() / static_cast<i64>(frame_count));
+                } else if (auto track_entry = m_track_entries.get(block.track_number()); track_entry.has_value() && (*track_entry)->default_duration() != 0) {
+                    frame_duration = AK::Duration::from_nanoseconds(static_cast<i64>((*track_entry)->default_duration()));
+                }
 
-                auto coded_frame = Media::CodedFrame(
-                    codec_id_for_track(block.track_number()),
-                    block.timestamp().value(),
-                    block.timestamp().value(),
-                    block.duration().value_or(AK::Duration::zero()),
-                    block.only_keyframes() ? Media::FrameFlags::Keyframe : Media::FrameFlags::None,
-                    move(frame_data),
-                    move(codec_configuration));
-                coded_frame.set_maximum_scene_luminance(block.maximum_scene_luminance());
-                result.coded_frames.append({
-                    .track_number = block.track_number(),
-                    .coded_frame = move(coded_frame),
-                });
+                for (size_t i = 0; i < frame_count; ++i) {
+                    // Every decode sequence begins with the track's configuration, so that a decoder can be created
+                    // for the frame that starts it.
+                    Optional<FixedArray<u8>> codec_configuration;
+                    if (m_tracks_needing_codec_configuration.remove(block.track_number()))
+                        codec_configuration = MUST(FixedArray<u8>::create(codec_initialization_data_for_track(block.track_number())));
+
+                    auto frame_timestamp = block.timestamp().value() + AK::Duration::from_nanoseconds(frame_duration.to_nanoseconds() * static_cast<i64>(i));
+                    auto coded_frame = Media::CodedFrame(
+                        codec_id_for_track(block.track_number()),
+                        frame_timestamp,
+                        frame_timestamp,
+                        frame_duration,
+                        block.only_keyframes() ? Media::FrameFlags::Keyframe : Media::FrameFlags::None,
+                        move(frames[i]),
+                        move(codec_configuration));
+                    coded_frame.set_maximum_scene_luminance(block.maximum_scene_luminance());
+                    result.coded_frames.append({
+                        .track_number = block.track_number(),
+                        .coded_frame = move(coded_frame),
+                    });
+                }
                 return IterationDecision::Continue;
             }
 

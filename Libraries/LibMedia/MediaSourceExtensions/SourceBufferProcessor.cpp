@@ -363,8 +363,11 @@ void SourceBufferProcessor::reset_parser_state()
     // 1. If the [[append state]] equals PARSING_MEDIA_SEGMENT and the [[input buffer]] contains some
     //    complete coded frames, then run the coded frame processing algorithm until all of these
     //    complete coded frames have been processed.
-    if (m_append_state == AppendState::ParsingMediaSegment) {
-        // FIXME: Process any complete coded frames
+    if (m_append_state == AppendState::ParsingMediaSegment && m_parser && m_demuxer) {
+        if (auto parse_result = m_parser->parse_media_segment(*m_cursor); !parse_result.is_error() && !parse_result.value().coded_frames.is_empty()) {
+            SourceBufferDemuxer::ChangeBatch change_batch { m_demuxer };
+            run_coded_frame_processing(parse_result.value().coded_frames);
+        }
     }
 
     if (m_parser)
@@ -523,16 +526,16 @@ void SourceBufferProcessor::run_coded_frame_processing(Vector<DemuxedCodedFrame>
         // 1. Loop Top:
     loop_top:
 
-        // FIXME: If generate timestamps flag equals true:
-        //            1. Let presentation timestamp equal 0.
-        //            2. Let decode timestamp equal 0.
-        //        Otherwise:
-        //            1. Let presentation timestamp be a double precision floating point representation
-        //               of the coded frame's presentation timestamp in seconds.
-        //            2. Let decode timestamp be a double precision floating point representation
-        //               of the coded frame's decode timestamp in seconds.
-        auto presentation_timestamp = frame.presentation_timestamp();
-        auto decode_timestamp = frame.decode_timestamp();
+        // 1. If generate timestamps flag equals true:
+        //        1. Let presentation timestamp equal 0.
+        //        2. Let decode timestamp equal 0.
+        //    Otherwise:
+        //        1. Let presentation timestamp be a double precision floating point representation
+        //           of the coded frame's presentation timestamp in seconds.
+        //        2. Let decode timestamp be a double precision floating point representation
+        //           of the coded frame's decode timestamp in seconds.
+        auto presentation_timestamp = m_generate_timestamps_flag ? AK::Duration::zero() : frame.presentation_timestamp();
+        auto decode_timestamp = m_generate_timestamps_flag ? AK::Duration::zero() : frame.decode_timestamp();
 
         // 2. Let frame duration be a double precision floating point representation of the coded
         //    frame's duration in seconds.
@@ -722,8 +725,10 @@ void SourceBufferProcessor::run_coded_frame_processing(Vector<DemuxedCodedFrame>
         if (frame_end_timestamp > m_group_end_timestamp)
             m_group_end_timestamp = frame_end_timestamp;
 
-        // FIXME: 21. If generate timestamps flag equals true, then set timestampOffset equal to
-        //            frame end timestamp.
+        // 21. If generate timestamps flag equals true, then set timestampOffset equal to
+        //     frame end timestamp.
+        if (m_generate_timestamps_flag)
+            m_timestamp_offset = frame_end_timestamp;
     }
 
     // AD-HOC: Steps 2-5 are handled by the callback, as they mutate the DOM.

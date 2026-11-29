@@ -31,6 +31,11 @@ enum class ElementIterationDecision : u8 {
     EndOfElement,
 };
 
+enum class VerifyCRC32 : u8 {
+    No,
+    Yes,
+};
+
 class MEDIA_API Reader {
 public:
     typedef Function<DecoderErrorOr<IterationDecision>(TrackEntry const&)> TrackEntryCallback;
@@ -39,7 +44,7 @@ public:
 
     static bool is_matroska_or_webm(NonnullRefPtr<MediaStreamCursor> const&);
 
-    static DecoderErrorOr<size_t> parse_master_element(Streamer&, StringView element_name, Function<DecoderErrorOr<ElementIterationDecision>(u64)> element_consumer);
+    static DecoderErrorOr<size_t> parse_master_element(Streamer&, StringView element_name, Function<DecoderErrorOr<ElementIterationDecision>(u64)> element_consumer, VerifyCRC32 verify_crc32 = VerifyCRC32::No);
     static DecoderErrorOr<EBMLHeader> parse_ebml_header(Streamer&, ElementIterationDecision complete_decision = ElementIterationDecision::BreakAtEnd);
     static DecoderErrorOr<SegmentInformation> parse_segment_information_element(Streamer&);
     static DecoderErrorOr<NonnullRefPtr<TrackEntry>> parse_track_entry(Streamer&);
