@@ -191,11 +191,16 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     HashTable<NonnullRefPtr<WebDriver::Client>> clients;
 
-    // FIXME: Propagate errors
     server->on_ready_to_accept = [&] {
         auto maybe_client_socket = server->accept();
         if (maybe_client_socket.is_error()) {
-            warnln("Failed to accept the client: {}", maybe_client_socket.error());
+            auto error = maybe_client_socket.release_error();
+            warnln("Failed to accept the client: {}", error);
+            if (error.is_errno()) {
+                int code = error.code();
+                if (code == EBADF || code == EINVAL || code == ENOTSOCK || code == EOPNOTSUPP)
+                    loop.quit(1);
+            }
             return;
         }
 
@@ -222,7 +227,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         client->on_death = [&clients, client = client.ptr()] {
             clients.remove_all_matching([client](auto& other) { return other == client; });
         };
-        clients.set(client);
+        if (auto result = clients.try_set(client); result.is_error()) {
+            warnln("Could not register WebDriver client: {}", result.error());
+            return;
+        }
     };
 
     TRY(server->listen(ipv4_address.value(), port, Core::TCPServer::AllowAddressReuse::Yes));

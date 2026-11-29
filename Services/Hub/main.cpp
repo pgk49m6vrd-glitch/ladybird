@@ -20,18 +20,26 @@
 #    include <poll.h>
 #    include <sys/syscall.h>
 #endif
-#if !defined(AK_OS_WINDOWS)
+#if defined(AK_OS_WINDOWS)
+#    include <AK/Windows.h>
+#else
 #    include <errno.h>
 #    include <signal.h>
 #    include <unistd.h>
 #endif
 
-#if !defined(AK_OS_WINDOWS)
 // How long the Hub may take to end by itself once the UI is gone.
 static constexpr u32 seconds_to_outlive_the_ui = 10;
 
 static void wait_for_process_to_exit(pid_t pid)
 {
+#if defined(AK_OS_WINDOWS)
+    HANDLE process_handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!process_handle)
+        return;
+    WaitForSingleObject(process_handle, INFINITE);
+    CloseHandle(process_handle);
+#else
 #    if defined(AK_OS_MACOS) || defined(AK_OS_BSD_GENERIC)
     auto queue = kqueue();
     if (queue >= 0) {
@@ -70,17 +78,15 @@ static void wait_for_process_to_exit(pid_t pid)
     // NB: Without a way to be told of the exit, look for the process now and then.
     while (kill(pid, 0) == 0 || errno != ESRCH)
         sleep(1);
-}
 #endif
+}
 
 // The Hub ends when the UI does, which it learns from its connection to the UI. It does not learn that while it has
 // not taken that connection yet, or while its main thread waits for something else. A Hub that the UI left behind has
 // no window to tell the user of it, yet it keeps its helpers running and the profile to itself. So this watches the UI
 // from a thread of its own, and ends a Hub that does not end by itself.
-static void end_with_ui_process([[maybe_unused]] Main::Arguments const& arguments)
+static void end_with_ui_process(Main::Arguments const& arguments)
 {
-    // FIXME: Do this on Windows as well.
-#if !defined(AK_OS_WINDOWS)
     // NB: This starts before the arguments are parsed, as that is where the Hub may begin to wait.
     Optional<pid_t> ui_pid;
     for (auto argument : arguments.strings) {
@@ -92,13 +98,16 @@ static void end_with_ui_process([[maybe_unused]] Main::Arguments const& argument
 
     auto watcher = Threading::Thread::construct("UIExitWatcher"sv, [pid = *ui_pid]() -> intptr_t {
         wait_for_process_to_exit(pid);
+#if defined(AK_OS_WINDOWS)
+        Sleep(seconds_to_outlive_the_ui * 1000);
+#else
         sleep(seconds_to_outlive_the_ui);
+#endif
         // NB: Nothing is logged here, as a Hub that is stuck writing to its output would keep us from ending it.
         Core::Process::terminate_immediately(1);
     });
     watcher->start();
     watcher->detach();
-#endif
 }
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)

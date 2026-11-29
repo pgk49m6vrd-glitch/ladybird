@@ -94,11 +94,8 @@ ResponsePromise Client::new_session(Web::WebDriver::Parameters, JsonValue payloa
     if (Session::session_count(Web::WebDriver::SessionFlags::Http) > 0 || Session::has_pending_http_session_creation())
         return promise_from_response(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::SessionNotCreated, "There is already an active HTTP session"sv));
 
-    // FIXME: 2. If the remote end is an intermediary node, take implementation-defined steps that either result in returning
-    //           an error with error code session not created, or in returning a success with data that is isomorphic to that
-    //           returned by remote ends according to the rest of this algorithm. If an error is not returned, the intermediary
-    //           node must retain a reference to the session created on the upstream node as the associated session such that
-    //           commands may be forwarded to this associated session on subsequent commands.
+    // 2. If the remote end is an intermediary node, ...
+    // NB: Ladybird WebDriver is an endpoint node, not an intermediary node.
 
     // 3. Let flags be a set containing "http".
     static constexpr auto flags = Web::WebDriver::SessionFlags::Http;
@@ -218,11 +215,23 @@ ResponsePromise Client::navigate_to(Web::WebDriver::Parameters parameters, JsonV
     // 2. Let url be the result of getting the property url from the parameters argument.
     if (!payload.is_object() || !payload.as_object().has_string("url"sv))
         return promise_from_response(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload doesn't have a string `url`"sv));
-    auto url = URL::Parser::basic_parse(payload.as_object().get_string("url"sv).value());
+    auto raw_url = payload.as_object().get_string("url"sv).value();
+    auto url = URL::Parser::basic_parse(raw_url);
     if (!url.has_value())
         return promise_from_response(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload has an invalid `url`"sv));
 
-    // FIXME: 3. If url is not an absolute URL or is not an absolute URL with fragment or not a local scheme, return error with error code invalid argument.
+    // 3. If url is not an absolute URL or is not an absolute URL with fragment or not a local scheme, return error with error code invalid argument.
+    // Parsing without a base URL already guarantees a valid scheme; additionally verify non-file special schemes
+    // use a scheme-relative authority (`//` or `\\`) as required by the WHATWG absolute-URL-with-fragment grammar.
+    if (URL::is_special_scheme(url->scheme()) && url->scheme() != "file"sv) {
+        auto trimmed = raw_url.bytes_as_string_view().trim_whitespace();
+        auto colon_index = trimmed.find(':');
+        if (!colon_index.has_value() || *colon_index + 2 >= trimmed.length()
+            || !first_is_one_of(trimmed[*colon_index + 1], '/', '\\')
+            || !first_is_one_of(trimmed[*colon_index + 2], '/', '\\')) {
+            return promise_from_response(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "Payload `url` must be an absolute URL"sv));
+        }
+    }
 
     return session->navigate_to(url.release_value());
 }

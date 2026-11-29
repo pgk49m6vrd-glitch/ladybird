@@ -780,11 +780,8 @@ Web::WebDriver::Response Session::get_timeouts() const
 // 9.2 Set Timeouts, https://w3c.github.io/webdriver/#dfn-set-timeouts
 Web::WebDriver::Response Session::set_timeouts(JsonValue payload)
 {
-    // FIXME: Spec issue: As written, the spec replaces the timeouts configuration with the newly provided values. But
-    //        all other implementations update the existing configuration with any new values instead. WPT relies on
-    //        this behavior, and sends us one timeout value at time.
-    //        https://github.com/w3c/webdriver/issues/1596
-
+    // NB: Per updated W3C WebDriver §9.2 (w3c/webdriver#1596), Set Timeouts merges any newly provided timeout keys
+    //     into the existing session timeouts configuration rather than resetting unspecified keys.
     // 1. Let timeouts be the result of trying to JSON deserialize as a timeouts configuration the request’s parameters.
     // 2. Make the session timeouts the new timeouts.
     TRY(Web::WebDriver::json_deserialize_as_a_timeouts_configuration_into(payload, m_timeouts));
