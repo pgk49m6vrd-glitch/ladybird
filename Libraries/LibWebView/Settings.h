@@ -414,6 +414,7 @@ private:
     void reset_to_defaults();
     void load_from_json(JsonValue const&);
 
+    ErrorOr<void> try_persist_settings();
     void persist_settings();
 
     ByteString m_settings_path;

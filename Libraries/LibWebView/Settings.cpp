@@ -1650,8 +1650,13 @@ ErrorOr<void> Settings::set_content_blocker_enabled_for_site(StringView site, bo
     if (!changed)
         return {};
 
-    // FIXME: persist_settings should return an error so we can propagate to the UI.
-    persist_settings();
+    if (auto result = try_persist_settings(); result.is_error()) {
+        if (enabled)
+            m_content_blocker_disabled_sites.set(*host);
+        else
+            m_content_blocker_disabled_sites.remove(*host);
+        return result.release_error();
+    }
 
     for (auto& observer : m_observers)
         observer.content_blocker_settings_changed();
@@ -1767,17 +1772,23 @@ void Settings::set_config_variable(StringView name, JsonValue const& value)
     set_config_variable(*id, value);
 }
 
-void Settings::persist_settings()
+ErrorOr<void> Settings::try_persist_settings()
 {
     auto settings = serialize_json();
 
-    if (!m_settings_path.is_empty()) {
-        if (auto result = write_json_file(m_settings_path, settings); result.is_error())
-            warnln("Unable to persist Ladybird settings: {}", result.error());
-    }
+    if (!m_settings_path.is_empty())
+        TRY(write_json_file(m_settings_path, settings));
 
     if (on_persist)
         on_persist(settings);
+
+    return {};
+}
+
+void Settings::persist_settings()
+{
+    if (auto result = try_persist_settings(); result.is_error())
+        warnln("Unable to persist Ladybird settings: {}", result.error());
 }
 
 void Settings::add_observer(Badge<SettingsObserver>, SettingsObserver& observer)

@@ -120,17 +120,55 @@ bool response_is_rate_limited(Optional<u32> response_code)
     return *response_code == 429 || *response_code == 503;
 }
 
-Optional<AK::Duration> parse_retry_after(HTTP::HeaderList const& response_headers)
+// https://httpwg.org/specs/rfc9110.html#http.date
+static Optional<UnixDateTime> parse_http_date(StringView value)
+{
+    auto trimmed = value.trim_whitespace();
+    if (trimmed.is_empty())
+        return {};
+
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    if (auto parsed = UnixDateTime::parse("%a, %d %b %Y %T GMT"sv, trimmed, true); parsed.has_value())
+        return parsed;
+
+    // obsolete RFC 850 format: "Sunday, 06-Nov-94 08:49:37 GMT"
+    if (auto parsed = UnixDateTime::parse("%A, %d-%b-%y %T GMT"sv, trimmed, true); parsed.has_value())
+        return parsed;
+
+    // ANSI C's asctime() format: "Sun Nov  6 08:49:37 1994" or "Sun Nov 16 08:49:37 1994"
+    if (auto parsed = UnixDateTime::parse("%a %b  %d %T %Y"sv, trimmed, true); parsed.has_value())
+        return parsed;
+    if (auto parsed = UnixDateTime::parse("%a %b %d %T %Y"sv, trimmed, true); parsed.has_value())
+        return parsed;
+
+    return {};
+}
+
+// https://httpwg.org/specs/rfc9110.html#field.retry-after
+Optional<AK::Duration> parse_retry_after(HTTP::HeaderList const& response_headers, Optional<UnixDateTime> now)
 {
     auto retry_after = response_headers.get("Retry-After"sv);
     if (!retry_after.has_value())
         return {};
 
-    auto seconds = retry_after->view().trim_whitespace().to_number<u32>();
-    if (!seconds.has_value())
+    auto trimmed = retry_after->view().trim_whitespace();
+    if (auto seconds = trimmed.to_number<u32>(); seconds.has_value())
+        return AK::Duration::from_seconds(*seconds);
+
+    auto retry_date = parse_http_date(trimmed);
+    if (!retry_date.has_value())
         return {};
 
-    return AK::Duration::from_seconds(*seconds);
+    Optional<UnixDateTime> reference_time;
+    if (auto date_header = response_headers.get("Date"sv); date_header.has_value())
+        reference_time = parse_http_date(*date_header);
+    if (!reference_time.has_value())
+        reference_time = now.value_or_lazy_evaluated([] { return UnixDateTime::now(); });
+
+    if (*retry_date <= *reference_time)
+        return AK::Duration::zero();
+
+    return *retry_date - *reference_time;
 }
 
 Vector<DownloadSegmentRange> plan_download_segments(u64 total_size, u64 first_segment_next_offset, DownloadSegmentationParameters const& parameters)

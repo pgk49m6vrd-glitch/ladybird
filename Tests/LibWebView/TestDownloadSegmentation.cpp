@@ -189,8 +189,8 @@ TEST_CASE(rate_limited_responses)
 
 TEST_CASE(retry_after)
 {
-    auto retry_after = [](Vector<HTTP::Header> header_list) {
-        return WebView::parse_retry_after(headers(move(header_list)));
+    auto retry_after = [](Vector<HTTP::Header> header_list, Optional<UnixDateTime> now = {}) {
+        return WebView::parse_retry_after(headers(move(header_list)), now);
     };
 
     EXPECT_EQ(retry_after({ { "Retry-After", "30" } }), AK::Duration::from_seconds(30));
@@ -200,8 +200,38 @@ TEST_CASE(retry_after)
     EXPECT(!retry_after({}).has_value());
     EXPECT(!retry_after({ { "Retry-After", "" } }).has_value());
     EXPECT(!retry_after({ { "Retry-After", "-5" } }).has_value());
+    EXPECT(!retry_after({ { "Retry-After", "not-a-valid-date" } }).has_value());
 
-    EXPECT(!retry_after({ { "Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT" } }).has_value());
+    // HTTP-date in the past clamps to zero delay.
+    EXPECT_EQ(retry_after({ { "Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT" } }), AK::Duration::zero());
+
+    // HTTP-date relative to the response's Date header (IMF-fixdate).
+    EXPECT_EQ(
+        retry_after({
+            { "Date", "Wed, 21 Oct 2015 07:28:00 GMT" },
+            { "Retry-After", "Wed, 21 Oct 2015 07:29:30 GMT" },
+        }),
+        AK::Duration::from_seconds(90));
+
+    // Obsolete RFC 850 and asctime() formats.
+    EXPECT_EQ(
+        retry_after({
+            { "Date", "Sun, 06 Nov 1994 08:49:00 GMT" },
+            { "Retry-After", "Sunday, 06-Nov-94 08:49:37 GMT" },
+        }),
+        AK::Duration::from_seconds(37));
+    EXPECT_EQ(
+        retry_after({
+            { "Date", "Sun, 06 Nov 1994 08:49:00 GMT" },
+            { "Retry-After", "Sun Nov  6 08:50:15 1994" },
+        }),
+        AK::Duration::from_seconds(75));
+
+    // HTTP-date relative to explicit reference time when Date header is absent.
+    auto reference = UnixDateTime::parse("%a, %d %b %Y %T GMT"sv, "Wed, 21 Oct 2015 07:28:00 GMT"sv, true).value();
+    EXPECT_EQ(
+        retry_after({ { "Retry-After", "Wed, 21 Oct 2015 07:30:00 GMT" } }, reference),
+        AK::Duration::from_seconds(120));
 }
 
 TEST_CASE(estimated_time_remaining)

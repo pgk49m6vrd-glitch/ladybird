@@ -91,7 +91,6 @@ private:
     explicit UIProcessClient(NonnullOwnPtr<IPC::Transport>);
 };
 
-#if !defined(AK_OS_WINDOWS)
 // How long another process that is starting on the profile gets to finish. That takes it no longer than a handover to
 // a browser that is still starting and the end of an unresponsive browser do.
 static constexpr auto startup_lock_timeout = AK::Duration::from_seconds(40);
@@ -99,6 +98,15 @@ static constexpr auto browser_exit_timeout = AK::Duration::from_seconds(5);
 
 static bool process_is_gone(pid_t pid)
 {
+#if defined(AK_OS_WINDOWS)
+    HANDLE process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!process_handle)
+        return GetLastError() != ERROR_ACCESS_DENIED;
+    DWORD exit_code = 0;
+    bool gone = !GetExitCodeProcess(process_handle, &exit_code) || exit_code != STILL_ACTIVE;
+    CloseHandle(process_handle);
+    return gone;
+#else
     if (kill(pid, 0) < 0 && errno == ESRCH)
         return true;
 
@@ -120,9 +128,10 @@ static bool process_is_gone(pid_t pid)
     }
 #    endif
     return false;
+#endif
 }
 
-#    if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS)
 // Whether the process with this PID was there when the file was written. A browser writes its PID file after it
 // starts, so a process that started later only got the PID of a browser that is gone. We only say yes when we know.
 static bool process_may_have_written_file(pid_t pid, StringView path)
@@ -139,14 +148,14 @@ static bool process_may_have_written_file(pid_t pid, StringView path)
     auto process_started_at = UnixDateTime::from_microseconds_since_epoch(static_cast<i64>(start_time.tv_sec) * 1'000'000 + start_time.tv_usec);
     return process_started_at <= UnixDateTime::from_unix_timespec(file_status.value().st_mtimespec);
 }
-#    endif
+#endif
 
-#    if !defined(AK_OS_MACOS)
+#if !defined(AK_OS_MACOS)
 // Whether the process with this PID can be a browser, as far as we can tell. A process that runs another program is
 // not, and only got the PID of a browser that is gone.
 static bool process_may_be_a_browser([[maybe_unused]] pid_t pid)
 {
-#        if defined(AK_OS_LINUX)
+#    if defined(AK_OS_LINUX)
     auto executable_of = [](StringView process_directory) -> Optional<ByteString> {
         char path[PATH_MAX] = {};
         auto length = ::readlink(ByteString::formatted("{}/exe", process_directory).characters(), path, sizeof(path));
@@ -159,14 +168,47 @@ static bool process_may_be_a_browser([[maybe_unused]] pid_t pid)
     auto its_executable = executable_of(process_directory);
     if (our_executable.has_value() && its_executable.has_value())
         return *our_executable == *its_executable;
-#        endif
+#    elif defined(AK_OS_WINDOWS)
+    auto executable_of_handle = [](HANDLE process_handle) -> Optional<Vector<wchar_t>> {
+        Vector<wchar_t> path;
+        path.resize(MAX_PATH);
+        for (;;) {
+            DWORD length = static_cast<DWORD>(path.size());
+            if (QueryFullProcessImageNameW(process_handle, 0, path.data(), &length)) {
+                path.resize(length);
+                return path;
+            }
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || path.size() >= 32768)
+                return {};
+            path.resize(path.size() * 2);
+        }
+    };
+    HANDLE other_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!other_handle)
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    auto our_executable = executable_of_handle(GetCurrentProcess());
+    auto its_executable = executable_of_handle(other_handle);
+    CloseHandle(other_handle);
+    if (our_executable.has_value() && its_executable.has_value())
+        return *our_executable == *its_executable;
+#    endif
     return true;
 }
-#    endif
+#endif
 
 static ErrorOr<bool> lock_until(int fd, MonotonicTime deadline)
 {
     for (;;) {
+#if defined(AK_OS_WINDOWS)
+        OVERLAPPED overlapped {};
+        if (LockFileEx(to_handle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &overlapped))
+            return true;
+        if (GetLastError() != ERROR_LOCK_VIOLATION)
+            return Error::from_windows_error();
+        if (MonotonicTime::now() >= deadline)
+            return false;
+        Sleep(10);
+#else
         if (flock(fd, LOCK_EX | LOCK_NB) == 0)
             return true;
         if (errno != EWOULDBLOCK && errno != EINTR)
@@ -174,11 +216,21 @@ static ErrorOr<bool> lock_until(int fd, MonotonicTime deadline)
         if (MonotonicTime::now() >= deadline)
             return false;
         usleep(10'000);
+#endif
     }
 }
 
 static bool wait_for_process_to_be_gone(pid_t pid, AK::Duration timeout)
 {
+#if defined(AK_OS_WINDOWS)
+    HANDLE process_handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!process_handle)
+        return GetLastError() != ERROR_ACCESS_DENIED;
+    auto wait_ms = static_cast<DWORD>(max<i64>(0, timeout.to_milliseconds()));
+    auto wait_result = WaitForSingleObject(process_handle, wait_ms);
+    CloseHandle(process_handle);
+    return wait_result == WAIT_OBJECT_0;
+#else
     auto deadline = MonotonicTime::now() + timeout;
     while (!process_is_gone(pid)) {
         if (MonotonicTime::now() >= deadline)
@@ -186,15 +238,27 @@ static bool wait_for_process_to_be_gone(pid_t pid, AK::Duration timeout)
         usleep(10'000);
     }
     return true;
+#endif
 }
 
 // Whether the browser is gone after this. One that is not still has the profile.
 static bool end_browser(pid_t pid)
 {
     warnln("Ending the unresponsive browser with PID {}", pid);
+#if defined(AK_OS_WINDOWS)
+    HANDLE process_handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+    if (!process_handle)
+        return process_is_gone(pid);
+    (void)TerminateProcess(process_handle, 1);
+    auto wait_ms = static_cast<DWORD>(max<i64>(0, browser_exit_timeout.to_milliseconds()));
+    auto wait_result = WaitForSingleObject(process_handle, wait_ms);
+    CloseHandle(process_handle);
+    return wait_result == WAIT_OBJECT_0 || process_is_gone(pid);
+#else
     (void)kill(pid, SIGKILL);
     // NB: The browser lets go of the profile as it ends, and its helpers end soon after it.
     return wait_for_process_to_be_gone(pid, browser_exit_timeout);
+#endif
 }
 
 // Whether the browser with this PID wrote that it has a UI in another process, and that process is gone.
@@ -215,7 +279,6 @@ static bool ui_of_browser_is_gone(StringView ui_pid_path, pid_t browser_pid)
         return false;
     return process_is_gone(*ui_pid);
 }
-#endif
 
 // Reads the PID file and leaves it as it is, which is all that a process without the startup lock may do to it.
 static Optional<pid_t> read_pid_file(StringView pid_path)
@@ -235,25 +298,15 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
 
     auto startup_lock_path = LexicalPath::join(runtime_directory, "startup.lock"sv).string();
     auto startup_lock = TRY(Core::File::open(startup_lock_path, Core::File::OpenMode::ReadWrite));
-    bool has_startup_lock = true;
-#if defined(AK_OS_WINDOWS)
-    // FIXME: Stop waiting after a while, as on the other platforms.
-    OVERLAPPED overlapped {};
-    if (!LockFileEx(to_handle(startup_lock->fd()), LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped))
-        return Error::from_windows_error();
-#else
     // NB: Whoever has the lock is starting on this profile as well. We do not wait for it here, as one that is stuck
     //     would keep every later launch waiting, with nothing to show the user. Without the lock, we can still reach
     //     a browser that is already running. Becoming the browser of the profile takes the lock, or two processes
     //     could both do it, so that is what we wait for the lock for.
-    has_startup_lock = TRY(lock_until(startup_lock->fd(), MonotonicTime::now()));
-#endif
+    bool has_startup_lock = TRY(lock_until(startup_lock->fd(), MonotonicTime::now()));
     auto wait_for_startup_lock = [&]() -> ErrorOr<void> {
-#if !defined(AK_OS_WINDOWS)
         if (!TRY(lock_until(startup_lock->fd(), MonotonicTime::now() + startup_lock_timeout)))
             return Error::from_string_literal("Another process has been starting on this profile for too long");
         has_startup_lock = true;
-#endif
         return {};
     };
 
@@ -305,10 +358,10 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
         // NB: A socket that is missing, or that nothing listens on, does not tell whether the process in the PID file
         //     is gone. That process has to be gone before its files are taken to be left over, unless we know that it
         //     is some other process that got the PID of a browser that is gone.
-#    if !defined(AK_OS_WINDOWS)
         if (result.handover == Handover::BrowserIsGone && !result.browser_pid.has_value() && process_may_be_a_browser(*pid))
             result.browser_pid = *pid;
-#    endif
+        if (result.handover == Handover::BrowserIsUnresponsive && !result.browser_pid.has_value() && process_may_be_a_browser(*pid))
+            result.browser_pid = *pid;
 #endif
         if (result.handover == Handover::Done)
             return ProcessDisposition::ExitProcess;
@@ -329,10 +382,6 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
 #endif
 
         if (result.handover == Handover::BrowserIsUnresponsive) {
-#if defined(AK_OS_WINDOWS)
-            // FIXME: End the unresponsive browser when asked to.
-            return ProcessDisposition::BrowserIsUnresponsive;
-#else
             if (!result.browser_pid.has_value())
                 return ProcessDisposition::BrowserIsUnresponsive;
             if (!user_wants_to_replace_browser && !ui_of_browser_is_gone(ui_pid_path, *result.browser_pid))
@@ -343,17 +392,14 @@ ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteS
                 continue;
             if (!end_browser(*result.browser_pid))
                 return Error::from_string_literal("Unable to end the unresponsive browser that is already running");
-#endif
         }
 
-#if !defined(AK_OS_WINDOWS)
         // NB: A browser that turned us away without ending still has the profile, and nothing may start on it then.
         //     One that is ending takes a moment from closing its connections until it is gone.
         if (result.handover == Handover::BrowserIsGone && result.browser_pid.has_value()) {
             if (!wait_for_process_to_be_gone(*result.browser_pid, browser_exit_timeout))
                 return Error::from_string_literal("The browser that is already running did not take what it was asked to open");
         }
-#endif
 
         if (!has_startup_lock) {
             TRY(wait_for_startup_lock());
@@ -447,12 +493,6 @@ ErrorOr<BrowserProcess::HandoverResult> BrowserProcess::connect_as_client(ByteSt
     auto transport = TRY(IPC::Transport::from_socket(socket.release_value()));
     auto client = UIProcessClient::construct(move(transport));
     auto handover = hand_over(*client, raw_urls, new_window, handover_timeout);
-#    if defined(AK_OS_WINDOWS)
-    // FIXME: Find out whether a browser that turned us away is gone, as on the other platforms. Until then, nothing
-    //        starts on its profile.
-    if (handover == Handover::BrowserIsGone)
-        return Error::from_string_literal("The browser that is already running did not take what it was asked to open");
-#    endif
     return HandoverResult { handover, browser_pid };
 }
 #endif
