@@ -90,6 +90,51 @@ public:
             Channel::SideRight);
     }
 
+    static constexpr ChannelMap default_for_channel_count(u8 channel_count)
+    {
+        switch (channel_count) {
+        case 0:
+            return invalid();
+        case 1:
+            return mono();
+        case 2:
+            return stereo();
+        case 3:
+            return ChannelMap(Channel::FrontLeft, Channel::FrontRight, Channel::FrontCenter);
+        case 4:
+            return quadrophonic();
+        case 5:
+            return ChannelMap(
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::BackLeft,
+                Channel::BackRight);
+        case 6:
+            return surround_5_1();
+        case 7:
+            return ChannelMap(
+                Channel::FrontLeft,
+                Channel::FrontRight,
+                Channel::FrontCenter,
+                Channel::LowFrequency,
+                Channel::BackCenter,
+                Channel::SideLeft,
+                Channel::SideRight);
+        case 8:
+            return surround_7_1();
+        default: {
+            if (channel_count > capacity())
+                return invalid();
+            ChannelMap map;
+            map.m_channel_count = channel_count;
+            for (u8 i = 0; i < channel_count; ++i)
+                map.m_channels[i] = Channel::Unknown;
+            return map;
+        }
+        }
+    }
+
     template<typename... Channels>
     requires(IsSame<Channels, Channel> && ...)
     constexpr ChannelMap(Channels... channels)

@@ -40,10 +40,9 @@ static SampleSpecification native_specification_for(StringView device_id)
     if (device.has_value()) {
         if (device->sample_rate_hz != 0)
             sample_rate = device->sample_rate_hz;
-        channel_count = clamp(device->channel_count, 1u, 2u);
+        channel_count = clamp(device->channel_count, 1u, static_cast<u32>(ChannelMap::capacity()));
     }
-    // FIXME: Support channel layouts beyond mono and stereo.
-    return SampleSpecification(sample_rate, channel_count == 1 ? ChannelMap::mono() : ChannelMap::stereo());
+    return SampleSpecification(sample_rate, ChannelMap::default_for_channel_count(static_cast<u8>(channel_count)));
 }
 
 CaptureSubscriberId CaptureDevices::subscribe(StringView device_id, ReadyCallback on_ready)

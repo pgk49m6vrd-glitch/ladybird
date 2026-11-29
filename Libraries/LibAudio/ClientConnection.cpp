@@ -189,13 +189,18 @@ void ClientConnection::record_stream_created(u64 stream_id, SharedAudioFrameRing
         async_destroy_record_stream(stream_id);
         return;
     }
-    // FIXME: Support channel layouts beyond mono and stereo.
-    if (ring.channel_count() == 0 || ring.channel_count() > 2) {
+    if (ring.channel_count() == 0 || ring.channel_count() > ChannelMap::capacity()) {
         async_destroy_record_stream(stream_id);
         record_stream_creation_failed(stream_id, RecordStreamFailure::DeviceUnavailable);
         return;
     }
-    SampleSpecification specification(ring.sample_rate(), ring.channel_count() == 1 ? ChannelMap::mono() : ChannelMap::stereo());
+    auto channel_map = ChannelMap::default_for_channel_count(static_cast<u8>(ring.channel_count()));
+    if (!channel_map.is_valid()) {
+        async_destroy_record_stream(stream_id);
+        record_stream_creation_failed(stream_id, RecordStreamFailure::DeviceUnavailable);
+        return;
+    }
+    SampleSpecification specification(ring.sample_rate(), channel_map);
     source->specification = specification;
     {
         MutexLocker locker(m_pump_mutex);

@@ -129,9 +129,9 @@ private:
 
         // Requesting more channels than the device provides would only pad with silence;
         // deliver the smaller layout and let consumers up-mix as they see fit.
-        // FIXME: Support channel layouts beyond mono and stereo.
-        u32 channel_count = min(max(requested_specification.channel_count(), u8 { 1 }), min(max(device_format.mChannelsPerFrame, 1u), 2u));
-        auto channel_map = channel_count == 1 ? ChannelMap::mono() : ChannelMap::stereo();
+        u32 max_channels = static_cast<u32>(ChannelMap::capacity());
+        u32 channel_count = min(max(static_cast<u32>(requested_specification.channel_count()), 1u), min(max(device_format.mChannelsPerFrame, 1u), max_channels));
+        auto channel_map = ChannelMap::default_for_channel_count(static_cast<u8>(channel_count));
 
         // The AUHAL converts channel count and sample format between the device format and
         // this client format, but not the sample rate, so capture happens at the device rate
