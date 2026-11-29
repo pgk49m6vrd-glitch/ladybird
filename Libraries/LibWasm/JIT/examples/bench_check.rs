@@ -57,7 +57,7 @@ fn instantiate(module: &Arc<libwasm_engine::Module>, interpreted: bool) -> Optio
                     let Some(memory) = memory.get() else {
                         return Ok(vec![Value::I32(8)]);
                     };
-                    let bytes = store.memory_mut(memory).bytes_mut();
+                    let memory_instance = store.memory_mut(memory);
                     let argument = |index: usize| match arguments[index] {
                         Value::I32(value) => value as u32 as usize,
                         _ => 0,
@@ -65,11 +65,10 @@ fn instantiate(module: &Arc<libwasm_engine::Module>, interpreted: bool) -> Optio
                     counter.set(counter.get() + 1_000_000);
                     if name == "clock_time_get" {
                         let at = argument(2);
-                        bytes[at..at + 8].copy_from_slice(&counter.get().to_le_bytes());
+                        memory_instance.write(at, &counter.get().to_le_bytes());
                     } else {
-                        for (offset, byte) in bytes[argument(0)..argument(0) + argument(1)].iter_mut().enumerate() {
-                            *byte = offset as u8;
-                        }
+                        let data: Vec<u8> = (0..argument(1)).map(|offset| offset as u8).collect();
+                        memory_instance.write(argument(0), &data);
                     }
                     Ok(vec![Value::I32(0)])
                 });

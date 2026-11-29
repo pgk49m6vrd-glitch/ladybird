@@ -81,11 +81,14 @@ pub fn state_difference(
 ) -> Option<String> {
     let (a, b) = (interpreted_store.instance(interpreted), jit_store.instance(jit));
     for (x, y) in a.memories.iter().zip(&b.memories) {
-        let (x, y) = (interpreted_store.memory(*x).bytes(), jit_store.memory(*y).bytes());
+        let (x, y) = (
+            interpreted_store.memory(*x).snapshot(),
+            jit_store.memory(*y).snapshot(),
+        );
         if x != y {
             let position = x
                 .iter()
-                .zip(y)
+                .zip(&y)
                 .position(|(p, q)| p != q)
                 .unwrap_or(x.len().min(y.len()));
             return Some(format!("memories differ at {position}"));
@@ -234,7 +237,7 @@ fn dump_state(store: &Store, instance: InstanceAddress) -> String {
     let instance = store.instance(instance);
     let mut text = String::new();
     for memory in &instance.memories {
-        let bytes = store.memory(*memory).bytes();
+        let bytes = store.memory(*memory).snapshot();
         let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
         });

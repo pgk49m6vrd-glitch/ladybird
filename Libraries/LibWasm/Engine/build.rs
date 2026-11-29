@@ -52,8 +52,7 @@ fn main() {
     };
     let architecture = match architecture.as_str() {
         "x86_64" => flapc::Architecture::X86_64,
-        // FIXME: Port the interpreter's entry and exit to the Windows AArch64 calling convention.
-        "aarch64" if object_format != flapc::ObjectFormat::Coff => flapc::Architecture::Aarch64,
+        "aarch64" => flapc::Architecture::Aarch64,
         _ => return,
     };
     println!("cargo:rustc-cfg=wasm_interpreter");

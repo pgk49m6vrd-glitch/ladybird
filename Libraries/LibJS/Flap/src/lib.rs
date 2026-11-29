@@ -448,16 +448,6 @@ impl Compiler {
                 .map(|specialization| specialization.definition.clone()),
         );
         let encoding = self.options.profile.instruction_encoding();
-        if self.options.profile == Profile::WebAssembly
-            && self.options.target.architecture == Architecture::Aarch64
-            && self.options.target.object_format == ObjectFormat::Coff
-        {
-            return Err(CompileError::new(
-                CompileStage::Parse,
-                None,
-                "the WebAssembly profile is not implemented for AArch64 Windows",
-            ));
-        }
         // The interpreter dispatches on a single opcode byte, so a table beyond
         // 256 entries would have unreachable handlers.
         if encoding == profile::InstructionEncoding::FixedLayout && ops.len() > DISPATCH_TABLE_SIZE {

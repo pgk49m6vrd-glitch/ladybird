@@ -263,8 +263,11 @@ mod fault {
     const EXCEPTION_ACCESS_VIOLATION: u32 = 0xc000_0005;
     const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
-    /// Where Rip is in the x86-64 CONTEXT structure.
-    const CONTEXT_RIP_OFFSET: usize = 0xf8;
+    /// Where the instruction pointer lives in the Windows CONTEXT structure (`Rip` on x86-64, `Pc` on AArch64).
+    #[cfg(target_arch = "x86_64")]
+    const CONTEXT_PC_OFFSET: usize = 0xf8;
+    #[cfg(target_arch = "aarch64")]
+    const CONTEXT_PC_OFFSET: usize = 0x108;
 
     #[repr(C)]
     struct ExceptionRecord {
@@ -298,7 +301,7 @@ mod fault {
             if record.code != EXCEPTION_ACCESS_VIOLATION || record.parameter_count < 2 {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-            let pc = (*pointers).context.add(CONTEXT_RIP_OFFSET).cast::<usize>();
+            let pc = (*pointers).context.add(CONTEXT_PC_OFFSET).cast::<usize>();
             let (start, end) = interpreter_code_range();
             if (start..end).contains(&*pc) && is_in_any_reservation(record.information[1]) {
                 // The handlers keep their frame in the pinned registers, so the trap handler can find the

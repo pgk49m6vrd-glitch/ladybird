@@ -486,21 +486,60 @@ impl MemoryInstance {
         }
     }
 
+    /// Returns the base address of the memory's reservation without creating a Rust slice reference, which is
+    /// sound even for shared memories accessed concurrently by other agents.
+    pub fn base(&self) -> *mut u8 {
+        self.reservation().base
+    }
+
+    /// Copies bytes from `offset` into `destination`, returning `false` if the range exceeds the memory's current size.
+    /// Uses raw pointers so no shared slice reference is formed over concurrently mutated shared memory.
+    pub fn try_read(&self, offset: usize, destination: &mut [u8]) -> bool {
+        if !offset
+            .checked_add(destination.len())
+            .is_some_and(|end| end <= self.size())
+        {
+            return false;
+        }
+        if !destination.is_empty() {
+            // SAFETY: The range is within the committed pages of the memory, which only grows.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.reservation().base.add(offset),
+                    destination.as_mut_ptr(),
+                    destination.len(),
+                );
+            }
+        }
+        true
+    }
+
+    /// Copies `bytes` to `offset`, returning `false` if the range exceeds the memory's current size.
+    /// Uses raw pointers so no mutable slice reference is formed over concurrently accessed shared memory.
+    pub fn try_write(&mut self, offset: usize, bytes: &[u8]) -> bool {
+        if !offset.checked_add(bytes.len()).is_some_and(|end| end <= self.size()) {
+            return false;
+        }
+        if !bytes.is_empty() {
+            // SAFETY: The range is within the committed pages of the memory, which only grows.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.reservation().base.add(offset), bytes.len());
+            }
+        }
+        true
+    }
+
     /// Copies the bytes to `offset`. The copy takes no slice of the memory, as the bytes of a shared memory are those of
     /// other agents too, whose code may run meanwhile.
     pub fn write(&mut self, offset: usize, bytes: &[u8]) {
-        assert!(offset.checked_add(bytes.len()).is_some_and(|end| end <= self.size()));
-        // SAFETY: The range is within the committed pages of the memory, which only grows.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.reservation().base.add(offset), bytes.len()) };
+        assert!(self.try_write(offset, bytes));
     }
 
-    // FIXME: The bytes of a shared memory are those of other agents too, which a slice does not allow for. Only WASI
-    //        still takes slices of a memory.
-    pub fn bytes(&self) -> &[u8] {
-        unsafe { ak::slice_from_raw_parts(self.reservation().base, self.size()) }
-    }
-
-    pub fn bytes_mut(&mut self) -> &mut [u8] {
-        unsafe { ak::slice_from_raw_parts_mut(self.reservation().base, self.size()) }
+    /// Copies the memory's current committed contents into a newly allocated vector without taking a slice of it.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut copy = vec![0u8; self.size()];
+        let ok = self.try_read(0, &mut copy);
+        debug_assert!(ok);
+        copy
     }
 }

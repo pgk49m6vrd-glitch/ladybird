@@ -182,16 +182,27 @@ fn compile_aarch64(source: &str) -> Result<String, String> {
 }
 
 #[test]
-fn is_not_available_for_aarch64_windows() {
-    let error = compile_for(
+fn compiles_for_aarch64_windows() {
+    let assembly = compile_for(
         Target {
             architecture: Architecture::Aarch64,
             object_format: ObjectFormat::Coff,
         },
         PROGRAM,
     )
-    .unwrap_err();
-    assert!(error.contains("not implemented for AArch64 Windows"), "{error}");
+    .unwrap();
+    assert!(assembly.contains(".section .rdata,\"dr\""), "{assembly}");
+    assert!(assembly.contains("    .seh_proc CSYM(wasm_interpreter)"), "{assembly}");
+    assert!(assembly.contains("    .seh_save_fplr_x 128"), "{assembly}");
+    assert!(assembly.contains("    mov x29, sp\n    .seh_set_fp"), "{assembly}");
+    assert!(assembly.contains("    .seh_endprologue"), "{assembly}");
+    assert!(
+        assembly.contains(".Lexit:\n    .seh_startepilogue\n    mov sp, x29\n    .seh_set_fp"),
+        "{assembly}"
+    );
+    assert!(assembly.contains("    .seh_endepilogue\n    ret"), "{assembly}");
+    assert!(assembly.contains("    .seh_endproc"), "{assembly}");
+    assert!(!assembly.contains(".cfi_"), "{assembly}");
 }
 
 #[test]

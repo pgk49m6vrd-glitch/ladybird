@@ -383,7 +383,7 @@ fn waits_end_with_wakes_from_outside_webassembly() {
         let Some(ExternValue::Memory(memory)) = store.instance(instance).export("memory") else {
             panic!("no memory export");
         };
-        sender.send(store.memory(memory).bytes().as_ptr() as usize).unwrap();
+        sender.send(store.memory(memory).base() as usize).unwrap();
         // Ten seconds, which only a wake cuts short.
         call(
             &mut store,
@@ -518,7 +518,7 @@ fn start_wait(
         let Some(ExternValue::Memory(memory)) = store.instance(instance).export("memory") else {
             panic!("no memory export");
         };
-        sender.send(store.memory(memory).bytes().as_ptr() as usize).unwrap();
+        sender.send(store.memory(memory).base() as usize).unwrap();
         call(
             &mut store,
             instance,

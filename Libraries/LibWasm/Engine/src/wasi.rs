@@ -7,6 +7,7 @@
 //! The `wasi_snapshot_preview1` interface, for running WASI commands outside of a browser. Its functions are host
 //! functions of a store, which work on the memory `set_memory()` names, and only exist on Unix hosts.
 
+use crate::runtime::memory::MemoryInstance;
 use crate::runtime::{FunctionAddress, MemoryAddress, Store, Trap, Value};
 use crate::types::{FuncType, ValType};
 use std::cell::{Cell, RefCell};
@@ -16,12 +17,128 @@ use std::rc::Rc;
 /// The name of the module WASI functions are imported from.
 pub const MODULE_NAME: &str = "wasi_snapshot_preview1";
 
+const RIGHTS_FD_DATASYNC: u64 = 1 << 0;
+const RIGHTS_FD_READ: u64 = 1 << 1;
+const RIGHTS_FD_SEEK: u64 = 1 << 2;
+const RIGHTS_FD_FDSTAT_SET_FLAGS: u64 = 1 << 3;
+const RIGHTS_FD_SYNC: u64 = 1 << 4;
+const RIGHTS_FD_TELL: u64 = 1 << 5;
+const RIGHTS_FD_WRITE: u64 = 1 << 6;
+const RIGHTS_FD_ADVISE: u64 = 1 << 7;
+const RIGHTS_FD_ALLOCATE: u64 = 1 << 8;
+const RIGHTS_PATH_CREATE_DIRECTORY: u64 = 1 << 9;
+const RIGHTS_PATH_CREATE_FILE: u64 = 1 << 10;
+const RIGHTS_PATH_LINK_SOURCE: u64 = 1 << 11;
+const RIGHTS_PATH_LINK_TARGET: u64 = 1 << 12;
+const RIGHTS_PATH_OPEN: u64 = 1 << 13;
+const RIGHTS_FD_READDIR: u64 = 1 << 14;
+const RIGHTS_PATH_READLINK: u64 = 1 << 15;
+const RIGHTS_PATH_RENAME_SOURCE: u64 = 1 << 16;
+const RIGHTS_PATH_RENAME_TARGET: u64 = 1 << 17;
+const RIGHTS_PATH_FILESTAT_GET: u64 = 1 << 18;
+const RIGHTS_PATH_FILESTAT_SET_SIZE: u64 = 1 << 19;
+const RIGHTS_PATH_FILESTAT_SET_TIMES: u64 = 1 << 20;
+const RIGHTS_FD_FILESTAT_GET: u64 = 1 << 21;
+const RIGHTS_FD_FILESTAT_SET_SIZE: u64 = 1 << 22;
+const RIGHTS_FD_FILESTAT_SET_TIMES: u64 = 1 << 23;
+const RIGHTS_PATH_SYMLINK: u64 = 1 << 24;
+const RIGHTS_PATH_REMOVE_DIRECTORY: u64 = 1 << 25;
+const RIGHTS_PATH_UNLINK_FILE: u64 = 1 << 26;
+const RIGHTS_POLL_FD_READWRITE: u64 = 1 << 27;
+
+const FILE_BASE_RIGHTS: u64 = RIGHTS_FD_DATASYNC
+    | RIGHTS_FD_READ
+    | RIGHTS_FD_SEEK
+    | RIGHTS_FD_FDSTAT_SET_FLAGS
+    | RIGHTS_FD_SYNC
+    | RIGHTS_FD_TELL
+    | RIGHTS_FD_WRITE
+    | RIGHTS_FD_ADVISE
+    | RIGHTS_FD_ALLOCATE
+    | RIGHTS_FD_FILESTAT_GET
+    | RIGHTS_FD_FILESTAT_SET_SIZE
+    | RIGHTS_FD_FILESTAT_SET_TIMES
+    | RIGHTS_POLL_FD_READWRITE;
+
+const DIRECTORY_BASE_RIGHTS: u64 = RIGHTS_FD_SYNC
+    | RIGHTS_FD_ADVISE
+    | RIGHTS_PATH_CREATE_DIRECTORY
+    | RIGHTS_PATH_CREATE_FILE
+    | RIGHTS_PATH_LINK_SOURCE
+    | RIGHTS_PATH_LINK_TARGET
+    | RIGHTS_PATH_OPEN
+    | RIGHTS_FD_READDIR
+    | RIGHTS_PATH_READLINK
+    | RIGHTS_PATH_RENAME_SOURCE
+    | RIGHTS_PATH_RENAME_TARGET
+    | RIGHTS_PATH_FILESTAT_GET
+    | RIGHTS_PATH_FILESTAT_SET_SIZE
+    | RIGHTS_PATH_FILESTAT_SET_TIMES
+    | RIGHTS_FD_FILESTAT_GET
+    | RIGHTS_FD_FILESTAT_SET_TIMES
+    | RIGHTS_PATH_SYMLINK
+    | RIGHTS_PATH_REMOVE_DIRECTORY
+    | RIGHTS_PATH_UNLINK_FILE;
+
+const DIRECTORY_INHERITING_RIGHTS: u64 = DIRECTORY_BASE_RIGHTS | FILE_BASE_RIGHTS;
+
+const STDIN_RIGHTS: u64 = RIGHTS_FD_READ
+    | RIGHTS_FD_SEEK
+    | RIGHTS_FD_FDSTAT_SET_FLAGS
+    | RIGHTS_FD_TELL
+    | RIGHTS_FD_FILESTAT_GET
+    | RIGHTS_POLL_FD_READWRITE;
+
+const STDOUT_RIGHTS: u64 = RIGHTS_FD_DATASYNC
+    | RIGHTS_FD_SEEK
+    | RIGHTS_FD_FDSTAT_SET_FLAGS
+    | RIGHTS_FD_SYNC
+    | RIGHTS_FD_TELL
+    | RIGHTS_FD_WRITE
+    | RIGHTS_FD_FILESTAT_GET
+    | RIGHTS_POLL_FD_READWRITE;
+
+const FILETYPE_DIRECTORY: u8 = 3;
+const OFLAGS_CREAT: u16 = 1;
+const OFLAGS_TRUNC: u16 = 8;
+
+/// Base and inheriting WASI capability rights on a descriptor.
+#[derive(Clone, Copy)]
+struct DescriptorRights {
+    base: u64,
+    inheriting: u64,
+}
+
+impl DescriptorRights {
+    const fn directory() -> Self {
+        Self {
+            base: DIRECTORY_BASE_RIGHTS,
+            inheriting: DIRECTORY_INHERITING_RIGHTS,
+        }
+    }
+
+    const fn has_base(self, required: u64) -> bool {
+        (self.base & required) == required
+    }
+
+    fn restrict(self, new_base: u64, new_inheriting: u64) -> Result<Self, Errno> {
+        if (new_base & !self.base) != 0 || (new_inheriting & !self.inheriting) != 0 {
+            return Err(ERRNO_NOTCAPABLE);
+        }
+        Ok(Self {
+            base: new_base,
+            inheriting: new_inheriting,
+        })
+    }
+}
+
 /// A host directory that the guest sees at `guest_path`.
 pub struct Preopen {
     pub host_path: String,
     pub guest_path: String,
     /// The host descriptor of the directory, once something has opened it.
     host_fd: Cell<Option<i32>>,
+    rights: Cell<DescriptorRights>,
 }
 
 impl Preopen {
@@ -30,6 +147,7 @@ impl Preopen {
             host_path,
             guest_path,
             host_fd: Cell::new(None),
+            rights: Cell::new(DescriptorRights::directory()),
         }
     }
 }
@@ -68,6 +186,7 @@ struct File {
     /// Whether the guest owns the host descriptor, which closing the guest's then closes. The host's standard
     /// streams stay open whatever the guest closes.
     owned: bool,
+    rights: DescriptorRights,
 }
 
 /// A WASI errno value.
@@ -83,12 +202,11 @@ const ERRNO_INVAL: Errno = 28;
 const ERRNO_IO: Errno = 29;
 const ERRNO_ISDIR: Errno = 31;
 const ERRNO_NOSYS: Errno = 52;
-#[cfg_attr(not(unix), allow(dead_code))]
 const ERRNO_NOTCAPABLE: Errno = 76;
 
 /// What a guest descriptor refers to.
 enum Descriptor {
-    Host(i32),
+    Host(i32, DescriptorRights),
     Preopen(usize),
 }
 
@@ -102,11 +220,13 @@ impl Wasi {
             files: RefCell::new(
                 (0..3)
                     .map(|fd| {
+                        let base = if fd == 0 { STDIN_RIGHTS } else { STDOUT_RIGHTS };
                         (
                             fd,
                             File {
                                 host_fd: fd as i32,
                                 owned: false,
+                                rights: DescriptorRights { base, inheriting: 0 },
                             },
                         )
                     })
@@ -164,7 +284,7 @@ impl Wasi {
         let Some(memory) = self.memory.get() else {
             return Ok(vec![Value::I32(i32::from(ERRNO_FAULT))]);
         };
-        let mut memory = Memory(store.memory_mut(memory).bytes_mut());
+        let mut memory = Memory(store.memory_mut(memory));
         let errno = match self.dispatch(&mut memory, name, &argument) {
             Ok(()) => ERRNO_SUCCESS,
             Err(errno) => errno,
@@ -178,17 +298,59 @@ impl Wasi {
         {
             return Some(Descriptor::Preopen(preopen as usize));
         }
-        self.files.borrow().get(&fd).map(|file| Descriptor::Host(file.host_fd))
+        self.files
+            .borrow()
+            .get(&fd)
+            .map(|file| Descriptor::Host(file.host_fd, file.rights))
     }
 
-    /// The host descriptor of `fd`. Paths only reach what is beneath a descriptor the guest has (the capability model):
-    /// the platform functions resolve them beneath the one this returns.
-    fn host_fd(&self, fd: u32) -> Result<i32, Errno> {
+    /// Resolves `fd` to its host descriptor and rights after checking that it holds every right in `required_base`.
+    /// Paths only reach what is beneath a descriptor the guest has (the capability model): the platform functions
+    /// resolve them beneath the descriptor this returns.
+    fn require_rights(&self, fd: u32, required_base: u64) -> Result<(i32, DescriptorRights), Errno> {
         match self.descriptor(fd) {
-            Some(Descriptor::Host(host_fd)) => Ok(host_fd),
-            Some(Descriptor::Preopen(index)) => self.preopen_fd(index),
+            Some(Descriptor::Host(host_fd, rights)) => {
+                if !rights.has_base(required_base) {
+                    return Err(ERRNO_NOTCAPABLE);
+                }
+                Ok((host_fd, rights))
+            }
+            Some(Descriptor::Preopen(index)) => {
+                let rights = self.preopens[index].rights.get();
+                if !rights.has_base(required_base) {
+                    return Err(ERRNO_NOTCAPABLE);
+                }
+                Ok((self.preopen_fd(index)?, rights))
+            }
             None => Err(ERRNO_BADF),
         }
+    }
+
+    fn require_host_rights(&self, fd: u32, required_base: u64) -> Result<i32, Errno> {
+        let Some(Descriptor::Host(host_fd, rights)) = self.descriptor(fd) else {
+            return Err(ERRNO_BADF);
+        };
+        if !rights.has_base(required_base) {
+            return Err(ERRNO_NOTCAPABLE);
+        }
+        Ok(host_fd)
+    }
+
+    fn set_rights(&self, fd: u32, new_base: u64, new_inheriting: u64) -> Result<(), Errno> {
+        if let Some(preopen) = fd.checked_sub(3)
+            && (preopen as usize) < self.preopens.len()
+        {
+            let preopen = &self.preopens[preopen as usize];
+            let restricted = preopen.rights.get().restrict(new_base, new_inheriting)?;
+            preopen.rights.set(restricted);
+            return Ok(());
+        }
+        let mut files = self.files.borrow_mut();
+        let Some(file) = files.get_mut(&fd) else {
+            return Err(ERRNO_BADF);
+        };
+        file.rights = file.rights.restrict(new_base, new_inheriting)?;
+        Ok(())
     }
 
     fn preopen_fd(&self, index: usize) -> Result<i32, Errno> {
@@ -211,7 +373,7 @@ impl Wasi {
             "clock_res_get" => memory.write_u64(a(1), platform::clock_resolution(a(0))?),
             "clock_time_get" => memory.write_u64(a(2), platform::clock_time(a(0))?),
             "fd_close" => match self.descriptor(a(0)) {
-                Some(Descriptor::Host(_)) => {
+                Some(Descriptor::Host(_, _)) => {
                     let file = self.files.borrow_mut().remove(&a(0)).expect("the descriptor is a file");
                     if file.owned {
                         platform::close(file.host_fd)?;
@@ -222,16 +384,16 @@ impl Wasi {
                 None => Err(ERRNO_BADF),
             },
             "fd_fdstat_get" => {
-                let host_fd = self.host_fd(a(0))?;
+                let (host_fd, rights) = self.require_rights(a(0), 0)?;
                 let (filetype, flags) = platform::fd_status(host_fd)?;
                 memory.write_u8(a(1), filetype)?;
                 memory.write_u16(a(1).wrapping_add(2), flags)?;
-                // FIXME: Implement rights.
-                memory.write_u64(a(1).wrapping_add(8), 0)?;
-                memory.write_u64(a(1).wrapping_add(16), 0)
+                memory.write_u64(a(1).wrapping_add(8), rights.base)?;
+                memory.write_u64(a(1).wrapping_add(16), rights.inheriting)
             }
+            "fd_fdstat_set_rights" => self.set_rights(a(0), argument(1), argument(2)),
             "fd_filestat_get" => {
-                let host_fd = self.host_fd(a(0))?;
+                let (host_fd, _) = self.require_rights(a(0), RIGHTS_FD_FILESTAT_GET)?;
                 write_filestat(memory, a(1), &platform::fstat(host_fd)?)
             }
             "fd_prestat_get" => {
@@ -248,70 +410,121 @@ impl Wasi {
                 };
                 let name = self.preopens[index].guest_path.as_bytes();
                 let length = (a(2) as usize).min(name.len());
-                memory.slice(a(1), length as u32)?.copy_from_slice(&name[..length]);
-                Ok(())
+                memory.write(a(1), &name[..length])
             }
             "fd_read" | "fd_write" => {
-                let Some(Descriptor::Host(host_fd)) = self.descriptor(a(0)) else {
-                    return Err(ERRNO_BADF);
+                let required = if name == "fd_read" {
+                    RIGHTS_FD_READ
+                } else {
+                    RIGHTS_FD_WRITE
                 };
+                let host_fd = self.require_host_rights(a(0), required)?;
                 let mut total: u32 = 0;
                 for index in 0..a(2) {
                     let iovec = a(1).wrapping_add(index.wrapping_mul(8));
                     let buffer = memory.read_u32(iovec)?;
                     let length = memory.read_u32(iovec.wrapping_add(4))?;
-                    let bytes = memory.slice(buffer, length)?;
                     let transferred = if name == "fd_read" {
-                        platform::read(host_fd, bytes)?
+                        memory.check_bounds(buffer, length)?;
+                        let mut scratch = vec![0u8; length as usize];
+                        let read_count = platform::read(host_fd, &mut scratch)?;
+                        memory.write(buffer, &scratch[..read_count])?;
+                        read_count
                     } else {
-                        platform::write(host_fd, bytes)?
+                        let scratch = memory.read_vec(buffer, length)?;
+                        platform::write(host_fd, &scratch)?
                     };
                     total = total.wrapping_add(transferred as u32);
-                    if transferred < bytes.len() {
+                    if transferred < length as usize {
                         break;
                     }
                 }
                 memory.write_u32(a(3), total)
             }
             "fd_seek" => {
-                let Some(Descriptor::Host(host_fd)) = self.descriptor(a(0)) else {
-                    return Err(ERRNO_BADF);
+                let offset = argument(1) as i64;
+                let whence = a(2);
+                let required = if offset == 0 && whence == platform::WHENCE_CURRENT {
+                    RIGHTS_FD_TELL
+                } else {
+                    RIGHTS_FD_SEEK
                 };
-                let position = platform::seek(host_fd, argument(1) as i64, a(2))?;
+                let host_fd = self.require_host_rights(a(0), required)?;
+                let position = platform::seek(host_fd, offset, whence)?;
                 memory.write_u64(a(3), position)
             }
             "fd_tell" => {
-                let Some(Descriptor::Host(host_fd)) = self.descriptor(a(0)) else {
-                    return Err(ERRNO_BADF);
-                };
+                let host_fd = self.require_host_rights(a(0), RIGHTS_FD_TELL)?;
                 let position = platform::seek(host_fd, 0, platform::WHENCE_CURRENT)?;
                 memory.write_u64(a(1), position)
             }
             "path_create_directory" => {
-                let directory = self.host_fd(a(0))?;
-                platform::create_directory(directory, memory.slice(a(1), a(2))?)
+                let (directory, _) = self.require_rights(a(0), RIGHTS_PATH_CREATE_DIRECTORY)?;
+                let path = memory.read_vec(a(1), a(2))?;
+                platform::create_directory(directory, &path)
             }
             "path_filestat_get" => {
-                let directory = self.host_fd(a(0))?;
+                let (directory, _) = self.require_rights(a(0), RIGHTS_PATH_FILESTAT_GET)?;
                 let follow_symlinks = a(1) & LOOKUP_SYMLINK_FOLLOW != 0;
-                let status = platform::stat_at(directory, memory.slice(a(2), a(3))?, follow_symlinks)?;
+                let path = memory.read_vec(a(2), a(3))?;
+                let status = platform::stat_at(directory, &path, follow_symlinks)?;
                 write_filestat(memory, a(4), &status)
             }
             "path_open" => {
-                let directory = self.host_fd(a(0))?;
+                let open_flags = a(4) as u16;
+                let mut required_dir_rights = RIGHTS_PATH_OPEN;
+                if open_flags & OFLAGS_CREAT != 0 {
+                    required_dir_rights |= RIGHTS_PATH_CREATE_FILE;
+                }
+                if open_flags & OFLAGS_TRUNC != 0 {
+                    required_dir_rights |= RIGHTS_PATH_FILESTAT_SET_SIZE;
+                }
+                let (directory, dir_rights) = self.require_rights(a(0), required_dir_rights)?;
+                let mut effective_base = argument(5) & dir_rights.inheriting;
+                let mut effective_inheriting = argument(6) & dir_rights.inheriting;
+                let path = memory.read_vec(a(2), a(3))?;
                 let options = OpenOptions {
                     follow_symlinks: a(1) & LOOKUP_SYMLINK_FOLLOW != 0,
-                    open_flags: a(4) as u16,
-                    rights: argument(5),
+                    open_flags,
+                    rights: effective_base,
                     fd_flags: a(7) as u16,
                 };
-                let host_fd = platform::open_at(directory, memory.slice(a(2), a(3))?, &options)?;
+                let host_fd = platform::open_at(directory, &path, &options)?;
+                let status = match platform::fstat(host_fd) {
+                    Ok(status) => status,
+                    Err(errno) => {
+                        let _ = platform::close(host_fd);
+                        return Err(errno);
+                    }
+                };
+                if status.filetype == FILETYPE_DIRECTORY {
+                    effective_base &= DIRECTORY_BASE_RIGHTS;
+                    effective_inheriting &= DIRECTORY_INHERITING_RIGHTS;
+                } else {
+                    effective_base &= FILE_BASE_RIGHTS;
+                    effective_inheriting = 0;
+                }
                 let fd = self.next_fd.get();
                 self.next_fd.set(fd + 1);
-                self.files.borrow_mut().insert(fd, File { host_fd, owned: true });
+                self.files.borrow_mut().insert(
+                    fd,
+                    File {
+                        host_fd,
+                        owned: true,
+                        rights: DescriptorRights {
+                            base: effective_base,
+                            inheriting: effective_inheriting,
+                        },
+                    },
+                );
                 memory.write_u32(a(8), fd)
             }
-            "random_get" => platform::fill_with_random(memory.slice(a(0), a(1))?),
+            "random_get" => {
+                memory.check_bounds(a(0), a(1))?;
+                let mut scratch = vec![0u8; a(1) as usize];
+                platform::fill_with_random(&mut scratch)?;
+                memory.write(a(0), &scratch)
+            }
             "sched_yield" => Ok(()),
             _ => Err(ERRNO_NOSYS),
         }
@@ -379,23 +592,41 @@ static FUNCTIONS: &[(&str, &str)] = &[
     ("sock_shutdown", "ii>i"),
 ];
 
-/// The guest's memory, which every access checks the bounds of.
-struct Memory<'a>(&'a mut [u8]);
+/// The guest's memory, which every access checks the bounds of and copies through raw pointers so shared memories
+/// are never aliased by Rust slice references.
+struct Memory<'a>(&'a mut MemoryInstance);
 
 impl Memory<'_> {
-    fn slice(&mut self, address: u32, length: u32) -> Result<&mut [u8], Errno> {
+    fn check_bounds(&self, address: u32, length: u32) -> Result<usize, Errno> {
         let start = address as usize;
         let end = start.checked_add(length as usize).ok_or(ERRNO_FAULT)?;
-        self.0.get_mut(start..end).ok_or(ERRNO_FAULT)
+        if end > self.0.size() {
+            return Err(ERRNO_FAULT);
+        }
+        Ok(start)
     }
 
-    fn read_u32(&mut self, address: u32) -> Result<u32, Errno> {
-        let bytes = self.slice(address, 4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    fn read_vec(&self, address: u32, length: u32) -> Result<Vec<u8>, Errno> {
+        let start = self.check_bounds(address, length)?;
+        let mut bytes = vec![0u8; length as usize];
+        if !self.0.try_read(start, &mut bytes) {
+            return Err(ERRNO_FAULT);
+        }
+        Ok(bytes)
+    }
+
+    fn read_u32(&self, address: u32) -> Result<u32, Errno> {
+        let mut bytes = [0u8; 4];
+        if !self.0.try_read(address as usize, &mut bytes) {
+            return Err(ERRNO_FAULT);
+        }
+        Ok(u32::from_le_bytes(bytes))
     }
 
     fn write(&mut self, address: u32, bytes: &[u8]) -> Result<(), Errno> {
-        self.slice(address, bytes.len() as u32)?.copy_from_slice(bytes);
+        if !self.0.try_write(address as usize, bytes) {
+            return Err(ERRNO_FAULT);
+        }
         Ok(())
     }
 

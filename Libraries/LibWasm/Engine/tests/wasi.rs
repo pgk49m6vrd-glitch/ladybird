@@ -114,7 +114,7 @@ impl Guest {
         let Some(ExternValue::Memory(memory)) = self.store.instance(self.instance).export("memory") else {
             panic!("no memory export");
         };
-        self.store.memory_mut(memory).bytes_mut()[16..16 + path.len()].copy_from_slice(path.as_bytes());
+        self.store.memory_mut(memory).write(16, path.as_bytes());
         path.len() as i32
     }
 
@@ -270,4 +270,140 @@ fn trailing_slashes_name_only_directories() {
         ERRNO_SUCCESS
     );
     assert!(tree.0.join("sandbox/sub/made").is_dir());
+}
+
+#[test]
+fn descriptor_rights_are_reported_restricted_and_enforced() {
+    const RIGHTS_PATH_CREATE_DIRECTORY: i64 = 1 << 9;
+    const RIGHTS_PATH_OPEN: i64 = 1 << 13;
+
+    let tree = Tree::new("rights");
+    let sandbox = tree.0.join("sandbox").to_str().unwrap().to_string();
+    let mut store = Store::new();
+    let memory = store
+        .allocate_memory(libwasm_engine::types::MemoryType {
+            limits: libwasm_engine::types::Limits {
+                address_type: libwasm_engine::types::AddressType::I32,
+                min: 1,
+                max: None,
+                shared: false,
+            },
+        })
+        .unwrap();
+    let wasi = Rc::new(Wasi::new(
+        Vec::new(),
+        Vec::new(),
+        vec![Preopen::new(sandbox, "/sandbox".to_string())],
+    ));
+    wasi.set_memory(memory);
+
+    let invoke = |store: &mut Store, name: &str, args: &[Value]| -> i32 {
+        let function = wasi.allocate_function(store, name).unwrap();
+        match store.invoke(function, args).unwrap()[..] {
+            [Value::I32(errno)] => errno,
+            ref other => panic!("{name} returned {other:?}"),
+        }
+    };
+    let read_u32 = |store: &Store, offset: usize| -> u32 {
+        let mut bytes = [0u8; 4];
+        assert!(store.memory(memory).try_read(offset, &mut bytes));
+        u32::from_le_bytes(bytes)
+    };
+    let read_u64 = |store: &Store, offset: usize| -> u64 {
+        let mut bytes = [0u8; 8];
+        assert!(store.memory(memory).try_read(offset, &mut bytes));
+        u64::from_le_bytes(bytes)
+    };
+
+    // Preopened directory reports non-zero base and inheriting rights via fd_fdstat_get.
+    assert_eq!(invoke(&mut store, "fd_fdstat_get", &[Value::I32(3), Value::I32(64)]), ERRNO_SUCCESS);
+    let initial_base = read_u64(&store, 72);
+    let initial_inheriting = read_u64(&store, 80);
+    assert_ne!(initial_base & (RIGHTS_PATH_OPEN as u64), 0);
+    assert_ne!(initial_base & (RIGHTS_PATH_CREATE_DIRECTORY as u64), 0);
+    assert_ne!(initial_inheriting & (RIGHTS_FD_READ as u64), 0);
+
+    // Open a file with only RIGHTS_FD_READ: fd_fdstat_get reflects it, fd_write fails with ENOTCAPABLE, fd_read succeeds.
+    store.memory_mut(memory).write(16, b"inside.txt");
+    assert_eq!(
+        invoke(
+            &mut store,
+            "path_open",
+            &[
+                Value::I32(3),
+                Value::I32(0),
+                Value::I32(16),
+                Value::I32(10),
+                Value::I32(0),
+                Value::I64(RIGHTS_FD_READ),
+                Value::I64(0),
+                Value::I32(0),
+                Value::I32(0),
+            ],
+        ),
+        ERRNO_SUCCESS
+    );
+    let file_fd = read_u32(&store, 0) as i32;
+    assert_eq!(
+        invoke(&mut store, "fd_fdstat_get", &[Value::I32(file_fd), Value::I32(128)]),
+        ERRNO_SUCCESS
+    );
+    assert_eq!(read_u64(&store, 136), RIGHTS_FD_READ as u64);
+    assert_eq!(read_u64(&store, 144), 0);
+
+    // iovec at 256 -> buffer at 512, len 6
+    store.memory_mut(memory).write(256, &512u32.to_le_bytes());
+    store.memory_mut(memory).write(260, &6u32.to_le_bytes());
+    assert_eq!(
+        invoke(
+            &mut store,
+            "fd_write",
+            &[Value::I32(file_fd), Value::I32(256), Value::I32(1), Value::I32(300)],
+        ),
+        ERRNO_NOTCAPABLE
+    );
+    assert_eq!(
+        invoke(
+            &mut store,
+            "fd_read",
+            &[Value::I32(file_fd), Value::I32(256), Value::I32(1), Value::I32(300)],
+        ),
+        ERRNO_SUCCESS
+    );
+    assert_eq!(read_u32(&store, 300), 6);
+    let mut read_back = [0u8; 6];
+    assert!(store.memory(memory).try_read(512, &mut read_back));
+    assert_eq!(&read_back, b"inside");
+
+    // Restricting preopen rights removes RIGHTS_PATH_CREATE_DIRECTORY and rejects re-widening.
+    assert_eq!(
+        invoke(
+            &mut store,
+            "fd_fdstat_set_rights",
+            &[Value::I32(3), Value::I64(RIGHTS_PATH_OPEN), Value::I64(RIGHTS_FD_READ)],
+        ),
+        ERRNO_SUCCESS
+    );
+    assert_eq!(
+        invoke(
+            &mut store,
+            "fd_fdstat_set_rights",
+            &[
+                Value::I32(3),
+                Value::I64(RIGHTS_PATH_OPEN | RIGHTS_PATH_CREATE_DIRECTORY),
+                Value::I64(RIGHTS_FD_READ),
+            ],
+        ),
+        ERRNO_NOTCAPABLE
+    );
+    store.memory_mut(memory).write(16, b"blocked_dir");
+    assert_eq!(
+        invoke(
+            &mut store,
+            "path_create_directory",
+            &[Value::I32(3), Value::I32(16), Value::I32(11)],
+        ),
+        ERRNO_NOTCAPABLE
+    );
+    assert!(!tree.0.join("sandbox/blocked_dir").exists());
 }

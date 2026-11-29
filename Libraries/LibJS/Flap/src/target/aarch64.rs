@@ -973,6 +973,9 @@ fn generate_wasm_exit_point(out: &mut String, fmt: ObjectFormat) {
         w!(out, "    .seh_startepilogue");
     }
     w!(out, "    mov sp, x29");
+    if matches!(fmt, ObjectFormat::Coff) {
+        w!(out, "    .seh_set_fp");
+    }
     emit_saved_register_pairs(out, fmt, FrameAction::Restore);
     w!(out, "    ldr d8, [sp, #96]");
     if matches!(fmt, ObjectFormat::Elf) {
