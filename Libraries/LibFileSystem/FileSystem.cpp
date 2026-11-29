@@ -52,23 +52,57 @@ static ErrorOr<struct stat> stat_fd(int fd)
 
 // LibFileSystem is the portable home for path operations, so it is the one place
 // (outside LibCore's own backends) still allowed to reach for platform primitives.
-// On Windows these forward to the CRT for now.
-// FIXME: Nativize the Windows half (DeleteFileW etc.) and map both platforms'
-//        errors into a portable taxonomy.
 #ifdef AK_OS_WINDOWS
+static Error map_windows_fs_error(StringView operation, DWORD error_code)
+{
+    switch (error_code) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return Error::from_syscall(operation, -ENOENT);
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return Error::from_syscall(operation, -EACCES);
+    case ERROR_DIR_NOT_EMPTY:
+        return Error::from_syscall(operation, -ENOTEMPTY);
+    case ERROR_DIRECTORY:
+        return Error::from_syscall(operation, -ENOTDIR);
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+        return Error::from_syscall(operation, -EEXIST);
+    case ERROR_INVALID_NAME:
+    case ERROR_INVALID_PARAMETER:
+        return Error::from_syscall(operation, -EINVAL);
+    default:
+        return Error::from_windows_error(error_code);
+    }
+}
+
 static ErrorOr<void> remove_file(StringView path)
 {
-    ByteString path_string = path;
-    if (::_unlink(path_string.characters()) < 0)
-        return Error::from_syscall("unlink"sv, errno);
+    auto wide_path = TRY(to_wide_string(path));
+    if (!DeleteFileW(wide_path.data())) {
+        auto error_code = GetLastError();
+        if (error_code == ERROR_ACCESS_DENIED) {
+            auto attributes = GetFileAttributesW(wide_path.data());
+            if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+                return Error::from_syscall("unlink"sv, -EISDIR);
+            if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY)) {
+                if (SetFileAttributesW(wide_path.data(), attributes & ~FILE_ATTRIBUTE_READONLY) && DeleteFileW(wide_path.data()))
+                    return {};
+                error_code = GetLastError();
+            }
+        }
+        return map_windows_fs_error("unlink"sv, error_code);
+    }
     return {};
 }
 
 static ErrorOr<void> remove_directory(StringView path)
 {
-    ByteString path_string = path;
-    if (::_rmdir(path_string.characters()) < 0)
-        return Error::from_syscall("rmdir"sv, errno);
+    auto wide_path = TRY(to_wide_string(path));
+    if (!RemoveDirectoryW(wide_path.data()))
+        return map_windows_fs_error("rmdir"sv, GetLastError());
     return {};
 }
 #else

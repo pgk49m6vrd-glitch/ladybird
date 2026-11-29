@@ -14,6 +14,7 @@
 #include <AK/Assertions.h>
 #include <AK/Diagnostics.h>
 #include <AK/Error.h>
+#include <AK/Noncopyable.h>
 #include <AK/Platform.h>
 #include <AK/Vector.h>
 
@@ -119,6 +120,61 @@ inline ErrorOr<Vector<wchar_t>> to_wide_string(StringView utf8)
         MultiByteToWideChar(CP_UTF8, 0, utf8.characters_without_null_termination(), static_cast<int>(utf8.length()), result.data(), length);
     return result;
 }
+
+class WindowsHandle {
+    AK_MAKE_NONCOPYABLE(WindowsHandle);
+
+public:
+    constexpr WindowsHandle() = default;
+    constexpr explicit WindowsHandle(HANDLE handle)
+        : m_handle(is_valid_handle(handle) ? handle : nullptr)
+    {
+    }
+
+    WindowsHandle(WindowsHandle&& other)
+        : m_handle(other.release())
+    {
+    }
+
+    WindowsHandle& operator=(WindowsHandle&& other)
+    {
+        if (this != &other)
+            reset(other.release());
+        return *this;
+    }
+
+    ~WindowsHandle()
+    {
+        reset();
+    }
+
+    [[nodiscard]] static constexpr bool is_valid_handle(HANDLE handle)
+    {
+        return handle != nullptr && handle != INVALID_HANDLE_VALUE;
+    }
+
+    [[nodiscard]] constexpr bool is_valid() const { return is_valid_handle(m_handle); }
+    constexpr explicit operator bool() const { return is_valid(); }
+
+    [[nodiscard]] constexpr HANDLE get() const { return m_handle; }
+
+    [[nodiscard]] HANDLE release()
+    {
+        HANDLE handle = m_handle;
+        m_handle = nullptr;
+        return handle;
+    }
+
+    void reset(HANDLE new_handle = nullptr)
+    {
+        if (is_valid_handle(m_handle))
+            CloseHandle(m_handle);
+        m_handle = is_valid_handle(new_handle) ? new_handle : nullptr;
+    }
+
+private:
+    HANDLE m_handle { nullptr };
+};
 
 // Cached SYSTEM_INFO::dwAllocationGranularity — the required alignment for MapViewOfFile offsets.
 inline size_t system_allocation_granularity()

@@ -15,6 +15,7 @@
 #include <AK/HashMap.h>
 #include <AK/IntegralMath.h>
 #include <AK/LexicalPath.h>
+#include <AK/ProcessName.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
 #include <AK/ThreadID.h>
@@ -1267,28 +1268,61 @@ void vout(LogLevel log_level, StringView fmtstr, TypeErasedFormatParams& params,
 
 #endif
 
-// FIXME: Deduplicate with Core::Process:get_name()
-[[gnu::used]] static ByteString process_name_helper()
+ByteString current_process_name()
 {
 #if defined(AK_OS_SERENITY)
     char buffer[BUFSIZ] = {};
     int rc = get_process_name(buffer, BUFSIZ);
     if (rc != 0)
-        return ByteString {};
+        return {};
     return StringView { buffer, strlen(buffer) };
 #elif defined(AK_LIBC_GLIBC) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID))
-    return StringView { program_invocation_name, strlen(program_invocation_name) };
-#elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
+    if (program_invocation_name)
+        return StringView { program_invocation_name, strlen(program_invocation_name) };
+    return {};
+#elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || defined(AK_OS_ANDROID)
     auto const* progname = getprogname();
+    if (!progname)
+        return {};
     return StringView { progname, strlen(progname) };
-#elif defined AK_OS_WINDOWS
-    char path[MAX_PATH] = {};
-    auto length = GetModuleFileName(NULL, path, MAX_PATH);
-    return { path, length };
+#elif defined(AK_OS_SOLARIS)
+    auto const* execname = getexecname();
+    if (!execname)
+        return {};
+    return StringView { execname, strlen(execname) };
+#elif defined(AK_OS_WINDOWS)
+    Vector<wchar_t, MAX_PATH> path;
+    path.resize(MAX_PATH);
+    for (;;) {
+        DWORD length = GetModuleFileNameW(NULL, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0)
+            return {};
+        if (length < path.size()) {
+            int utf8_length = WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(length), nullptr, 0, nullptr, nullptr);
+            if (utf8_length <= 0)
+                return {};
+            Vector<char, MAX_PATH> utf8_path;
+            utf8_path.resize(utf8_length);
+            WideCharToMultiByte(CP_UTF8, 0, path.data(), static_cast<int>(length), utf8_path.data(), utf8_length, nullptr, nullptr);
+            return ByteString { utf8_path.data(), static_cast<size_t>(utf8_length) };
+        }
+        path.resize(path.size() * 2);
+    }
 #else
-    // FIXME: Implement process_name_helper() for other platforms.
-    return StringView {};
+    if (FILE* comm_file = fopen("/proc/self/comm", "r")) {
+        char buffer[256] = {};
+        auto* line = fgets(buffer, sizeof(buffer), comm_file);
+        fclose(comm_file);
+        if (line)
+            return StringView { line, strlen(line) }.trim_whitespace();
+    }
+    return {};
 #endif
+}
+
+[[gnu::used]] static ByteString process_name_helper()
+{
+    return current_process_name();
 }
 
 static StringView process_name_for_logging()

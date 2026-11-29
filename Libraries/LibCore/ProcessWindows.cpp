@@ -11,6 +11,8 @@
 #include <AK/Array.h>
 #include <AK/Assertions.h>
 #include <AK/ByteBuffer.h>
+#include <AK/CharacterTypes.h>
+#include <AK/QuickSort.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
 #include <AK/Utf16View.h>
@@ -48,9 +50,6 @@ static ErrorOr<HANDLE> duplicate_inheritable_handle(HANDLE handle)
 
 ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
 {
-    // FIXME: Pass a custom environment to CreateProcess.
-    VERIFY(!options.environment.has_value());
-
     // The child inherits only the handles listed for it, as posix_spawn's file actions give a child only the
     // descriptors they name, so a handle passed to one child never reaches another spawned meanwhile.
     Vector<HANDLE> inherited_handles;
@@ -124,6 +123,37 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
     builder.append('\0');
     ByteBuffer command_line = TRY(builder.to_byte_buffer());
 
+    ByteBuffer environment_block;
+    if (options.environment.has_value()) {
+        // Windows environment blocks consist of null-terminated "NAME=value" entries sorted case-insensitively
+        // by variable name and terminated by an additional null byte.
+        Vector<StringView> sorted_entries;
+        TRY(sorted_entries.try_ensure_capacity(options.environment->size()));
+        for (auto const& entry : *options.environment)
+            sorted_entries.unchecked_append(entry);
+        quick_sort(sorted_entries, [](StringView a, StringView b) {
+            auto a_name = a.substring_view(0, a.find('=').value_or(a.length()));
+            auto b_name = b.substring_view(0, b.find('=').value_or(b.length()));
+            auto min_length = min(a_name.length(), b_name.length());
+            for (size_t i = 0; i < min_length; ++i) {
+                auto ca = to_ascii_lowercase(a_name[i]);
+                auto cb = to_ascii_lowercase(b_name[i]);
+                if (ca != cb)
+                    return ca < cb;
+            }
+            return a_name.length() < b_name.length();
+        });
+        StringBuilder env_builder;
+        for (auto const& entry : sorted_entries) {
+            TRY(env_builder.try_append(entry));
+            TRY(env_builder.try_append('\0'));
+        }
+        if (sorted_entries.is_empty())
+            TRY(env_builder.try_append('\0'));
+        TRY(env_builder.try_append('\0'));
+        environment_block = TRY(env_builder.to_byte_buffer());
+    }
+
     STARTUPINFOEXA startup_info = {};
     startup_info.StartupInfo.cb = sizeof(startup_info);
     if (has_standard_handles) {
@@ -160,7 +190,7 @@ ErrorOr<Process> Process::spawn(ProcessSpawnOptions const& options)
         NULL, // primary thread security attributes
         !inherited_handles.is_empty(),
         EXTENDED_STARTUPINFO_PRESENT | (options.new_process_group ? CREATE_NEW_PROCESS_GROUP : 0),
-        NULL, // use parent's environment
+        options.environment.has_value() ? static_cast<LPVOID>(environment_block.data()) : NULL,
         NULL, // working directory
         &startup_info.StartupInfo,
         &process_info);

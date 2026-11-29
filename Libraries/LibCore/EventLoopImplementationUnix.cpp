@@ -335,11 +335,6 @@ try_select_again:
         // Handle file system notifiers by making them normal events.
         for (size_t i = 1; i < thread_data.poll_fds.size(); ++i) {
             auto& notifier = *thread_data.notifiers[i];
-
-#ifdef AK_OS_ANDROID
-            // FIXME: Make the check work under Android, perhaps use ALooper.
-            ThreadEventQueue::current().post_event(notifier, Core::Event::Type::NotifierActivation);
-#else
             auto revents = thread_data.poll_fds[i].revents;
 
             NotificationType type = NotificationType::None;
@@ -356,7 +351,6 @@ try_select_again:
 
             if (type != NotificationType::None)
                 ThreadEventQueue::current().post_event(&notifier, Core::Event::Type::NotifierActivation);
-#endif
         }
     }
 
@@ -369,7 +363,9 @@ class SignalHandlers : public RefCounted<SignalHandlers> {
     AK_MAKE_NONMOVABLE(SignalHandlers);
 
 public:
-    SignalHandlers(int signal_number, void (*handle_signal)(int));
+    using SignalHandler = void (*)(int);
+
+    SignalHandlers(int signal_number, SignalHandler handle_signal);
     ~SignalHandlers();
 
     void dispatch();
@@ -400,7 +396,7 @@ public:
     }
 
     int m_signal_number;
-    void (*m_original_handler)(int); // TODO: can't use sighandler_t?
+    SignalHandler m_original_handler;
     HashMap<int, Function<void(int)>> m_handlers;
     HashMap<int, Function<void(int)>> m_handlers_pending;
     bool m_calling_handlers { false };

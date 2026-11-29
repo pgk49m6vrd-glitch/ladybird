@@ -11,6 +11,7 @@
 #include <AK/Assertions.h>
 #include <AK/ByteString.h>
 #include <AK/Checked.h>
+#include <AK/ProcessName.h>
 #include <AK/ScopeGuard.h>
 #include <AK/String.h>
 #include <AK/Vector.h>
@@ -540,21 +541,10 @@ ErrorOr<void> Process::terminate_process(pid_t pid, TerminationMode mode)
 
 ErrorOr<String> Process::get_name()
 {
-#if defined(AK_OS_SERENITY)
-    char buffer[BUFSIZ];
-    int rc = get_process_name(buffer, BUFSIZ);
-    if (rc != 0)
-        return Error::from_syscall("get_process_name"sv, rc);
-    return String::from_utf8(StringView { buffer, strlen(buffer) });
-#elif defined(AK_LIBC_GLIBC) || (defined(AK_OS_LINUX) && !defined(AK_OS_ANDROID))
-    return String::from_utf8(StringView { program_invocation_name, strlen(program_invocation_name) });
-#elif defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU)
-    auto const* progname = getprogname();
-    return String::from_utf8(StringView { progname, strlen(progname) });
-#else
-    // FIXME: Implement Process::get_name() for other platforms.
-    return "???"_string;
-#endif
+    auto name = AK::current_process_name();
+    if (name.is_empty())
+        return "???"_string;
+    return String::from_byte_string(name);
 }
 
 ErrorOr<bool> Process::is_being_debugged()
@@ -613,7 +603,7 @@ ErrorOr<bool> Process::is_being_debugged()
         (void)System::munmap(waits, waits_len);
 
     return traced;
-#elif defined(AK_OS_MACOS) || defined(AK_OS_FREEBSD)
+#elif defined(AK_OS_MACOS) || defined(AK_OS_FREEBSD) || defined(AK_OS_DRAGONFLY)
     // https://developer.apple.com/library/archive/qa/qa1361/_index.html
     int mib[4] = {};
     struct kinfo_proc info = {};
@@ -634,9 +624,32 @@ ErrorOr<bool> Process::is_being_debugged()
     return ((info.kp_proc.p_flag & P_TRACED) != 0);
 #    elif defined(AK_OS_FREEBSD)
     return ((info.ki_flag & P_TRACED) != 0);
+#    elif defined(AK_OS_DRAGONFLY)
+    return ((info.kp_flags & P_TRACED) != 0);
 #    endif
+#elif defined(AK_OS_OPENBSD) || defined(AK_OS_NETBSD)
+#    if defined(AK_OS_OPENBSD)
+    using ProcInfo = struct kinfo_proc;
+    int mib[6] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid(), static_cast<int>(sizeof(ProcInfo)), 1 };
+#    else
+    using ProcInfo = struct kinfo_proc2;
+    int mib[6] = { CTL_KERN, KERN_PROC2, KERN_PROC_PID, getpid(), static_cast<int>(sizeof(ProcInfo)), 1 };
+#    endif
+    ProcInfo info = {};
+    size_t size = sizeof(info);
+    if (sysctl(mib, 6, &info, &size, NULL, 0) < 0)
+        return Error::from_syscall("sysctl"sv, errno);
+    return ((info.p_flag & P_TRACED) != 0);
+#elif defined(AK_OS_SOLARIS)
+    auto status_file = TRY(Core::File::open("/proc/self/status"sv, Core::File::OpenMode::Read));
+    // On Solaris/illumos, pstatus_t begins with int pr_flags where PR_STOPPED / PR_ISTOP / PR_PCOMPAT indicate tracing,
+    // and pr_lwp.pr_flags carries PR_TRACED; check if a tracer holds /proc/self/ctl by inspecting /proc/self/psinfo or status.
+    int pr_flags = 0;
+    TRY(status_file->read_until_filled({ reinterpret_cast<u8*>(&pr_flags), sizeof(pr_flags) }));
+    constexpr int pr_pcompat = 0x00008000;
+    constexpr int pr_klc = 0x00000100;
+    return (pr_flags & (pr_pcompat | pr_klc)) != 0;
 #else
-    // FIXME: Implement this for more platforms.
     return Error::from_string_literal("Platform does not support checking for debugger");
 #endif
 }

@@ -94,7 +94,10 @@ ErrorOr<void> update_process_statistics(ProcessStatistics& statistics)
     for (auto& process : statistics.processes) {
         auto proc_pid_stat_or_error = Core::File::open(MUST(String::formatted("/proc/{}/stat", process->pid)), Core::File::OpenMode::Read);
         if (proc_pid_stat_or_error.is_error()) {
-            // FIXME: Remove stale process from process list?
+            // The caller owns the process list and removes exited entries once it observes their exit;
+            // clear stale metrics in the meantime (matching ProcessStatisticsMach).
+            process->reset_cpu_time();
+            process->memory_usage_bytes = 0;
             continue;
         }
         auto proc_pid_stat = proc_pid_stat_or_error.release_value();
