@@ -310,15 +310,24 @@ impl Reference {
 
             // b. If IsPrivateReference(V) is true, then
             if self.is_private_reference() {
-                // FIXME: We need to be able to specify the receiver for this
-                // if we want to use it in error messages in future
-                // as things currently stand this does the "wrong thing" but
-                // the error is unobservable
-
-                let base_obj = self.base_value.to_object(vm)?;
-
-                // i. Return ? PrivateGet(baseObj, V.[[ReferencedName]]).
-                return base_obj.private_get(vm, self.private_name());
+                let receiver = self.get_this_value();
+                if self.base_value.is_object() {
+                    // i. Return ? PrivateGet(baseObj, V.[[ReferencedName]]).
+                    return self
+                        .base_value
+                        .as_object()
+                        .private_get_with_receiver(vm, self.private_name(), receiver);
+                }
+                if self.base_value.is_nullish() {
+                    self.base_value.to_object(vm)?;
+                    unreachable!("ToObject throws on nullish values");
+                }
+                // Freshly boxed primitive wrapper objects can never hold private elements.
+                return vm.throw_completion(
+                    ErrorKind::TypeError,
+                    ErrorType::PrivateFieldDoesNotExistOnObject,
+                    &[&self.private_name().description, &receiver],
+                );
             }
 
             // OPTIMIZATION: For various primitives we can avoid actually creating a new object for them.

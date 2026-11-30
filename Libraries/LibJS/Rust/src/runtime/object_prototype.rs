@@ -358,7 +358,6 @@ impl ObjectPrototype {
 
         // 5. If status is false, throw a TypeError exception.
         if !status {
-            // FIXME: Improve/contextualize error message
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectSetPrototypeOfReturnedFalse, &[]);
         }
 

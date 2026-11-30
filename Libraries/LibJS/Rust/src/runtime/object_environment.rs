@@ -18,7 +18,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::environment::{ENVIRONMENT_METHODS, Environment, EnvironmentMethods, InitializeBindingHint};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::object::ShouldThrowExceptions;
+use crate::runtime::object::{SetIfPresentResult, ShouldThrowExceptions};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 
@@ -206,12 +206,24 @@ impl ObjectEnvironment {
     ) -> ThrowCompletionOr<()> {
         let name_key = PropertyKey::from(name.clone());
 
-        // OPTIMIZATION: For non-with environments in non-strict mode, we don't need the separate HasProperty check since we only use that
-        //               information to throw errors in strict mode.
-        //               We can't do this for with environments, since it would be observable (e.g via a Proxy)
-        // FIXME: I think we could combine HasProperty and Set in strict mode if Set would return a bit more failure information.
-        if !self.with_environment && !strict {
-            return self.binding_object.set(vm, &name_key, value, ShouldThrowExceptions::No);
+        // OPTIMIZATION: For non-with environments, combine HasProperty and Set to avoid walking the prototype chain twice.
+        //               We can't do this for with environments, since HasProperty followed by Set is observable on Proxies.
+        if !self.with_environment {
+            if !strict {
+                return self.binding_object.set(vm, &name_key, value, ShouldThrowExceptions::No);
+            }
+            return match self.binding_object.set_if_present(vm, &name_key, value)? {
+                SetIfPresentResult::NotFound => {
+                    vm.throw_completion(ErrorKind::ReferenceError, ErrorType::UnknownIdentifier, &[name])
+                }
+                SetIfPresentResult::Succeeded => Ok(()),
+                SetIfPresentResult::FailedNonWritableOwnProperty => {
+                    vm.throw_completion(ErrorKind::TypeError, ErrorType::DescWriteNonWritable, &[name])
+                }
+                SetIfPresentResult::Failed => {
+                    vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectSetReturnedFalse, &[&name_key])
+                }
+            };
         }
 
         // 1. Let bindingObject be envRec.[[BindingObject]].
@@ -261,13 +273,16 @@ impl ObjectEnvironment {
     pub fn get_binding_value(&self, vm: &Vm, name: &Utf16FlyString, strict: bool) -> ThrowCompletionOr<Value> {
         let name_key = PropertyKey::from(name.clone());
 
-        // OPTIMIZATION: For non-with environments in non-strict mode, we don't need the separate HasProperty check
-        //               since Get will return undefined for missing properties anyway. So we take advantage of this
-        //               to avoid doing both HasProperty and Get.
-        //               We can't do this for with environments, since it would be observable (e.g via a Proxy)
-        // FIXME: We could combine HasProperty and Get in non-strict mode if Get would return a bit more failure information.
-        if !self.with_environment && !strict {
-            return self.binding_object.get(vm, &name_key);
+        // OPTIMIZATION: For non-with environments, avoid doing both HasProperty and Get separately.
+        //               We can't do this for with environments, since HasProperty followed by Get is observable on Proxies.
+        if !self.with_environment {
+            if !strict {
+                return self.binding_object.get(vm, &name_key);
+            }
+            return match self.binding_object.get_if_present(vm, &name_key)? {
+                Some(value) => Ok(value),
+                None => vm.throw_completion(ErrorKind::ReferenceError, ErrorType::UnknownIdentifier, &[name]),
+            };
         }
 
         // 1. Let bindingObject be envRec.[[BindingObject]].

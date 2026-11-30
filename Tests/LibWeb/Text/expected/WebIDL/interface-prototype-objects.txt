@@ -23,5 +23,5 @@ HTMLElement.prototype: same=true null=true changed=true
 Window.prototype: same=true null=false changed=false
 NodeList.prototype: same=true null=true changed=true
 DOMException.prototype: same=true null=true changed=true
-Object.setPrototypeOf(EventTarget.prototype, {}): TypeError: Object's [[SetPrototypeOf]] method returned false
-Window.prototype.__proto__ = {}: TypeError: Object's [[SetPrototypeOf]] method returned false
+Object.setPrototypeOf(EventTarget.prototype, {}): TypeError: Could not set prototype of object
+Window.prototype.__proto__ = {}: TypeError: Could not set prototype of object

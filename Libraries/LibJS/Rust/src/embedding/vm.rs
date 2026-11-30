@@ -300,10 +300,18 @@ pub unsafe extern "C" fn js_vm_is_waiting_on_shared_memory(vm: *mut JSVM) -> boo
 pub unsafe extern "C" fn js_vm_set_agent(vm: *mut JSVM, agent: *const JSAgent) {
     // SAFETY: The caller passes a live VM and a valid agent or null.
     let (vm, agent) = unsafe { (vm_from_abi(vm), agent.as_ref()) };
-    vm.set_agent(agent.map_or_else(AgentRecord::default, |agent| AgentRecord {
-        can_block: agent.can_block,
-        embedder_agent: Some(EmbedderAgent::of(agent)),
-    }));
+    let signifier = vm.agent().signifier;
+    vm.set_agent(agent.map_or_else(
+        || AgentRecord {
+            signifier,
+            ..AgentRecord::default()
+        },
+        |agent| AgentRecord {
+            signifier,
+            can_block: agent.can_block,
+            embedder_agent: Some(EmbedderAgent::of(agent)),
+        },
+    ));
 }
 
 /// The runtime's own HostEnqueuePromiseJob ( job, realm ), which an enqueue_promise_job hook can fall back to: queues

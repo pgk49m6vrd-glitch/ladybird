@@ -100,33 +100,44 @@ fn escape_for_string_literal(string: Utf16View<'_>) -> Vec<u16> {
     builder
 }
 
-/// The GC::RootHashTable<GC::Ref<JS::Object>> of the objects printed so far. The objects stay rooted while printing
-/// runs getters, so that no object allocated meanwhile can take the address of one that was printed.
+/// Tracks the active ancestor chain for circular-reference detection and bounds total visited objects so large DAGs
+/// cannot cause exponential output. Active objects stay rooted while printing runs getters.
 struct SeenObjects<'vm> {
-    objects: MarkedVec<'vm, Gc<Object>>,
-    addresses: HashSet<usize>,
+    active_objects: MarkedVec<'vm, Gc<Object>>,
+    active_addresses: HashSet<usize>,
+    visited_count: usize,
 }
+
+const MAX_VISITED_OBJECTS: usize = 512;
 
 impl<'vm> SeenObjects<'vm> {
     fn new(vm: &'vm Vm) -> Self {
         Self {
-            objects: MarkedVec::new(vm),
-            addresses: HashSet::new(),
+            active_objects: MarkedVec::new(vm),
+            active_addresses: HashSet::new(),
+            visited_count: 0,
         }
     }
 
-    fn contains(&self, object: Gc<Object>) -> bool {
-        self.addresses.contains(&object.as_ptr().addr())
+    fn is_active(&self, object: Gc<Object>) -> bool {
+        self.active_addresses.contains(&object.as_ptr().addr())
     }
 
-    fn set(&mut self, object: Gc<Object>) {
-        if self.addresses.insert(object.as_ptr().addr()) {
-            self.objects.push(object);
+    fn can_visit_more(&self) -> bool {
+        self.visited_count < MAX_VISITED_OBJECTS
+    }
+
+    fn enter(&mut self, object: Gc<Object>) {
+        if self.active_addresses.insert(object.as_ptr().addr()) {
+            self.active_objects.push(object);
         }
+        self.visited_count += 1;
     }
 
-    fn size(&self) -> usize {
-        self.addresses.len()
+    fn leave(&mut self, object: Gc<Object>) {
+        if self.active_addresses.remove(&object.as_ptr().addr()) {
+            let _ = self.active_objects.pop();
+        }
     }
 }
 
@@ -233,11 +244,15 @@ fn print_object(
     js_out_argument(print_context, object.class().class_name())?;
     js_out(print_context, "{")?;
     let mut first = true;
-    const MAX_NUMBER_OF_NEW_OBJECTS: usize = 20; // Arbitrary limit
-    let original_num_seen_objects = seen_objects.size();
+    const MAX_PRINTED_PROPERTIES: usize = 100;
+    let mut printed_properties: usize = 0;
 
     let vm = print_context.vm;
     let maybe_completion = object.enumerate_object_properties(vm, |property_key| -> Option<()> {
+        if printed_properties >= MAX_PRINTED_PROPERTIES || !seen_objects.can_visit_more() {
+            let _ = js_out(print_context, ", ...");
+            return Some(());
+        }
         // The V8 repl doesn't throw an exception on accessing properties, and instead just
         // prints 'undefined'. We may choose to replicate that behavior in
         // the future, but for now lets just catch the error
@@ -259,10 +274,7 @@ fn print_object(
             return Some(());
         };
         let error = print_value(print_context, value, seen_objects);
-        // FIXME: Come up with a better way to structure the data so that we don't care about this limit
-        if seen_objects.size() > original_num_seen_objects + MAX_NUMBER_OF_NEW_OBJECTS {
-            return Some(()); // Stop once we've seen a ton of objects, to prevent spamming the console.
-        }
+        printed_properties += 1;
         if error.is_err() {
             return Some(());
         }
@@ -949,13 +961,17 @@ fn print_typed_array(
     )?;
 
     js_out(print_context, "\n")?;
-    // FIXME: Find a better way to print typed arrays to the console.
-    // The current solution is limited to 100 lines, is hard to read, and hampers debugging.
+    const MAX_PRINTED_ELEMENTS: usize = 100;
+    const ELEMENTS_PER_ROW: usize = 16;
+    let elements_to_print = length.min(MAX_PRINTED_ELEMENTS);
     js_out(print_context, "[ ")?;
-    let mut printed_count: usize = 0;
-    for i in 0..length {
+    for i in 0..elements_to_print {
         if i > 0 {
-            js_out(print_context, ", ")?;
+            if i % ELEMENTS_PER_ROW == 0 {
+                js_out(print_context, ",\n  ")?;
+            } else {
+                js_out(print_context, ", ")?;
+            }
         }
         // NB: An embedder's stream can run JavaScript between two elements, which may have detached or shrunk the
         //     buffer since the length was read.
@@ -969,11 +985,12 @@ fn print_typed_array(
             typed_array_base.get_value_from_buffer(print_context.vm, byte_index, Order::Unordered),
             seen_objects,
         )?;
-        printed_count += 1;
-        if printed_count > 100 && i < length {
-            js_out(print_context, ", ...")?;
-            break;
-        }
+    }
+    if length > elements_to_print {
+        let remaining = length - elements_to_print;
+        let suffix = if remaining == 1 { "item" } else { "items" };
+        js_out(print_context, ", ... ")?;
+        js_out_argument(print_context, &format!("{remaining} more {suffix}"))?;
     }
     js_out(print_context, " ]")
 }
@@ -1049,6 +1066,133 @@ fn print_string_object(
     )
 }
 
+fn print_object_value(
+    print_context: &mut PrintContext<'_>,
+    object: Gc<Object>,
+    seen_objects: &mut SeenObjects<'_>,
+) -> io::Result<()> {
+    if object.is::<Array>() {
+        return print_array(print_context, object, seen_objects);
+    }
+    if object.is_function() {
+        return print_function(print_context, object);
+    }
+    if let Some(date) = object.downcast::<Date>() {
+        return print_date(print_context, date);
+    }
+    if is_error_object(object) {
+        return print_error(print_context, object, seen_objects);
+    }
+
+    let prototype_or_error = object.internal_get_prototype_of(print_context.vm);
+    if let Ok(Some(prototype)) = prototype_or_error
+        && is_error_prototype_of_its_realm(print_context.vm, prototype)
+    {
+        return print_error(print_context, object, seen_objects);
+    }
+
+    if let Some(regexp_object) = object.downcast::<RegExpObject>() {
+        return print_regexp_object(print_context, regexp_object);
+    }
+    if let Some(map) = object.downcast::<Map>() {
+        return print_map(print_context, map, seen_objects);
+    }
+    if let Some(set) = object.downcast::<Set>() {
+        return print_set(print_context, set, seen_objects);
+    }
+    if let Some(weak_map) = object.downcast::<WeakMap>() {
+        return print_weak_map(print_context, weak_map);
+    }
+    if let Some(weak_set) = object.downcast::<WeakSet>() {
+        return print_weak_set(print_context, weak_set);
+    }
+    if let Some(weak_ref) = object.downcast::<WeakRef>() {
+        return print_weak_ref(print_context, weak_ref, seen_objects);
+    }
+    if let Some(data_view) = object.downcast::<DataView>() {
+        return print_data_view(print_context, data_view, seen_objects);
+    }
+    if let Some(proxy_object) = object.downcast::<ProxyObject>() {
+        return print_proxy_object(print_context, proxy_object, seen_objects);
+    }
+    if let Some(promise) = object.downcast::<Promise>() {
+        return print_promise(print_context, promise, seen_objects);
+    }
+    if let Some(array_buffer) = object.downcast::<ArrayBuffer>() {
+        return print_array_buffer(print_context, array_buffer, seen_objects);
+    }
+    if object.is::<GeneratorObject>() {
+        return print_generator(print_context, object);
+    }
+    if object.is::<AsyncGenerator>() {
+        return print_async_generator(print_context, object);
+    }
+    if object.is_typed_array() {
+        return print_typed_array(print_context, object, seen_objects);
+    }
+    if let Some(boolean_object) = object.downcast::<BooleanObject>() {
+        return print_boolean_object(print_context, boolean_object, seen_objects);
+    }
+    if let Some(number_object) = object.downcast::<NumberObject>() {
+        return print_number_object(print_context, number_object, seen_objects);
+    }
+    if let Some(string_object) = object.downcast::<StringObject>() {
+        return print_string_object(print_context, string_object, seen_objects);
+    }
+    if let Some(display_names) = object.downcast::<DisplayNames>() {
+        return print_intl_display_names(print_context, display_names, seen_objects);
+    }
+    if let Some(locale) = object.downcast::<Locale>() {
+        return print_intl_locale(print_context, locale, seen_objects);
+    }
+    if let Some(list_format) = object.downcast::<ListFormat>() {
+        return print_intl_list_format(print_context, list_format, seen_objects);
+    }
+    // NB: A printer for Intl.NumberFormat comes with a later unit.
+    if let Some(date_time_format) = object.downcast::<DateTimeFormat>() {
+        return print_intl_date_time_format(print_context, date_time_format, seen_objects);
+    }
+    if let Some(relative_time_format) = object.downcast::<RelativeTimeFormat>() {
+        return print_intl_relative_time_format(print_context, relative_time_format, seen_objects);
+    }
+    // NB: A printer for Intl.PluralRules comes with a later unit.
+    if let Some(collator) = object.downcast::<Collator>() {
+        return print_intl_collator(print_context, collator, seen_objects);
+    }
+    if let Some(segmenter) = object.downcast::<Segmenter>() {
+        return print_intl_segmenter(print_context, segmenter, seen_objects);
+    }
+    if let Some(segments) = object.downcast::<Segments>() {
+        return print_intl_segments(print_context, segments, seen_objects);
+    }
+    // NB: A printer for Intl.DurationFormat comes with a later unit.
+    if let Some(duration) = object.downcast::<Duration>() {
+        return print_temporal_duration(print_context, duration);
+    }
+    if let Some(instant) = object.downcast::<Instant>() {
+        return print_temporal_instant(print_context, instant, seen_objects);
+    }
+    if let Some(plain_date) = object.downcast::<PlainDate>() {
+        return print_temporal_plain_date(print_context, plain_date, seen_objects);
+    }
+    if let Some(plain_date_time) = object.downcast::<PlainDateTime>() {
+        return print_temporal_plain_date_time(print_context, plain_date_time, seen_objects);
+    }
+    if let Some(plain_month_day) = object.downcast::<PlainMonthDay>() {
+        return print_temporal_plain_month_day(print_context, plain_month_day, seen_objects);
+    }
+    if let Some(plain_time) = object.downcast::<PlainTime>() {
+        return print_temporal_plain_time(print_context, plain_time);
+    }
+    if let Some(plain_year_month) = object.downcast::<PlainYearMonth>() {
+        return print_temporal_plain_year_month(print_context, plain_year_month, seen_objects);
+    }
+    if let Some(zoned_date_time) = object.downcast::<ZonedDateTime>() {
+        return print_temporal_zoned_date_time(print_context, zoned_date_time, seen_objects);
+    }
+    print_object(print_context, object, seen_objects)
+}
+
 fn print_value(
     print_context: &mut PrintContext<'_>,
     value: Value,
@@ -1060,139 +1204,21 @@ fn print_value(
     }
 
     if value.is_object() {
-        if seen_objects.contains(value.as_object()) {
-            // FIXME: Maybe we should only do this for circular references,
-            //        not for all reoccurring objects.
-            js_out(print_context, "<already printed Object ")?;
-            js_out_argument(print_context, &format!("{:#018x}", value.as_object().as_ptr().addr()))?;
+        let object = value.as_object();
+        if seen_objects.is_active(object) {
+            js_out(print_context, "<Circular Object ")?;
+            js_out_argument(print_context, &format!("{:#018x}", object.as_ptr().addr()))?;
             js_out(print_context, ">")?;
             return Ok(());
         }
-        seen_objects.set(value.as_object());
-    }
-
-    if value.is_object() {
-        let object = value.as_object();
-        if object.is::<Array>() {
-            return print_array(print_context, object, seen_objects);
+        if !seen_objects.can_visit_more() {
+            js_out(print_context, "[Object]")?;
+            return Ok(());
         }
-        if object.is_function() {
-            return print_function(print_context, object);
-        }
-        if let Some(date) = object.downcast::<Date>() {
-            return print_date(print_context, date);
-        }
-        if is_error_object(object) {
-            return print_error(print_context, object, seen_objects);
-        }
-
-        let prototype_or_error = object.internal_get_prototype_of(print_context.vm);
-        if let Ok(Some(prototype)) = prototype_or_error
-            && is_error_prototype_of_its_realm(print_context.vm, prototype)
-        {
-            return print_error(print_context, object, seen_objects);
-        }
-
-        if let Some(regexp_object) = object.downcast::<RegExpObject>() {
-            return print_regexp_object(print_context, regexp_object);
-        }
-        if let Some(map) = object.downcast::<Map>() {
-            return print_map(print_context, map, seen_objects);
-        }
-        if let Some(set) = object.downcast::<Set>() {
-            return print_set(print_context, set, seen_objects);
-        }
-        if let Some(weak_map) = object.downcast::<WeakMap>() {
-            return print_weak_map(print_context, weak_map);
-        }
-        if let Some(weak_set) = object.downcast::<WeakSet>() {
-            return print_weak_set(print_context, weak_set);
-        }
-        if let Some(weak_ref) = object.downcast::<WeakRef>() {
-            return print_weak_ref(print_context, weak_ref, seen_objects);
-        }
-        if let Some(data_view) = object.downcast::<DataView>() {
-            return print_data_view(print_context, data_view, seen_objects);
-        }
-        if let Some(proxy_object) = object.downcast::<ProxyObject>() {
-            return print_proxy_object(print_context, proxy_object, seen_objects);
-        }
-        if let Some(promise) = object.downcast::<Promise>() {
-            return print_promise(print_context, promise, seen_objects);
-        }
-        if let Some(array_buffer) = object.downcast::<ArrayBuffer>() {
-            return print_array_buffer(print_context, array_buffer, seen_objects);
-        }
-        if object.is::<GeneratorObject>() {
-            return print_generator(print_context, object);
-        }
-        if object.is::<AsyncGenerator>() {
-            return print_async_generator(print_context, object);
-        }
-        if object.is_typed_array() {
-            return print_typed_array(print_context, object, seen_objects);
-        }
-        if let Some(boolean_object) = object.downcast::<BooleanObject>() {
-            return print_boolean_object(print_context, boolean_object, seen_objects);
-        }
-        if let Some(number_object) = object.downcast::<NumberObject>() {
-            return print_number_object(print_context, number_object, seen_objects);
-        }
-        if let Some(string_object) = object.downcast::<StringObject>() {
-            return print_string_object(print_context, string_object, seen_objects);
-        }
-        if let Some(display_names) = object.downcast::<DisplayNames>() {
-            return print_intl_display_names(print_context, display_names, seen_objects);
-        }
-        if let Some(locale) = object.downcast::<Locale>() {
-            return print_intl_locale(print_context, locale, seen_objects);
-        }
-        if let Some(list_format) = object.downcast::<ListFormat>() {
-            return print_intl_list_format(print_context, list_format, seen_objects);
-        }
-        // NB: A printer for Intl.NumberFormat comes with a later unit.
-        if let Some(date_time_format) = object.downcast::<DateTimeFormat>() {
-            return print_intl_date_time_format(print_context, date_time_format, seen_objects);
-        }
-        if let Some(relative_time_format) = object.downcast::<RelativeTimeFormat>() {
-            return print_intl_relative_time_format(print_context, relative_time_format, seen_objects);
-        }
-        // NB: A printer for Intl.PluralRules comes with a later unit.
-        if let Some(collator) = object.downcast::<Collator>() {
-            return print_intl_collator(print_context, collator, seen_objects);
-        }
-        if let Some(segmenter) = object.downcast::<Segmenter>() {
-            return print_intl_segmenter(print_context, segmenter, seen_objects);
-        }
-        if let Some(segments) = object.downcast::<Segments>() {
-            return print_intl_segments(print_context, segments, seen_objects);
-        }
-        // NB: A printer for Intl.DurationFormat comes with a later unit.
-        if let Some(duration) = object.downcast::<Duration>() {
-            return print_temporal_duration(print_context, duration);
-        }
-        if let Some(instant) = object.downcast::<Instant>() {
-            return print_temporal_instant(print_context, instant, seen_objects);
-        }
-        if let Some(plain_date) = object.downcast::<PlainDate>() {
-            return print_temporal_plain_date(print_context, plain_date, seen_objects);
-        }
-        if let Some(plain_date_time) = object.downcast::<PlainDateTime>() {
-            return print_temporal_plain_date_time(print_context, plain_date_time, seen_objects);
-        }
-        if let Some(plain_month_day) = object.downcast::<PlainMonthDay>() {
-            return print_temporal_plain_month_day(print_context, plain_month_day, seen_objects);
-        }
-        if let Some(plain_time) = object.downcast::<PlainTime>() {
-            return print_temporal_plain_time(print_context, plain_time);
-        }
-        if let Some(plain_year_month) = object.downcast::<PlainYearMonth>() {
-            return print_temporal_plain_year_month(print_context, plain_year_month, seen_objects);
-        }
-        if let Some(zoned_date_time) = object.downcast::<ZonedDateTime>() {
-            return print_temporal_zoned_date_time(print_context, zoned_date_time, seen_objects);
-        }
-        return print_object(print_context, object, seen_objects);
+        seen_objects.enter(object);
+        let result = print_object_value(print_context, object, seen_objects);
+        seen_objects.leave(object);
+        return result;
     }
 
     if value.is_string() {

@@ -73,7 +73,7 @@ describe("[[SetPrototypeOf]] invariants", () => {
 
         expect(() => {
             Object.setPrototypeOf(p, {});
-        }).toThrowWithMessage(TypeError, "Object's [[SetPrototypeOf]] method returned false");
+        }).toThrowWithMessage(TypeError, "Could not set prototype of object");
     });
 
     test("the argument must match the target's prototype if the target is non-extensible", () => {

@@ -42,7 +42,7 @@ test("a strict store to a global accessor whose setter was removed throws", () =
     assign();
     assign();
     defineAccessor("accessorForStrictAssignment", undefined);
-    expect(assign).toThrowWithMessage(TypeError, "Object's [[Set]] method returned false");
+    expect(assign).toThrowWithMessage(TypeError, "Cannot set property 'accessorForStrictAssignment' of object");
     delete globalThis.accessorForStrictAssignment;
 });
 

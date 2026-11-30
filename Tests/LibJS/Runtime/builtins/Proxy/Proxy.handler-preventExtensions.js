@@ -35,7 +35,7 @@ describe("[[PreventExtensions]] invariants", () => {
 
         expect(() => {
             Object.preventExtensions(p);
-        }).toThrowWithMessage(TypeError, "Object's [[PreventExtensions]] method returned false");
+        }).toThrowWithMessage(TypeError, "Could not prevent extensions on object");
     });
 
     test("cannot return true if the target is extensible", () => {

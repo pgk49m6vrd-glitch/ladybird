@@ -435,7 +435,7 @@ impl Console {
 
             // 1. Let converted be a DOM tree representation of item if possible; otherwise let converted be item with
             //    optimally useful formatting applied.
-            // FIXME: "Optimally-useful formatting"
+            // NOTE: DOM tree / optimally useful formatting is performed by ConsoleClient::printer() for LogLevel::DirXML.
 
             // 2. Append converted to finalList.
             final_list.push(item);
@@ -1183,17 +1183,20 @@ impl ConsoleClient {
         }
         // 4. If specifier is %o, optionally let converted be current with optimally useful formatting applied.
         else if specifier == b'o' {
-            // FIXME: "Optimally-useful formatting"
-            converted = Some(current);
+            converted = Some(Value::from_string(PrimitiveString::create(
+                vm,
+                format_value_with_print(vm, current, true),
+            )));
         }
         // 5. If specifier is %O, optionally let converted be current with generic JavaScript object formatting applied.
         else if specifier == b'O' {
-            // TODO: "generic JavaScript object formatting"
-            converted = Some(current);
+            converted = Some(Value::from_string(PrimitiveString::create(
+                vm,
+                format_value_with_print(vm, current, false),
+            )));
         }
-        // 6. TODO: process %c
+        // 6. Process %c: treat the argument as CSS styling for the log message.
         else {
-            // NOTE: This has no spec yet. `%c` specifiers treat the argument as CSS styling for the log message.
             // NB: A Symbol has no string conversion, so it adds no styling, as in other engines.
             if !current.is_symbol() {
                 let css_style = current.to_utf16_string(vm)?;
@@ -1267,6 +1270,30 @@ impl ConsoleClient {
             |code_units| Utf16String::from_utf16(&code_units),
         ))
     }
+}
+
+fn format_value_with_print(vm: &Vm, value: Value, compact: bool) -> Utf16String {
+    let mut builder: Vec<u8> = Vec::new();
+    let mut context = PrintContext {
+        vm,
+        stream: &mut builder,
+        strip_ansi: true,
+        raw_strings: false,
+        compact,
+    };
+    print(value, &mut context).expect("printing into a buffer succeeds");
+    if builder.len() > 8192 {
+        let mut end = 8192;
+        while builder[end] & 0xc0 == 0x80 {
+            end -= 1;
+        }
+        builder.truncate(end);
+        builder.extend_from_slice(b" ...");
+    }
+    utf16_from_wtf8(&builder).map_or_else(
+        || Utf16String::from_utf8(&String::from_utf8_lossy(&builder)),
+        |code_units| Utf16String::from_utf16(&code_units),
+    )
 }
 
 fn copy_of<'vm>(vm: &'vm Vm, values: &MarkedVec<'_, Value>) -> MarkedVec<'vm, Value> {

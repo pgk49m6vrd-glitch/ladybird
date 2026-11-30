@@ -129,20 +129,20 @@
     M(NumberIsNaN, "{} must not be NaN")                                                                                            \
     M(NumberIsNaNOrInfinity, "Number must not be NaN or Infinity")                                                                  \
     M(NumberIsNegative, "{} must not be negative")                                                                                  \
-    M(ObjectDefineOwnPropertyReturnedFalse, "Object's [[DefineOwnProperty]] method returned false")                                 \
-    M(ObjectDeleteReturnedFalse, "Object's [[Delete]] method returned false")                                                       \
+    M(ObjectDefineOwnPropertyReturnedFalse, "Cannot define property '{}' on object")                                                \
+    M(ObjectDeleteReturnedFalse, "Cannot delete property '{}' of object")                                                           \
     M(ObjectFreezeFailed, "Could not freeze object")                                                                                \
-    M(ObjectPreventExtensionsReturnedFalse, "Object's [[PreventExtensions]] method returned false")                                 \
+    M(ObjectPreventExtensionsReturnedFalse, "Could not prevent extensions on object")                                               \
     M(ObjectPrototypeWrongType, "Prototype must be an object or null")                                                              \
     M(ObjectSealFailed, "Could not seal object")                                                                                    \
-    M(ObjectSetPrototypeOfReturnedFalse, "Object's [[SetPrototypeOf]] method returned false")                                       \
-    M(ObjectSetReturnedFalse, "Object's [[Set]] method returned false")                                                             \
+    M(ObjectSetPrototypeOfReturnedFalse, "Could not set prototype of object")                                                       \
+    M(ObjectSetReturnedFalse, "Cannot set property '{}' of object")                                                                 \
     M(OptionIsNotValidValue, "{} is not a valid value for option {}")                                                               \
     M(OutOfMemory, "Out of memory")                                                                                                 \
     M(OverloadResolutionFailed, "Overload resolution failed")                                                                       \
     M(PrivateFieldAlreadyDeclared, "Private field '{}' has already been declared")                                                  \
     M(PrivateFieldNotDeclared, "Reference to undeclared private field or method '{}'")                                              \
-    M(PrivateFieldDoesNotExistOnObject, "Private field '{}' does not exist on object")                                              \
+    M(PrivateFieldDoesNotExistOnObject, "Private field '{}' does not exist on object {}")                                           \
     M(PrivateFieldGetAccessorWithoutGetter, "Cannot get private field '{}' as accessor without getter")                             \
     M(PrivateFieldSetAccessorWithoutSetter, "Cannot set private field '{}' as accessor without setter")                             \
     M(PrivateFieldSetMethod, "Cannot set private method '{}'")                                                                      \

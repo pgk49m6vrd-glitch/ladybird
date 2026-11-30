@@ -1074,7 +1074,13 @@ pub fn set_global(vm: &Vm, pc: u32, instruction: &op::SetGlobal, values: &mut op
                     &[&identifier],
                 );
             }
-            return throw_error(vm, pc, ErrorKind::TypeError, ErrorType::ObjectSetReturnedFalse, &[]);
+            return throw_error(
+                vm,
+                pc,
+                ErrorKind::TypeError,
+                ErrorType::ObjectSetReturnedFalse,
+                &[&identifier],
+            );
         }
         if cacheable_metadata.r#type == CacheableSetPropertyMetadataType::ChangeOwnProperty
             && ShapeKey::of(binding_object.shape()) == shape_key

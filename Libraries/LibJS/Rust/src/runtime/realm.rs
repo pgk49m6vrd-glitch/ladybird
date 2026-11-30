@@ -22,6 +22,7 @@ use crate::layout::execution_context::{ExecutionContext, ScriptOrModule};
 use crate::layout::function_object::FunctionObject;
 use crate::layout::object::Object;
 pub use crate::layout::realm::Realm;
+use crate::runtime::agent::{AgentSignifier, agent_signifier};
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::global_object::{GlobalObject, set_default_global_bindings};
 use crate::runtime::intrinsics::Intrinsics;
@@ -32,6 +33,8 @@ use crate::runtime::shape::Shape;
 /// The parts of a realm the interpreter does not read.
 #[derive(Default)]
 pub struct RealmStorage {
+    /// [[AgentSignifier]] (9.3 Realms).
+    agent_signifier: Cell<AgentSignifier>,
     /// The cell that an embedder written in Rust keeps its data of the realm in, next to [[HostDefined]], which an
     /// embedder written in C++ sets.
     embedder_data: ForeignCellSlot,
@@ -195,13 +198,16 @@ impl Realm {
         // 2. Perform CreateIntrinsics(realm).
         Intrinsics::create(vm, realm);
 
-        // FIXME: 3. Set realm.[[AgentSignifier]] to AgentSignifier().
+        // 3. Set realm.[[AgentSignifier]] to AgentSignifier().
+        realm.storage.agent_signifier.set(agent_signifier(vm));
 
         // NOTE: Done on step 1.
         // 4. Set realm.[[GlobalObject]] to undefined.
         // 5. Set realm.[[GlobalEnv]] to undefined.
 
-        // FIXME: 6. Set realm.[[TemplateMap]] to a new empty List.
+        // 6. Set realm.[[TemplateMap]] to a new empty List.
+        // NOTE: Template objects are stored per parse node in Executable / SharedFunctionInstanceData::FlushedCode
+        //       TemplateObjectCache cells so unreachable eval sites can be garbage-collected without leaking.
 
         // 7. Let newContext be a new execution context.
         // NOTE: The caller passes it in.
@@ -300,6 +306,11 @@ impl Realm {
         self.global_environment.set(Some(environment));
         self.global_declarative_environment
             .set(Some(environment.declarative_record()));
+    }
+
+    /// [[AgentSignifier]]
+    pub fn agent_signifier(&self) -> AgentSignifier {
+        self.storage.agent_signifier.get()
     }
 
     /// [[HostDefined]]

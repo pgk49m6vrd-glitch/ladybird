@@ -154,6 +154,14 @@ pub enum ShouldThrowExceptions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetIfPresentResult {
+    NotFound,
+    Succeeded,
+    FailedNonWritableOwnProperty,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MayInterfereWithIndexedPropertyAccess {
     No,
     Yes,
@@ -920,8 +928,7 @@ impl Object {
 
         // 2. If success is false and Throw is true, throw a TypeError exception.
         if !success && throw_exceptions == ShouldThrowExceptions::Yes {
-            // FIXME: Improve/contextualize error message
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectSetReturnedFalse, &[]);
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectSetReturnedFalse, &[property_key]);
         }
 
         // 3. Return unused.
@@ -1002,11 +1009,10 @@ impl Object {
 
         // 2. If success is false, throw a TypeError exception.
         if !success {
-            // FIXME: Improve/contextualize error message
             return vm.throw_completion(
                 ErrorKind::TypeError,
                 ErrorType::ObjectDefineOwnPropertyReturnedFalse,
-                &[],
+                &[property_key],
             );
         }
 
@@ -1048,11 +1054,10 @@ impl Object {
 
         // 2. If success is false, throw a TypeError exception.
         if !success {
-            // FIXME: Improve/contextualize error message
             return vm.throw_completion(
                 ErrorKind::TypeError,
                 ErrorType::ObjectDefineOwnPropertyReturnedFalse,
-                &[],
+                &[property_key],
             );
         }
 
@@ -1067,8 +1072,7 @@ impl Object {
 
         // 2. If success is false, throw a TypeError exception.
         if !success {
-            // FIXME: Improve/contextualize error message
-            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectDeleteReturnedFalse, &[]);
+            return vm.throw_completion(ErrorKind::TypeError, ErrorType::ObjectDeleteReturnedFalse, &[property_key]);
         }
 
         // 3. Return unused.
@@ -1836,6 +1840,10 @@ impl Object {
 
     // 7.3.31 PrivateGet ( O, P ), https://tc39.es/ecma262/#sec-privateget
     pub fn private_get(&self, vm: &Vm, name: &PrivateName) -> ThrowCompletionOr<Value> {
+        self.private_get_with_receiver(vm, name, Value::from_object(self.as_gc()))
+    }
+
+    pub fn private_get_with_receiver(&self, vm: &Vm, name: &PrivateName, receiver: Value) -> ThrowCompletionOr<Value> {
         // 1. Let entry be PrivateElementFind(O, P).
         let entry = self.private_element_find(name);
 
@@ -1844,7 +1852,7 @@ impl Object {
             return vm.throw_completion(
                 ErrorKind::TypeError,
                 ErrorType::PrivateFieldDoesNotExistOnObject,
-                &[&name.description],
+                &[&name.description, &receiver],
             );
         };
 
@@ -1869,7 +1877,7 @@ impl Object {
         };
 
         // 7. Return ? Call(getter, O).
-        call_function_object(vm, getter, Value::from_object(self.as_gc()), &[])
+        call_function_object(vm, getter, receiver, &[])
     }
 
     // 7.3.32 PrivateSet ( O, P, value ), https://tc39.es/ecma262/#sec-privateset
@@ -1879,10 +1887,11 @@ impl Object {
 
         // 2. If entry is empty, throw a TypeError exception.
         let Some(entry) = entry else {
+            let receiver = Value::from_object(self.as_gc());
             return vm.throw_completion(
                 ErrorKind::TypeError,
                 ErrorType::PrivateFieldDoesNotExistOnObject,
-                &[&name.description],
+                &[&name.description, &receiver],
             );
         };
 
@@ -2619,6 +2628,100 @@ impl Object {
         }
 
         create_data_property_for_set(vm, self, property_key, value, cacheable_metadata)
+    }
+
+    fn has_ordinary_has_and_get(&self) -> bool {
+        core::ptr::fn_addr_eq(
+            self.methods().internal_has_property,
+            Object::ordinary_has_property as fn(&Object, &Vm, &PropertyKey) -> ThrowCompletionOr<bool>,
+        ) && core::ptr::fn_addr_eq(self.methods().internal_get, Object::ordinary_get as InternalGet)
+    }
+
+    fn has_ordinary_has_and_set(&self) -> bool {
+        core::ptr::fn_addr_eq(
+            self.methods().internal_has_property,
+            Object::ordinary_has_property as fn(&Object, &Vm, &PropertyKey) -> ThrowCompletionOr<bool>,
+        ) && core::ptr::fn_addr_eq(self.methods().internal_set, Object::ordinary_set as InternalSet)
+    }
+
+    /// Combines `HasProperty(self, P)` and `Get(self, P)` into a single prototype-chain walk when every visited object
+    /// uses ordinary `[[HasProperty]]` and `[[Get]]`, falling back to the separate internal methods on any exotic object.
+    pub fn get_if_present(&self, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<Option<Value>> {
+        let receiver = Value::from_object(self.as_gc());
+        let mut current = Some(self.as_gc());
+        let mut phase = PropertyLookupPhase::OwnProperty;
+        while let Some(object) = current {
+            if !object.has_ordinary_has_and_get() {
+                if !object.internal_has_property(vm, property_key)? {
+                    return Ok(None);
+                }
+                return Ok(Some(object.internal_get(vm, property_key, receiver, None, phase)?));
+            }
+            if let Some(descriptor) = object.internal_get_own_property(vm, property_key)? {
+                if descriptor.is_data_descriptor() {
+                    return Ok(Some(descriptor.value.unwrap_or(Value::UNDEFINED)));
+                }
+                if let Some(getter) = descriptor.get.flatten() {
+                    return Ok(Some(call_function_object(vm, getter, receiver, &[])?));
+                }
+                return Ok(Some(Value::UNDEFINED));
+            }
+            current = object.internal_get_prototype_of(vm)?;
+            phase = PropertyLookupPhase::PrototypeChain;
+        }
+        Ok(None)
+    }
+
+    /// Combines `HasProperty(self, P)` and `Set(self, P, V, true)` into a single prototype-chain walk when every visited
+    /// object uses ordinary `[[HasProperty]]` and `[[Set]]`, falling back to the separate internal methods on any exotic
+    /// object.
+    pub fn set_if_present(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        value: Value,
+    ) -> ThrowCompletionOr<SetIfPresentResult> {
+        let receiver = Value::from_object(self.as_gc());
+        let mut current = Some(self.as_gc());
+        let mut phase = PropertyLookupPhase::OwnProperty;
+        while let Some(object) = current {
+            if !object.has_ordinary_has_and_set() {
+                if !object.internal_has_property(vm, property_key)? {
+                    return Ok(SetIfPresentResult::NotFound);
+                }
+                let succeeded = object.internal_set(vm, property_key, value, receiver, None, phase)?;
+                return Ok(if succeeded {
+                    SetIfPresentResult::Succeeded
+                } else {
+                    SetIfPresentResult::Failed
+                });
+            }
+            if let Some(descriptor) = object.internal_get_own_property(vm, property_key)? {
+                if phase == PropertyLookupPhase::OwnProperty
+                    && descriptor.is_data_descriptor()
+                    && !descriptor.writable.unwrap_or(true)
+                {
+                    return Ok(SetIfPresentResult::FailedNonWritableOwnProperty);
+                }
+                let succeeded = object.ordinary_set_with_own_descriptor(
+                    vm,
+                    property_key,
+                    value,
+                    receiver,
+                    Some(descriptor),
+                    None,
+                    phase,
+                )?;
+                return Ok(if succeeded {
+                    SetIfPresentResult::Succeeded
+                } else {
+                    SetIfPresentResult::Failed
+                });
+            }
+            current = object.internal_get_prototype_of(vm)?;
+            phase = PropertyLookupPhase::PrototypeChain;
+        }
+        Ok(SetIfPresentResult::NotFound)
     }
 
     // 10.1.9.2 OrdinarySetWithOwnDescriptor ( O, P, V, Receiver, ownDesc ), https://tc39.es/ecma262/#sec-ordinarysetwithowndescriptor
