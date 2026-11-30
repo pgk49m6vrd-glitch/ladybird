@@ -6,7 +6,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use super::mime_type::MimeType;
+use std::io::Read;
+
+use super::mime_type::{Essence, MimeType};
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,19 +405,47 @@ fn matches_webm_signature(sequence: &[u8]) -> bool {
     false
 }
 
+// https://mimesniff.spec.whatwg.org/#mp3-rates-table
+const MP3_BITRATES: [usize; 15] = [
+    0, 32_000, 40_000, 48_000, 56_000, 64_000, 80_000, 96_000, 112_000, 128_000, 160_000, 192_000, 224_000, 256_000,
+    320_000,
+];
+
+// https://mimesniff.spec.whatwg.org/#mp2.5-rates
+const MP2_5_BITRATES: [usize; 15] = [
+    0, 8_000, 16_000, 24_000, 32_000, 40_000, 48_000, 56_000, 64_000, 80_000, 96_000, 112_000, 128_000, 144_000,
+    160_000,
+];
+
+// https://mimesniff.spec.whatwg.org/#sample-rate-table
+const MP3_SAMPLE_RATES: [usize; 3] = [44_100, 48_000, 32_000];
+
+struct ParsedMp3Frame {
+    version: u8,
+    bitrate: usize,
+    freq: usize,
+    pad: usize,
+}
+
 // https://mimesniff.spec.whatwg.org/#match-an-mp3-header
 fn match_mp3_header(sequence: &[u8], s: usize) -> bool {
     // To match an mp3 header, using a byte sequence sequence of length length at offset s execute these steps:
     let length = sequence.len();
 
     // 1. If length is less than 4, return false.
-    if length - s < 4 {
+    if s > length || length - s < 4 {
         return false;
     }
 
     // 2. If sequence[s] is not equal to 0xff and sequence[s + 1] & 0xe0 is not equal to 0xe0, return false.
     // NB: The spec is wrong here, this should be or.
     if sequence[s] != 0xff || sequence[s + 1] & 0xe0 != 0xe0 {
+        return false;
+    }
+
+    // NB: Version 0b01 is reserved in MPEG audio frame headers (ISO/IEC 11172-3).
+    let version = (sequence[s + 1] & 0x18) >> 3;
+    if version == 1 {
         return false;
     }
 
@@ -443,40 +473,115 @@ fn match_mp3_header(sequence: &[u8], s: usize) -> bool {
         return false;
     }
 
-    // FIXME: 9. Let freq be the value given by sample-rate in the table sample-rate.
+    // 9. Let freq be the value given by sample-rate in the table sample-rate.
+    let _freq = MP3_SAMPLE_RATES[usize::from(sample_rate)];
 
-    // FIXME: 10. Let final-layer be the result of 4 - (sequence[s + 1]).
+    // 10. Let final-layer be the result of 4 - ((sequence[s + 1] & 0x06) >> 1).
+    let final_layer = 4 - layer;
 
-    // FIXME: 11. If final-layer & 0x06 >> 1 is not 3, return false.
+    // 11. If final-layer is not 3, return false.
+    if final_layer != 3 {
+        return false;
+    }
 
     // 12. Return true.
     true
 }
 
+// https://mimesniff.spec.whatwg.org/#parse-an-mp3-frame
+fn parse_mp3_frame(sequence: &[u8], s: usize) -> ParsedMp3Frame {
+    // 1. Let version be (sequence[s + 1] & 0x18) >> 3.
+    let version = (sequence[s + 1] & 0x18) >> 3;
+
+    // 2. Let bitrate-index be (sequence[s + 2] & 0xf0) >> 4.
+    let bitrate_index = usize::from((sequence[s + 2] & 0xf0) >> 4);
+
+    // 3-4. Look up bitrate in mp3-rates (MPEG-1, version == 3) or mp2.5-rates (MPEG-2 / MPEG-2.5, version == 2 or 0).
+    // NB: The spec prose has an inverted `version & 0x01` test (https://github.com/whatwg/mimesniff/issues/70);
+    //     in ISO/IEC 11172-3 / 13818-3, version 3 (0b11) is MPEG-1 (mp3-rates) and versions 2 (0b10) and 0 (0b00)
+    //     are MPEG-2 / MPEG-2.5 (mp2.5-rates).
+    let bitrate = if version == 3 {
+        MP3_BITRATES[bitrate_index]
+    } else {
+        MP2_5_BITRATES[bitrate_index]
+    };
+
+    // 5. Let samplerate-index be (sequence[s + 2] & 0x0c) >> 2.
+    let samplerate_index = usize::from((sequence[s + 2] & 0x0c) >> 2);
+
+    // 6. Let samplerate be the value given by samplerate-index in the sample-rate table.
+    let mut freq = MP3_SAMPLE_RATES[samplerate_index];
+
+    // 7. If version is 2, let samplerate be the result of samplerate / 2.
+    // 8. If version is 0, let samplerate be the result of samplerate / 4.
+    if version == 2 {
+        freq /= 2;
+    } else if version == 0 {
+        freq /= 4;
+    }
+
+    // 9. Let pad be (sequence[s + 2] & 0x02) >> 1.
+    let pad = usize::from((sequence[s + 2] & 0x02) >> 1);
+
+    ParsedMp3Frame {
+        version,
+        bitrate,
+        freq,
+        pad,
+    }
+}
+
+// https://mimesniff.spec.whatwg.org/#compute-an-mp3-frame-size
+fn compute_mp3_frame_size(frame: ParsedMp3Frame) -> usize {
+    // 1. MPEG-1 Layer III (version == 3) has 1152 samples/frame (scale = 144);
+    //    MPEG-2 / MPEG-2.5 Layer III (version == 2 or 0) has 576 samples/frame (scale = 72).
+    // NB: Corrects the spec typo `If version is 1, let scale be 72` (https://github.com/whatwg/mimesniff/issues/70).
+    let scale = if frame.version == 3 { 144 } else { 72 };
+
+    // 2. Let size be bitrate * scale / freq.
+    let mut size = (frame.bitrate * scale) / frame.freq;
+
+    // 3. If pad is not zero, increment size by 1.
+    if frame.pad != 0 {
+        size += 1;
+    }
+
+    // 4. Return size.
+    size
+}
+
 // https://mimesniff.spec.whatwg.org/#matches-the-signature-for-mp3-without-id3
-// FIXME: Instead of implementing full spec, only matches single-frame mp3 header due to the issues stated at (https://github.com/whatwg/mimesniff/issues/70)
 fn matches_mp3_no_id3_signature(sequence: &[u8]) -> bool {
     // 1. Let sequence be the byte sequence to be matched, where sequence[s] is byte s in sequence and sequence[0] is the first byte in sequence.
 
-    // FIXME: 2. Let length be the number of bytes in sequence.
+    // 2. Let length be the number of bytes in sequence.
+    let length = sequence.len();
 
-    // FIXME: 3. Initialize s to 0.
+    // 3. Initialize s to 0.
+    let mut s = 0;
 
     // 4. If the result of the operation match mp3 header is false, return false.
-    if !match_mp3_header(sequence, 0) {
+    if !match_mp3_header(sequence, s) {
         return false;
     }
 
-    // FIXME: 5. Parse an mp3 frame on sequence at offset s
+    // 5. Parse an mp3 frame on sequence at offset s.
+    let frame = parse_mp3_frame(sequence, s);
 
-    // FIXME: 6. Let skipped-bytes the return value of the execution of mp3 framesize computation
+    // 6. Let skipped-bytes be the return value of the execution of mp3 framesize computation.
+    let skipped_bytes = compute_mp3_frame_size(frame);
 
-    // FIXME: 7. If skipped-bytes is less than 4, or skipped-bytes is greater than s - length, return false.
+    // 7. If skipped-bytes is less than 4, or skipped-bytes is greater than length - s, return false.
+    // NB: The spec writes `s - length`, which is an inverted subtraction (https://github.com/whatwg/mimesniff/issues/70).
+    if skipped_bytes < 4 || skipped_bytes > length - s {
+        return false;
+    }
 
-    // FIXME: 8. Increment s by skipped-bytes.
+    // 8. Increment s by skipped-bytes.
+    s += skipped_bytes;
 
-    // FIXME: 9. If the result of the operation match mp3 header operation is false, return false, else, return true.
-    true
+    // 9. If the result of the operation match mp3 header operation is false, return false, else, return true.
+    match_mp3_header(sequence, s)
 }
 
 // https://mimesniff.spec.whatwg.org/#matching-an-audio-or-video-type-pattern
@@ -635,19 +740,96 @@ pub fn sniff(
     resource.computed_mime_type
 }
 
+/// Maximum number of leading bytes inspected by the MIME sniffing algorithms.
+pub const MAX_SNIFF_SIZE: usize = 1445;
+
+/// Reads up to [`MAX_SNIFF_SIZE`] bytes from `reader` and returns the computed MIME type.
+pub fn sniff_stream<R: Read>(
+    reader: &mut R,
+    sniffing_context: SniffingContext,
+    scheme: &str,
+    supplied_type: Option<MimeType>,
+    no_sniff: bool,
+) -> std::io::Result<MimeType> {
+    let header = read_the_resource_header_from_stream(reader)?;
+    Ok(sniff(&header, sniffing_context, scheme, supplied_type, no_sniff))
+}
+
 // https://mimesniff.spec.whatwg.org/#read-the-resource-header
-fn read_the_resource_header(data: &[u8]) -> &[u8] {
+pub fn read_the_resource_header_from_stream<R: Read>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     // 1. Let buffer be a byte sequence.
+    let mut buffer = Vec::new();
+
     // 2. Read bytes of the resource into buffer until one of the following conditions is met:
     //      - the end of the resource is reached.
     //      - the number of bytes in buffer is greater than or equal to 1445.
     //      - a reasonable amount of time has elapsed, as determined by the user agent.
-    // FIXME: The spec expects us to be reading from a stream. Reimplement this spec step once
-    //        we have greater support for streaming in areas that calls on this API.
-    const MAX_SNIFF_SIZE: usize = 1445;
+    let mut chunk = [0u8; MAX_SNIFF_SIZE];
+    while buffer.len() < MAX_SNIFF_SIZE {
+        let remaining = MAX_SNIFF_SIZE - buffer.len();
+        match reader.read(&mut chunk[..remaining]) {
+            Ok(0) => break,
+            Ok(bytes_read) => buffer.extend_from_slice(&chunk[..bytes_read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 
     // 3. The resource header is buffer.
+    Ok(buffer)
+}
+
+// https://mimesniff.spec.whatwg.org/#read-the-resource-header
+fn read_the_resource_header(data: &[u8]) -> &[u8] {
+    // 1-3. For an already-buffered resource, take up to MAX_SNIFF_SIZE leading bytes.
     &data[..data.len().min(MAX_SNIFF_SIZE)]
+}
+
+/// Image MIME types supported by Ladybird (kept in sync with LibWeb's `HTML::is_supported_image_type`).
+fn is_supported_image_mime_type(essence: Essence<'_>) -> bool {
+    essence.is_image()
+        && matches!(
+            essence.subtype,
+            "avif"
+                | "bmp"
+                | "gif"
+                | "vnd.microsoft.icon"
+                | "x-icon"
+                | "jpeg"
+                | "jpg"
+                | "pjpeg"
+                | "jxl"
+                | "png"
+                | "apng"
+                | "x-png"
+                | "webp"
+                | "svg+xml"
+        )
+}
+
+/// Audio or video MIME types supported by Ladybird (kept in sync with LibMedia's `container_mime_type_from_mime_type`).
+fn is_supported_audio_or_video_mime_type(essence: Essence<'_>) -> bool {
+    matches!(
+        (essence.type_, essence.subtype),
+        (
+            "audio",
+            "mp4"
+                | "x-m4a"
+                | "webm"
+                | "matroska"
+                | "x-matroska"
+                | "ogg"
+                | "mpeg"
+                | "mp3"
+                | "x-mp3"
+                | "aac"
+                | "flac"
+                | "wav"
+                | "wave"
+                | "x-wav"
+        ) | ("video", "mp4" | "quicktime" | "webm" | "matroska" | "x-matroska" | "ogg")
+            | ("application", "ogg")
+    )
 }
 
 impl Resource<'_> {
@@ -727,19 +909,29 @@ impl Resource<'_> {
             return;
         }
 
-        // FIXME: 5. If the supplied MIME type is an image MIME type supported by the user agent, let matched-type be
+        // 5. If the supplied MIME type is an image MIME type supported by the user agent, let matched-type be
         //    the result of executing the image type pattern matching algorithm with the resource header as
         //    the byte sequence to be matched.
-
         // 6. If matched-type is not undefined, the computed MIME type is matched-type.
         //    Abort these steps.
+        if is_supported_image_mime_type(supplied_mime_type.essence())
+            && let Some(matched_type) = match_an_image_type_pattern(self.resource_header)
+        {
+            self.computed_mime_type = matched_type;
+            return;
+        }
 
-        // FIXME: 7. If the supplied MIME type is an audio or video MIME type supported by the user agent, let matched-type be
+        // 7. If the supplied MIME type is an audio or video MIME type supported by the user agent, let matched-type be
         //    the result of executing the audio or video type pattern matching algorithm with the resource header as
         //    the byte sequence to be matched.
-
         // 8. If matched-type is not undefined, the computed MIME type is matched-type.
         //    Abort these steps.
+        if is_supported_audio_or_video_mime_type(supplied_mime_type.essence())
+            && let Some(matched_type) = match_an_audio_or_video_type_pattern(self.resource_header)
+        {
+            self.computed_mime_type = matched_type;
+            return;
+        }
 
         // 9. The computed MIME type is the supplied MIME type.
         self.computed_mime_type = supplied_mime_type;
@@ -1070,3 +1262,151 @@ impl Resource<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mp3_header(version: u8, layer: u8, bitrate_index: u8, samplerate_index: u8, padded: bool) -> [u8; 4] {
+        [
+            0xFF,
+            0xE0 | ((version & 0x03) << 3) | ((layer & 0x03) << 1) | 0x01,
+            ((bitrate_index & 0x0F) << 4) | ((samplerate_index & 0x03) << 2) | (u8::from(padded) << 1),
+            0x00,
+        ]
+    }
+
+    fn make_two_frame_mp3(version: u8, layer: u8, bitrate_index: u8, samplerate_index: u8, padded: bool) -> Vec<u8> {
+        let header = mp3_header(version, layer, bitrate_index, samplerate_index, padded);
+        let frame = parse_mp3_frame(&header, 0);
+        let frame_size = compute_mp3_frame_size(frame);
+        let mut bytes = vec![0u8; frame_size + 4];
+        bytes[..4].copy_from_slice(&header);
+        bytes[frame_size..frame_size + 4].copy_from_slice(&header);
+        bytes
+    }
+
+    #[test]
+    fn mp3_without_id3_matches_valid_two_frame_streams() {
+        // MPEG-1 Layer III, 128 kbps @ 44.1 kHz (417 unpadded, 418 padded)
+        assert!(matches_mp3_no_id3_signature(&make_two_frame_mp3(3, 1, 9, 0, false)));
+        assert!(matches_mp3_no_id3_signature(&make_two_frame_mp3(3, 1, 9, 0, true)));
+        // MPEG-2 Layer III, 64 kbps @ 22.05 kHz (208 unpadded, 209 padded)
+        assert!(matches_mp3_no_id3_signature(&make_two_frame_mp3(2, 1, 8, 0, false)));
+        assert!(matches_mp3_no_id3_signature(&make_two_frame_mp3(2, 1, 8, 0, true)));
+        // MPEG-2.5 Layer III, 32 kbps @ 11.025 kHz (208 unpadded)
+        assert!(matches_mp3_no_id3_signature(&make_two_frame_mp3(0, 1, 4, 0, false)));
+        // Largest valid MPEG-1 frame (320 kbps @ 32 kHz, padded = 1441 bytes + 4-byte second header = 1445 bytes)
+        let largest = make_two_frame_mp3(3, 1, 14, 2, true);
+        assert_eq!(largest.len(), MAX_SNIFF_SIZE);
+        assert!(matches_mp3_no_id3_signature(&largest));
+    }
+
+    #[test]
+    fn mp3_without_id3_rejects_invalid_and_single_frame_streams() {
+        // Single truncated frame (no second header at computed frame boundary)
+        let mut valid = make_two_frame_mp3(3, 1, 9, 0, false);
+        assert!(!matches_mp3_no_id3_signature(&valid[..417]));
+        // Corrupted second frame sync word
+        valid[417] = 0x00;
+        assert!(!matches_mp3_no_id3_signature(&valid));
+        // Wrong layer: Layer II (layer == 2) and Layer I (layer == 3)
+        assert!(!matches_mp3_no_id3_signature(&make_two_frame_mp3(3, 2, 9, 0, false)));
+        assert!(!matches_mp3_no_id3_signature(&make_two_frame_mp3(3, 3, 9, 0, false)));
+        // Reserved MPEG version (version == 1)
+        let reserved_version = mp3_header(1, 1, 9, 0, false);
+        assert!(!match_mp3_header(&reserved_version, 0));
+        // Free-format bitrate (bitrate_index == 0 -> frame size < 4)
+        let mut free_bitrate = vec![0u8; 64];
+        free_bitrate[..4].copy_from_slice(&mp3_header(3, 1, 0, 0, false));
+        assert!(!matches_mp3_no_id3_signature(&free_bitrate));
+    }
+
+    #[test]
+    fn sniffs_supported_image_and_media_types_in_browsing_context() {
+        // Supported image supplied type sniffs mismatched image bytes
+        let jpeg_bytes = b"\xFF\xD8\xFF\xE0";
+        let result = sniff(
+            jpeg_bytes,
+            SniffingContext::Browsing,
+            "https",
+            Some(mime_type("image/png")),
+            false,
+        );
+        assert_eq!(result.serialize(), "image/jpeg");
+
+        // Unsupported image supplied type is NOT sniffed
+        let result = sniff(
+            jpeg_bytes,
+            SniffingContext::Browsing,
+            "https",
+            Some(mime_type("image/x-unsupported")),
+            false,
+        );
+        assert_eq!(result.serialize(), "image/x-unsupported");
+
+        // XML image (SVG) is returned verbatim at step 1 and NOT sniffed as raster
+        let result = sniff(
+            jpeg_bytes,
+            SniffingContext::Browsing,
+            "https",
+            Some(mime_type("image/svg+xml")),
+            false,
+        );
+        assert_eq!(result.serialize(), "image/svg+xml");
+
+        // Supported audio/video supplied type sniffs mismatched audio/video bytes
+        let ogg_bytes = b"OggS\x00\x02";
+        let result = sniff(
+            ogg_bytes,
+            SniffingContext::Browsing,
+            "https",
+            Some(mime_type("audio/mpeg")),
+            false,
+        );
+        assert_eq!(result.serialize(), "application/ogg");
+
+        // Unsupported audio/video supplied type is NOT sniffed
+        let result = sniff(
+            ogg_bytes,
+            SniffingContext::Browsing,
+            "https",
+            Some(mime_type("video/x-unsupported")),
+            false,
+        );
+        assert_eq!(result.serialize(), "video/x-unsupported");
+    }
+
+    #[test]
+    fn reads_resource_header_from_chunked_stream_up_to_limit() {
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            chunk_size: usize,
+        }
+        impl Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let to_copy = self.data.len().min(buf.len()).min(self.chunk_size);
+                buf[..to_copy].copy_from_slice(&self.data[..to_copy]);
+                self.data = &self.data[to_copy..];
+                Ok(to_copy)
+            }
+        }
+
+        let mut payload = vec![0x20u8; 3000];
+        payload[..8].copy_from_slice(b"\x89PNG\r\n\x1A\n");
+        let mut reader = ChunkedReader {
+            data: &payload,
+            chunk_size: 7,
+        };
+        let header = read_the_resource_header_from_stream(&mut reader).unwrap();
+        assert_eq!(header.len(), MAX_SNIFF_SIZE);
+
+        let mut reader2 = ChunkedReader {
+            data: &payload,
+            chunk_size: 5,
+        };
+        let sniffed = sniff_stream(&mut reader2, SniffingContext::None, "https", None, false).unwrap();
+        assert_eq!(sniffed.serialize(), "image/png");
+    }
+}
+

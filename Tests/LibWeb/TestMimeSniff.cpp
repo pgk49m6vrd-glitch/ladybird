@@ -350,19 +350,32 @@ struct MP3FrameOptions {
     u8 samplerate_index = 0;
     // padding bit
     bool padded = false;
-    // filler bytes
-    size_t payload_bytes = 100;
+    // include a valid second MP3 frame header at the computed frame boundary
+    bool include_second_frame = true;
 };
 
-static ByteBuffer make_mp3_frame(MP3FrameOptions opts)
+static size_t mp3_frame_size(MP3FrameOptions const& opts)
 {
-    if (!opts.validLength)
-        return MUST(ByteBuffer::create_zeroed(2));
+    static constexpr Array<size_t, 15> mp3_bitrates = { 0, 32000, 40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 160000, 192000, 224000, 256000, 320000 };
+    static constexpr Array<size_t, 15> mp2_5_bitrates = { 0, 8000, 16000, 24000, 32000, 40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 144000, 160000 };
+    static constexpr Array<size_t, 3> sample_rates = { 44100, 48000, 32000 };
 
-    size_t total_size = 4 + opts.payload_bytes;
-    auto buffer = MUST(ByteBuffer::create_zeroed(total_size));
-    auto* data = buffer.data();
+    if (opts.bitrate_index >= 15 || opts.samplerate_index >= 3)
+        return 104;
 
+    auto bitrate = opts.version == 3 ? mp3_bitrates[opts.bitrate_index] : mp2_5_bitrates[opts.bitrate_index];
+    auto freq = sample_rates[opts.samplerate_index];
+    if (opts.version == 2)
+        freq /= 2;
+    else if (opts.version == 0)
+        freq /= 4;
+
+    size_t scale = opts.version == 3 ? 144 : 72;
+    return (bitrate * scale) / freq + (opts.padded ? 1 : 0);
+}
+
+static void write_mp3_header(u8* data, MP3FrameOptions const& opts)
+{
     // first 8 bits of sync (0xFFF)
     if (opts.sync)
         data[0] = 0xFF;
@@ -386,8 +399,21 @@ static ByteBuffer make_mp3_frame(MP3FrameOptions opts)
 
     // 3) Rest of header (channel flags, etc.) – not needed for sniff
     data[3] = 0x00;
+}
 
-    // Payload bytes are already zeroed
+static ByteBuffer make_mp3_frame(MP3FrameOptions opts)
+{
+    if (!opts.validLength)
+        return MUST(ByteBuffer::create_zeroed(2));
+
+    auto frame_size = max<size_t>(mp3_frame_size(opts), 4);
+    size_t total_size = opts.include_second_frame ? frame_size + 4 : frame_size;
+    auto buffer = MUST(ByteBuffer::create_zeroed(total_size));
+    auto* data = buffer.data();
+
+    write_mp3_header(data, opts);
+    if (opts.include_second_frame)
+        write_mp3_header(data + frame_size, opts);
 
     return buffer;
 }
@@ -401,16 +427,25 @@ TEST_CASE(determine_computed_mime_type_when_trying_to_match_mp3_no_id3_signature
                                                                    make_mp3_frame({ .validLength = false }),
                                                                    // invalid sync
                                                                    make_mp3_frame({ .sync = false }),
+                                                                   // reserved MPEG version
+                                                                   make_mp3_frame({ .version = 1 }),
                                                                    // invalid layer (reserved)
                                                                    make_mp3_frame({ .layer = 0 }),
+                                                                   // non-Layer III (Layer II / Layer I)
+                                                                   make_mp3_frame({ .layer = 2 }),
+                                                                   make_mp3_frame({ .layer = 3 }),
                                                                    // invalid bitrate
                                                                    make_mp3_frame({ .bitrate_index = 15 }),
                                                                    // invalid sample rate
                                                                    make_mp3_frame({ .samplerate_index = 3 }),
+                                                                   // single frame without second valid header
+                                                                   make_mp3_frame({ .include_second_frame = false }),
                                                                });
     mime_type_to_headers_map.set("audio/mpeg"sv, {
                                                      make_mp3_frame({ .padded = true }),
                                                      make_mp3_frame({ .padded = false }),
+                                                     make_mp3_frame({ .version = 2, .bitrate_index = 8, .padded = true }),
+                                                     make_mp3_frame({ .version = 0, .bitrate_index = 4, .padded = false }),
                                                  });
 
     for (auto const& mime_type_to_headers : mime_type_to_headers_map) {
@@ -421,6 +456,23 @@ TEST_CASE(determine_computed_mime_type_when_trying_to_match_mp3_no_id3_signature
             EXPECT_EQ(mime_type, computed_mime_type.serialized());
         }
     }
+}
+
+TEST_CASE(determine_computed_mime_type_for_supported_image_and_audio_or_video_supplied_types)
+{
+    auto jpeg_bytes = "\xFF\xD8\xFF\xE0"sv.bytes();
+    auto png_supplied = Web::MimeSniff::MimeType::create("image"_string, "png"_string);
+    EXPECT_EQ("image/jpeg"sv, Web::MimeSniff::Resource::sniff(jpeg_bytes, { .supplied_type = png_supplied }).serialized());
+
+    auto unsupported_image = Web::MimeSniff::MimeType::create("image"_string, "x-unsupported"_string);
+    EXPECT_EQ("image/x-unsupported"sv, Web::MimeSniff::Resource::sniff(jpeg_bytes, { .supplied_type = unsupported_image }).serialized());
+
+    auto ogg_bytes = "OggS\x00"sv.bytes();
+    auto mp3_supplied = Web::MimeSniff::MimeType::create("audio"_string, "mpeg"_string);
+    EXPECT_EQ("application/ogg"sv, Web::MimeSniff::Resource::sniff(ogg_bytes, { .supplied_type = mp3_supplied }).serialized());
+
+    auto unsupported_video = Web::MimeSniff::MimeType::create("video"_string, "x-unsupported"_string);
+    EXPECT_EQ("video/x-unsupported"sv, Web::MimeSniff::Resource::sniff(ogg_bytes, { .supplied_type = unsupported_video }).serialized());
 }
 
 TEST_CASE(determine_computed_mime_type_in_a_font_context)
