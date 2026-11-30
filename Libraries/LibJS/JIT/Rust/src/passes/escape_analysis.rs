@@ -102,6 +102,209 @@ fn placed_nodes<'w>(graph: &Graph, work: &'w Zone) -> ZoneVec<'w, NodeId> {
     ZoneVec::from_iter_in(graph.blocks.iter().flat_map(Block::nodes), work)
 }
 
+/// What candidate (if any) a named property `(owner, offset)` may hold at a point in the graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropertyCandidate {
+    /// Known not to hold any candidate (freshly allocated `undefined` or a non-candidate value).
+    None,
+    /// Known to hold exactly this candidate on every path reaching this point.
+    One(NodeId),
+    /// May hold a candidate on some path, but not a single uniquely known one.
+    Multiple,
+}
+
+impl PropertyCandidate {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, Self::None) => Self::None,
+            (Self::One(left), Self::One(right)) if left == right => Self::One(left),
+            _ => Self::Multiple,
+        }
+    }
+}
+
+type PropertyCandidates<'w> = ZoneMap<'w, (NodeId, u32), PropertyCandidate>;
+
+fn property_candidates_equal(left: &PropertyCandidates<'_>, right: &PropertyCandidates<'_>) -> bool {
+    left.len() == right.len() && left.iter().all(|(key, value)| right.get(key) == Some(value))
+}
+
+fn merge_property_candidates<'a, 'w: 'a>(
+    mut exits: impl Iterator<Item = &'a PropertyCandidates<'w>>,
+    work: &'w Zone,
+) -> PropertyCandidates<'w> {
+    let Some(first) = exits.next() else {
+        return PropertyCandidates::new_in(work);
+    };
+    let mut merged = first.clone();
+    let mut updates: ZoneVec<((NodeId, u32), PropertyCandidate)> = ZoneVec::new_in(work);
+    for exit in exits {
+        updates.clear();
+        for (key, value) in merged.iter() {
+            let other = exit.get(key).copied().unwrap_or(PropertyCandidate::None);
+            let combined = value.merge(other);
+            if combined != *value {
+                updates.push((*key, combined));
+            }
+        }
+        for (key, value) in exit.iter() {
+            if !merged.contains_key(key) {
+                let combined = PropertyCandidate::None.merge(*value);
+                updates.push((*key, combined));
+            }
+        }
+        for (key, value) in updates.drain_all() {
+            merged.insert(key, value);
+        }
+    }
+    merged
+}
+
+fn extend_direct_roots(graph: &Graph, placed: &[NodeId], roots: &mut ZoneMap<NodeId, NodeId>) {
+    // Values that stand for a candidate directly (checks/refinements/empty-to-undefined/cell address).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for node in placed {
+            let data = graph.node(*node);
+            let stands_for_input = matches!(data.op, Op::EmptyToUndefined | Op::CellAddress)
+                || data.op.refined_input() == Some(0) && data.repr.is_some();
+            if !stands_for_input || roots.contains_key(node) {
+                continue;
+            }
+            if let Some(root) = roots.get(&data.inputs[0]).copied() {
+                roots.insert(*node, root);
+                changed = true;
+            }
+        }
+    }
+}
+
+fn step_property_candidates<'w>(
+    graph: &Graph,
+    node: NodeId,
+    candidates: &ZoneSet<NodeId>,
+    closures: &ZoneSet<NodeId>,
+    roots: &ZoneMap<NodeId, NodeId>,
+    state: &mut PropertyCandidates<'w>,
+    stale: &mut ZoneVec<'w, (NodeId, u32)>,
+) {
+    let data = graph.node(node);
+    match data.op {
+        Op::AllocateObject { property_count, .. } if candidates.contains(&node) => {
+            // Re-executing an allocation in a loop produces a fresh instance distinct from any
+            // previous iteration's instance still referenced by another object's property.
+            stale.clear();
+            for (key, value) in state.iter() {
+                if *value == PropertyCandidate::One(node) {
+                    stale.push(*key);
+                }
+            }
+            for key in stale.drain_all() {
+                state.insert(key, PropertyCandidate::Multiple);
+            }
+            for offset in 0..property_count {
+                state.insert((node, offset), PropertyCandidate::None);
+            }
+        }
+        Op::AddNamed { offset, .. } | Op::InitializeNamed { offset } | Op::StoreNamed { offset, .. } => {
+            if let Some(&owner) = roots.get(&data.inputs[0])
+                && !closures.contains(&owner)
+            {
+                let stored = match roots.get(&data.inputs[1]).copied() {
+                    Some(value_root) => PropertyCandidate::One(value_root),
+                    None => PropertyCandidate::None,
+                };
+                state.insert((owner, offset), stored);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Propagates candidate identities through `Op::LoadNamed` of properties on non-escaped candidate objects.
+/// Returns the `(owner, offset)` pairs that are read by at least one `LoadNamed` which may yield a
+/// candidate without resolving to a single unique non-escaped one.
+fn propagate_loaded_roots<'w>(
+    graph: &Graph,
+    work: &'w Zone,
+    placed: &[NodeId],
+    candidates: &ZoneSet<NodeId>,
+    closures: &ZoneSet<NodeId>,
+    escaped: &ZoneBitSet,
+    roots: &mut ZoneMap<'w, NodeId, NodeId>,
+) -> ZoneSet<'w, (NodeId, u32)> {
+    let block_count = graph.blocks.len();
+    let mut ambiguous_loaded = ZoneSet::new_in(work);
+    let mut stale: ZoneVec<(NodeId, u32)> = ZoneVec::new_in(work);
+
+    loop {
+        extend_direct_roots(graph, placed, roots);
+
+        let mut exits: ZoneVec<Option<PropertyCandidates>> = ZoneVec::from_iter_in((0..block_count).map(|_| None), work);
+        loop {
+            let mut inner_changed = false;
+            for (index, block) in graph.blocks.iter().enumerate() {
+                let visited_exits = block
+                    .predecessors
+                    .iter()
+                    .filter_map(|predecessor| exits[predecessor.index()].as_ref());
+                let mut state = merge_property_candidates(visited_exits, work);
+                for node in block.nodes() {
+                    step_property_candidates(graph, node, candidates, closures, roots, &mut state, &mut stale);
+                }
+                if exits[index]
+                    .as_ref()
+                    .is_none_or(|previous| !property_candidates_equal(previous, &state))
+                {
+                    exits[index] = Some(state);
+                    inner_changed = true;
+                }
+            }
+            if !inner_changed {
+                break;
+            }
+        }
+
+        ambiguous_loaded.clear();
+        let mut outer_changed = false;
+        for block in &graph.blocks {
+            let visited_exits = block
+                .predecessors
+                .iter()
+                .filter_map(|predecessor| exits[predecessor.index()].as_ref());
+            let mut state = merge_property_candidates(visited_exits, work);
+            for node in block.nodes() {
+                let data = graph.node(node);
+                if let Op::LoadNamed { offset, .. } = data.op
+                    && let Some(&owner) = roots.get(&data.inputs[0])
+                    && !closures.contains(&owner)
+                {
+                    let slot = state.get(&(owner, offset)).copied().unwrap_or(PropertyCandidate::None);
+                    match slot {
+                        PropertyCandidate::One(value_root) if !escaped.contains(owner.index()) => {
+                            if roots.get(&node) != Some(&value_root) {
+                                roots.insert(node, value_root);
+                                outer_changed = true;
+                            }
+                        }
+                        PropertyCandidate::One(_) | PropertyCandidate::Multiple => {
+                            ambiguous_loaded.insert((owner, offset));
+                        }
+                        PropertyCandidate::None => {}
+                    }
+                }
+                step_property_candidates(graph, node, candidates, closures, roots, &mut state, &mut stale);
+            }
+        }
+        if !outer_changed {
+            break;
+        }
+    }
+
+    ambiguous_loaded
+}
+
 fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[NodeId]) -> Analysis<'w> {
     let mut candidates = ZoneSet::new_in(work);
     let mut closures = ZoneSet::new_in(work);
@@ -131,24 +334,7 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
         };
     }
 
-    // Values that stand for a candidate. They are defined after it, so one
-    // walk in block order finds them.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for node in placed {
-            let data = graph.node(*node);
-            let stands_for_input = matches!(data.op, Op::EmptyToUndefined | Op::CellAddress)
-                || data.op.refined_input() == Some(0) && data.repr.is_some();
-            if !stands_for_input || roots.contains_key(node) {
-                continue;
-            }
-            if let Some(root) = roots.get(&data.inputs[0]).copied() {
-                roots.insert(*node, root);
-                changed = true;
-            }
-        }
-    }
+    let ambiguous_loaded = propagate_loaded_roots(graph, work, placed, &candidates, &closures, &escaped, &mut roots);
 
     // NB: Code that calls run may read the legacy `arguments` of the frames
     //     of inlined calls. The runtime creates the objects among them that
@@ -265,25 +451,14 @@ fn analyze<'w>(graph: &Graph, work: &'w Zone, placed: &[NodeId], escaping: &[Nod
             }
         }
     }
-    // Loads of properties of candidates, as (candidate, offset).
-    let loaded = ZoneVec::from_iter_in(
-        placed.iter().filter_map(|node| match graph.node(*node).op {
-            Op::LoadNamed { offset, .. } => roots.get(&graph.node(*node).inputs[0]).map(|root| (*root, offset)),
-            _ => None,
-        }),
-        work,
-    );
-    // An object stored into one that escapes escapes too. So does one stored
-    // into a property that is loaded, which makes its value another value
-    // standing for the object.
-    // FIXME: Track the objects loaded properties may hold, for objects
-    //        nested in others that are read.
+    // An object stored into one that escapes escapes too, as does one stored into a
+    // property whose load could not be resolved to a single known candidate.
     let mut changed = true;
     while changed {
         changed = false;
         for (value, target, offset) in &stored_into {
-            let target_escapes =
-                target.is_none_or(|target| escaped.contains(target.index()) || loaded.contains(&(target, *offset)));
+            let target_escapes = target
+                .is_none_or(|target| escaped.contains(target.index()) || ambiguous_loaded.contains(&(target, *offset)));
             if target_escapes && !escaped.contains(value.index()) {
                 escaped.insert(value.index());
                 changed = true;
@@ -810,4 +985,333 @@ fn virtualize_frame_state(
         graph.nodes[object.index()].inputs.assign(inputs);
     }
     parent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::BranchCondition;
+
+    fn run_pass(graph: &mut Graph) {
+        let mut steps = [Zone::new(1 << 20, c"test-step-0"), Zone::new(1 << 20, c"test-step-1")];
+        run(graph, crate::test_zone(), &mut steps);
+    }
+
+    fn count_allocations(graph: &Graph) -> usize {
+        graph
+            .blocks
+            .iter()
+            .flat_map(Block::nodes)
+            .filter(|node| matches!(graph.node(*node).op, Op::AllocateObject { .. }))
+            .count()
+    }
+
+    fn alloc_object(graph: &mut Graph, block: usize, shape_id: u64, property_count: u32) -> NodeId {
+        let node = graph.add(
+            Op::AllocateObject {
+                shape: CellId::from_address(shape_id),
+                property_count,
+                reserve: property_count,
+            },
+            &[],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[block].body.push(node);
+        node
+    }
+
+    #[test]
+    fn nested_object_read_through_property_is_scalar_replaced() {
+        let mut graph = Graph::default();
+        graph.add_block(Block::default());
+        let forty_two = graph.add(Op::Constant(42), &[], Some(Repr::Tagged), 0);
+        let inner = alloc_object(&mut graph, 0, 1, 1);
+        let store_x = graph.add(Op::InitializeNamed { offset: 0 }, &[inner, forty_two], None, 0);
+        graph.blocks[0].body.push(store_x);
+        let outer = alloc_object(&mut graph, 0, 2, 1);
+        let store_a = graph.add(Op::InitializeNamed { offset: 0 }, &[outer, inner], None, 0);
+        graph.blocks[0].body.push(store_a);
+        let load_a = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[0].body.push(load_a);
+        let load_x = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[load_a],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[0].body.push(load_x);
+        let ret = graph.add(Op::Return, &[load_x], None, 0);
+        graph.blocks[0].control = Some(ret);
+
+        run_pass(&mut graph);
+
+        assert_eq!(count_allocations(&graph), 0);
+        assert_eq!(graph.node(ret).inputs.as_slice(), &[forty_two]);
+    }
+
+    #[test]
+    fn deeply_nested_chain_and_mutation_through_load_are_scalar_replaced() {
+        let mut graph = Graph::default();
+        graph.add_block(Block::default());
+        let one = graph.add(Op::Constant(1), &[], Some(Repr::Tagged), 0);
+        let seven = graph.add(Op::Constant(7), &[], Some(Repr::Tagged), 0);
+        let c = alloc_object(&mut graph, 0, 1, 1);
+        let init_c = graph.add(Op::InitializeNamed { offset: 0 }, &[c, one], None, 0);
+        graph.blocks[0].body.push(init_c);
+        let b = alloc_object(&mut graph, 0, 2, 1);
+        let init_b = graph.add(Op::InitializeNamed { offset: 0 }, &[b, c], None, 0);
+        graph.blocks[0].body.push(init_b);
+        let a = alloc_object(&mut graph, 0, 3, 1);
+        let init_a = graph.add(Op::InitializeNamed { offset: 0 }, &[a, b], None, 0);
+        graph.blocks[0].body.push(init_a);
+
+        let load_b = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[a],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[0].body.push(load_b);
+        let load_c = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[load_b],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[0].body.push(load_c);
+        let mutate_c = graph.add(
+            Op::StoreNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[load_c, seven],
+            None,
+            0,
+        );
+        graph.blocks[0].body.push(mutate_c);
+        let read_c_x = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[c],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[0].body.push(read_c_x);
+        let ret = graph.add(Op::Return, &[read_c_x], None, 0);
+        graph.blocks[0].control = Some(ret);
+
+        run_pass(&mut graph);
+
+        assert_eq!(count_allocations(&graph), 0);
+        assert_eq!(graph.node(ret).inputs.as_slice(), &[seven]);
+    }
+
+    #[test]
+    fn nested_object_escaping_through_loaded_property_keeps_inner_allocated() {
+        let mut graph = Graph::default();
+        graph.add_block(Block::default());
+        let inner = alloc_object(&mut graph, 0, 1, 1);
+        let outer = alloc_object(&mut graph, 0, 2, 1);
+        let store_a = graph.add(Op::InitializeNamed { offset: 0 }, &[outer, inner], None, 0);
+        graph.blocks[0].body.push(store_a);
+        let load_a = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[0].body.push(load_a);
+        let ret = graph.add(Op::Return, &[load_a], None, 0);
+        graph.blocks[0].control = Some(ret);
+
+        run_pass(&mut graph);
+
+        assert_eq!(count_allocations(&graph), 1);
+        assert!(graph.blocks[0].body.contains(&inner));
+        assert!(!graph.blocks[0].body.contains(&outer));
+        assert_eq!(graph.node(ret).inputs.as_slice(), &[inner]);
+    }
+
+    #[test]
+    fn conflicting_stores_to_loaded_property_escape_candidates() {
+        let mut graph = Graph::default();
+        let entry = graph.add_block(Block::default());
+        let left = graph.add_block(Block::default());
+        let right = graph.add_block(Block::default());
+        let merge = graph.add_block(Block::default());
+        graph.blocks[left.index()].predecessors.push(entry);
+        graph.blocks[right.index()].predecessors.push(entry);
+        graph.blocks[merge.index()].predecessors.push(left);
+        graph.blocks[merge.index()].predecessors.push(right);
+
+        let cond = graph.add(Op::Constant(1), &[], Some(Repr::Bool), 0);
+        let one = graph.add(Op::Constant(1), &[], Some(Repr::Tagged), 0);
+        let two = graph.add(Op::Constant(2), &[], Some(Repr::Tagged), 0);
+        let outer = alloc_object(&mut graph, entry.index(), 10, 1);
+        let inner1 = alloc_object(&mut graph, entry.index(), 1, 1);
+        let init1 = graph.add(Op::InitializeNamed { offset: 0 }, &[inner1, one], None, 0);
+        graph.blocks[entry.index()].body.push(init1);
+        let inner2 = alloc_object(&mut graph, entry.index(), 1, 1);
+        let init2 = graph.add(Op::InitializeNamed { offset: 0 }, &[inner2, two], None, 0);
+        graph.blocks[entry.index()].body.push(init2);
+        let branch = graph.add(
+            Op::Branch {
+                condition: BranchCondition::Bool,
+                if_true: left,
+                if_false: right,
+            },
+            &[cond],
+            None,
+            0,
+        );
+        graph.blocks[entry.index()].control = Some(branch);
+
+        let store_left = graph.add(
+            Op::StoreNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer, inner1],
+            None,
+            0,
+        );
+        graph.blocks[left.index()].body.push(store_left);
+        graph.blocks[left.index()].control = Some(graph.add(Op::Jump { target: merge }, &[], None, 0));
+
+        let store_right = graph.add(
+            Op::StoreNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer, inner2],
+            None,
+            0,
+        );
+        graph.blocks[right.index()].body.push(store_right);
+        graph.blocks[right.index()].control = Some(graph.add(Op::Jump { target: merge }, &[], None, 0));
+
+        let load_a = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[merge.index()].body.push(load_a);
+        let load_x = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[load_a],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[merge.index()].body.push(load_x);
+        let ret = graph.add(Op::Return, &[load_x], None, 0);
+        graph.blocks[merge.index()].control = Some(ret);
+
+        run_pass(&mut graph);
+
+        // Both inner objects must stay allocated because merge can read either; outer is still scalar-replaced.
+        assert_eq!(count_allocations(&graph), 2);
+        assert!(graph.blocks[entry.index()].body.contains(&inner1));
+        assert!(graph.blocks[entry.index()].body.contains(&inner2));
+        assert!(!graph.blocks[entry.index()].body.contains(&outer));
+    }
+
+    #[test]
+    fn loop_backedge_overwrite_of_loaded_property_escapes_candidates() {
+        let mut graph = Graph::default();
+        let entry = graph.add_block(Block::default());
+        let header = graph.add_block(Block::default());
+        let exit = graph.add_block(Block::default());
+        graph.blocks[header.index()].predecessors.push(entry);
+        graph.blocks[header.index()].predecessors.push(header);
+        graph.blocks[exit.index()].predecessors.push(header);
+
+        let cond = graph.add(Op::Constant(1), &[], Some(Repr::Bool), 0);
+        let outer = alloc_object(&mut graph, entry.index(), 10, 1);
+        let inner1 = alloc_object(&mut graph, entry.index(), 1, 1);
+        let inner2 = alloc_object(&mut graph, entry.index(), 1, 1);
+        let init_a = graph.add(Op::InitializeNamed { offset: 0 }, &[outer, inner1], None, 0);
+        graph.blocks[entry.index()].body.push(init_a);
+        graph.blocks[entry.index()].control = Some(graph.add(Op::Jump { target: header }, &[], None, 0));
+
+        let load_a = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[header.index()].body.push(load_a);
+        let load_x = graph.add(
+            Op::LoadNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[load_a],
+            Some(Repr::Tagged),
+            0,
+        );
+        graph.blocks[header.index()].body.push(load_x);
+        let overwrite_a = graph.add(
+            Op::StoreNamed {
+                offset: 0,
+                holds_data: true,
+            },
+            &[outer, inner2],
+            None,
+            0,
+        );
+        graph.blocks[header.index()].body.push(overwrite_a);
+        graph.blocks[header.index()].control = Some(graph.add(
+            Op::Branch {
+                condition: BranchCondition::Bool,
+                if_true: header,
+                if_false: exit,
+            },
+            &[cond],
+            None,
+            0,
+        ));
+
+        let ret = graph.add(Op::Return, &[load_x], None, 0);
+        graph.blocks[exit.index()].control = Some(ret);
+
+        run_pass(&mut graph);
+
+        assert_eq!(count_allocations(&graph), 2);
+        assert!(graph.blocks[entry.index()].body.contains(&inner1));
+        assert!(graph.blocks[entry.index()].body.contains(&inner2));
+        assert!(!graph.blocks[entry.index()].body.contains(&outer));
+    }
 }
