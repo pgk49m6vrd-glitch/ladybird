@@ -330,7 +330,7 @@ fn learn(vm: &Vm, object: &Object, key: SpecialPropertyKey, property_key: &Prope
         Some(cache) => cache,
         None => {
             let cache = SpecialPropertyCache::create(vm);
-            shape.set_special_property_cache(cache);
+            shape.set_special_property_cache(vm, cache);
             cache
         }
     };

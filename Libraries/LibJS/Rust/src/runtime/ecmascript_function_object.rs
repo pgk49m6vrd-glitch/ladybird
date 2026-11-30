@@ -1176,14 +1176,6 @@ impl EcmascriptFunctionObject {
         unsafe { self.fields().shared_data.get_unchecked() }
     }
 
-    pub fn is_module_wrapper(&self) -> bool {
-        self.shared_data().is_module_wrapper()
-    }
-
-    pub fn set_is_module_wrapper(&self, is_module_wrapper: bool) {
-        self.shared_data().set_is_module_wrapper(is_module_wrapper);
-    }
-
     pub fn formal_parameter_count(&self) -> u32 {
         self.shared_data().formal_parameter_count()
     }

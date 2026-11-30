@@ -180,6 +180,31 @@ impl GeneratorObject {
         object
     }
 
+    /// Creates an internal generator object backed directly by `generating_executable`, used by AsyncBlockStart to
+    /// suspend and resume async blocks (such as modules with top-level await) without a synthetic wrapper function.
+    pub fn create_for_executable(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        generating_executable: Gc<Executable>,
+        execution_context: OwnedExecutionContext,
+    ) -> Gc<GeneratorObject> {
+        let yield_continuation = execution_context.yield_continuation.get();
+        let object = realm.create_object(vm, |_| {
+            GeneratorObject::new(
+                vm,
+                Self::CLASS,
+                realm,
+                Some(realm.intrinsics().generator_prototype()),
+                execution_context,
+                None,
+                GeneratorObject::execute,
+            )
+        });
+        object.generating_executable.set(Some(generating_executable));
+        object.yield_continuation.set(yield_continuation);
+        object
+    }
+
     /// The constructor of GeneratorObject, for it and the classes that extend it.
     pub fn new(
         vm: &Vm,

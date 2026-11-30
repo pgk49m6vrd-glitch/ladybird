@@ -595,7 +595,7 @@ impl Generator<'_> {
         self.begin_stream();
         self.begin_head();
         self.put(op::Enter {});
-        self.capture_saved_lexical_environment_with_coordinates(is_async_module);
+        self.capture_saved_lexical_environment_with_coordinates(false);
         self.end_head();
         self.begin_stream_temporaries();
         if !is_async_module {

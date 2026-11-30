@@ -845,14 +845,6 @@ impl SharedFunctionInstanceData {
         self.metadata_bit(asm_call_metadata::HAS_SIMPLE_PARAMETER_LIST)
     }
 
-    pub fn is_module_wrapper(&self) -> bool {
-        self.metadata_bit(asm_call_metadata::IS_MODULE_WRAPPER)
-    }
-
-    pub fn set_is_module_wrapper(&self, is_module_wrapper: bool) {
-        self.set_metadata_bit(asm_call_metadata::IS_MODULE_WRAPPER, is_module_wrapper);
-    }
-
     pub fn is_class_constructor(&self) -> bool {
         self.metadata_bit(asm_call_metadata::IS_CLASS_CONSTRUCTOR)
     }
@@ -935,7 +927,7 @@ impl SharedFunctionInstanceData {
     /// environment at all does for a function without any.
     pub fn function_environment_has_this_binding(&self) -> bool {
         let metadata = self.asm_call_metadata.get();
-        metadata & (asm_call_metadata::CONTAINS_DIRECT_CALL_TO_EVAL | asm_call_metadata::IS_MODULE_WRAPPER) != 0
+        metadata & asm_call_metadata::CONTAINS_DIRECT_CALL_TO_EVAL != 0
             || metadata
                 & (asm_call_metadata::IS_ARROW_FUNCTION | asm_call_metadata::THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION)
                 == asm_call_metadata::THIS_VALUE_NEEDS_ENVIRONMENT_RESOLUTION

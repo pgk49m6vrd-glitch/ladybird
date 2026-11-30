@@ -1277,7 +1277,7 @@ fn get_object_property_iterator_impl(
         if let Some(cache) = cache {
             cache.data.set(Some(cache_data));
         }
-        object.shape().set_property_iterator_cache(cache_data);
+        object.shape().set_property_iterator_cache(vm, cache_data);
         return Ok(cache_data);
     }
 

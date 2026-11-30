@@ -157,7 +157,6 @@ pub mod asm_call_metadata {
     pub const CONTAINS_DIRECT_CALL_TO_EVAL: u64 = 1 << 39;
     pub const IS_ARROW_FUNCTION: u64 = 1 << 40;
     pub const HAS_SIMPLE_PARAMETER_LIST: u64 = 1 << 41;
-    pub const IS_MODULE_WRAPPER: u64 = 1 << 42;
     pub const IS_CLASS_CONSTRUCTOR: u64 = 1 << 43;
     pub const IS_DERIVED_CONSTRUCTOR: u64 = 1 << 44;
     pub const CLOSURE_COUNT_SHIFT: u32 = 45;

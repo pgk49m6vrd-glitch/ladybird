@@ -831,38 +831,85 @@ fn decode_percent_encoded_byte(vm: &Vm, string: Utf16View<'_>, percent_index: us
 }
 
 // 19.2.6.6 Decode ( string, preserveEscapeSet ), https://tc39.es/ecma262/#sec-decode
-// FIXME: Add spec comments to this implementation. It deviates a lot, so that's a bit tricky.
 fn decode(vm: &Vm, string: Utf16View<'_>, reserved_set: &str) -> ThrowCompletionOr<Utf16String> {
+    // 1. Let strLen be the length of string.
+    // 2. Let R be the empty String.
     let mut decoded_builder = Vec::with_capacity(string.length_in_code_units());
+
+    // 3. Let k be 0.
     let mut k = 0;
+
+    // 4. Repeat,
     while k < string.length_in_code_units() {
+        // a. If k = strLen, return R. (handled by loop condition)
+        // b. Let C be the code unit at index k within string.
         let code_unit = string.code_unit_at(k);
+
+        // c. If C is not the code unit 0x0025 (PERCENT SIGN), then
         if code_unit != u16::from(b'%') {
+            // i. Let S be the String value containing only the code unit C.
+            // e. Set R to the string-concatenation of R and S.
             decoded_builder.push(code_unit);
+            // f. Set k to k + 1.
             k += 1;
             continue;
         }
 
+        // d. Else,
+        // i. Let start be k.
+        // ii. If k + 2 ≥ strLen, throw a URIError exception.
+        // iii. If the code units at index (k + 1) and (k + 2) within string do not represent hexadecimal digits,
+        //      throw a URIError exception.
+        // iv. Let B be the 8-bit unsigned value represented by the two hexadecimal digits, decoded without
+        //     regard to case.
         let decoded_code_unit = decode_percent_encoded_byte(vm, string, k)?;
+
+        // v. Set k to k + 2.
         k += 2;
 
+        // vi. Let n be the number of leading 1 bits in the 8-bit unsigned binary representation of B.
+        // vii. If n = 0, then
         if decoded_code_unit < 0x80 {
+            // 1. Let C be the code unit whose value is B.
+            // 2. If the String value containing only the code unit C is not in preserveEscapeSet, then
+            //    a. Let S be the String value containing only the code unit C.
+            // 3. Else,
+            //    a. Let S be the substring of string from start to k + 1.
             if reserved_set.as_bytes().contains(&decoded_code_unit) {
                 string.substring_view(k - 2, 3).append_to(&mut decoded_builder);
             } else {
                 decoded_builder.push(u16::from(decoded_code_unit));
             }
+            // e. Set R to the string-concatenation of R and S.
+            // f. Set k to k + 1.
             k += 1;
             continue;
         }
 
+        // viii. Else,
+        // 1. If n = 1 or n > 4, throw a URIError exception.
         let leading_ones = (!decoded_code_unit).leading_zeros() as usize;
         if leading_ones == 1 || leading_ones > 4 {
             return vm.throw_completion(ErrorKind::URIError, ErrorType::URIMalformed, &[]);
         }
 
+        // 2. If k + (3 × (n - 1)) ≥ strLen, throw a URIError exception.
+        // 3. Let Octets be « B ».
         let mut utf8_bytes = [decoded_code_unit, 0, 0, 0];
+
+        // 4. Let j be 1.
+        // 5. Repeat, while j < n,
         for utf8_byte in utf8_bytes.iter_mut().take(leading_ones).skip(1) {
+            // a. Set k to k + 1.
+            // b. If the code unit at index k within string is not the code unit 0x0025 (PERCENT SIGN),
+            //    throw a URIError exception.
+            // c. If the code units at index (k + 1) and (k + 2) within string do not represent hexadecimal digits,
+            //    throw a URIError exception.
+            // d. Let B be the 8-bit unsigned value represented by the two hexadecimal digits, decoded without
+            //    regard to case.
+            // e. Set k to k + 2.
+            // f. Append B to Octets.
+            // g. Set j to j + 1.
             if k + 3 >= string.length_in_code_units() || string.code_unit_at(k + 1) != u16::from(b'%') {
                 return vm.throw_completion(ErrorKind::URIError, ErrorType::URIMalformed, &[]);
             }
@@ -870,15 +917,26 @@ fn decode(vm: &Vm, string: Utf16View<'_>, reserved_set: &str) -> ThrowCompletion
             k += 3;
         }
 
+        // 6. Assert: The length of Octets is n.
+        // 7. If Octets does not contain a valid UTF-8 encoding of a Unicode code point, throw a URIError exception.
+        // 8. Let V be the code point obtained by applying the UTF-8 transformation to Octets, that is, from a
+        //    List of octets into a 21-bit value.
         let Ok(utf8_view) = core::str::from_utf8(&utf8_bytes[..leading_ones]) else {
             return vm.throw_completion(ErrorKind::URIError, ErrorType::URIMalformed, &[]);
         };
+
+        // 9. Let S be UTF16EncodeCodePoint(V).
+        // e. Set R to the string-concatenation of R and S.
         let mut buffer = [0u16; 2];
         for decoded_code_point in utf8_view.chars() {
             decoded_builder.extend_from_slice(decoded_code_point.encode_utf16(&mut buffer));
         }
+
+        // f. Set k to k + 1.
         k += 1;
     }
+
+    // 4.a. Return R.
     Ok(Utf16String::from_utf16(&decoded_builder))
 }
 

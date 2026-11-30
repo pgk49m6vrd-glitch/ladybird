@@ -429,9 +429,8 @@ pub unsafe extern "C" fn js_compile_top_level_source_code_of_script(script: *mut
     source_code_into_abi(script.source_code())
 }
 
-/// top_level_source_code(SourceTextModule const&): like js_compile_top_level_source_code_of_script(), but null for a
-/// module with top-level await, whose body is compiled as an async function instead. Only the VM's thread may call
-/// this.
+/// top_level_source_code(SourceTextModule const&): like js_compile_top_level_source_code_of_script(), returning the
+/// source code of the module's top-level executable if present. Only the VM's thread may call this.
 ///
 /// # Safety
 ///

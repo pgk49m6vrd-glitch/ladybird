@@ -214,6 +214,7 @@ fn program_scope<'a>(tree: &'a SyntaxTree<'a>) -> ast::Scope<'a> {
 }
 
 /// A compiled script and what GlobalDeclarationInstantiation needs to run it.
+#[derive(Clone)]
 pub struct CompiledScript {
     pub executable: Arc<ExecutableData>,
     pub declarations: Arc<ScriptDeclarations>,

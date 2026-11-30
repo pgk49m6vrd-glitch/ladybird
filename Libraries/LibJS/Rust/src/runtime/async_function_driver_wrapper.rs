@@ -10,6 +10,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 
+use crate::bytecode::executable::Executable;
 use crate::gc::class::{GcCell, define_cell};
 use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::heap_function::create_heap_function;
@@ -19,10 +20,12 @@ use crate::layout::cell::Gc;
 use crate::layout::execution_context::ExecutionContext;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::completion::{Completion, CompletionType, ThrowCompletionOr};
+use crate::runtime::abstract_operations::call_function_object;
+use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
 use crate::runtime::generator_object::{GeneratingFunction, GeneratorObject, GeneratorState, IterationResult};
 use crate::runtime::native_function::NativeFunction;
 use crate::runtime::promise::{Promise, PromiseState, promise_resolve};
+use crate::runtime::promise_capability::PromiseCapability;
 use crate::runtime::realm::Realm;
 
 #[repr(C)]
@@ -31,6 +34,7 @@ pub struct AsyncFunctionDriverWrapper {
     base: Promise,
     generator_object: Cell<Gc<GeneratorObject>>,
     top_level_promise: Cell<Gc<Promise>>,
+    promise_capability: Cell<Option<Gc<PromiseCapability>>>,
     current_promise: Cell<Option<Gc<Promise>>>,
     #[gc(owned = "the context is the wrapper's own, which only the mutator takes back, and only its destructor frees")]
     suspended_execution_context: GcRefCell<Option<OwnedExecutionContext>>,
@@ -112,6 +116,7 @@ impl AsyncFunctionDriverWrapper {
             ),
             generator_object: Cell::new(generator_object),
             top_level_promise: Cell::new(top_level_promise),
+            promise_capability: Cell::new(None),
             current_promise: Cell::new(None),
             suspended_execution_context: GcRefCell::new(None),
             on_settled: Cell::new(None),
@@ -120,6 +125,84 @@ impl AsyncFunctionDriverWrapper {
         Self::run(wrapper, vm, Ok(IterationResult::new(value, false)));
 
         top_level_promise
+    }
+
+    // 27.7.5.2 AsyncBlockStart ( promiseCapability, asyncBody, asyncContext ), https://tc39.es/ecma262/#sec-asyncblockstart
+    /// Runs `executable` in `async_context` (already pushed as the running execution context) until it awaits,
+    /// completes, or throws, pops `async_context`, and settles `promise_capability` directly on completion.
+    pub fn start_async_block(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        promise_capability: Gc<PromiseCapability>,
+        executable: Gc<Executable>,
+        async_context: NonNull<ExecutionContext>,
+    ) {
+        // 2.a. Let result be Completion(Evaluation of asyncBody).
+        let result = vm.run_executable(async_context, executable, 0);
+        // SAFETY: `async_context` is the running execution context on the stack.
+        let context = unsafe { async_context.as_ref() };
+
+        let value = match result {
+            // 2.d. Remove asyncContext from the execution context stack and restore the previous running context.
+            // 2.g. Else, Assert: result.[[Type]] is throw. Perform ! Call(promiseCapability.[[Reject]], undefined, « result.[[Value]] »).
+            Err(exception) => {
+                vm.pop_execution_context();
+                call_function_object(vm, promise_capability.reject(), Value::UNDEFINED, &[exception]).must();
+                return;
+            }
+            Ok(value) if value.is_empty() => Value::UNDEFINED,
+            Ok(value) => value,
+        };
+
+        // 2.d-f. The async body finished without awaiting; pop asyncContext and resolve promiseCapability.
+        if context.yield_continuation.get() == ExecutionContext::NO_YIELD_CONTINUATION {
+            vm.pop_execution_context();
+            call_function_object(vm, promise_capability.resolve(), Value::UNDEFINED, &[value]).must();
+            return;
+        }
+
+        // The body suspended at an await; drive its continuations directly against promiseCapability.
+        let top_level_promise = promise_capability
+            .promise()
+            .downcast::<Promise>()
+            .expect("AsyncBlockStart promise capability wraps a Promise");
+        let generator_object = GeneratorObject::create_for_executable(vm, realm, executable, context.copy());
+        generator_object.set_generator_state(GeneratorState::SuspendedYield);
+        let wrapper = realm.create_object(vm, |defer_gc| AsyncFunctionDriverWrapper {
+            base: Promise::new(
+                defer_gc,
+                vm,
+                realm,
+                Self::CLASS,
+                realm.intrinsics().promise_prototype(vm),
+            ),
+            generator_object: Cell::new(generator_object),
+            top_level_promise: Cell::new(top_level_promise),
+            promise_capability: Cell::new(Some(promise_capability)),
+            current_promise: Cell::new(None),
+            suspended_execution_context: GcRefCell::new(None),
+            on_settled: Cell::new(None),
+            is_initial_execution: Cell::new(true),
+        });
+        Self::run(wrapper, vm, Ok(IterationResult::new(value, false)));
+        vm.pop_execution_context();
+    }
+
+    fn resolve_top_level(&self, vm: &Vm, value: Value) {
+        if let Some(capability) = self.promise_capability.get() {
+            call_function_object(vm, capability.resolve(), Value::UNDEFINED, &[value]).must();
+        } else {
+            // NB: Nothing else resolves an async function's promise, so it needs no resolving functions.
+            self.top_level_promise.get().resolve(vm, value);
+        }
+    }
+
+    fn reject_top_level(&self, vm: &Vm, reason: Value) {
+        if let Some(capability) = self.promise_capability.get() {
+            call_function_object(vm, capability.reject(), Value::UNDEFINED, &[reason]).must();
+        } else {
+            self.top_level_promise.get().reject(vm, reason);
+        }
     }
 
     fn suspended_execution_context(&self) -> NonNull<ExecutionContext> {
@@ -282,8 +365,7 @@ impl AsyncFunctionDriverWrapper {
             if result.done {
                 // AsyncBlockStart resolves return completions via promiseCapability.[[Resolve]], which adopts returned
                 // thenables without turning `return value;` into `return await value;`.
-                // NB: Nothing else resolves the promise, so it needs no resolving functions.
-                this.top_level_promise.get().resolve(vm, promise_value);
+                this.resolve_top_level(vm, promise_value);
                 break Ok(());
             }
 
@@ -329,7 +411,7 @@ impl AsyncFunctionDriverWrapper {
         };
 
         if let Err(throw) = result {
-            this.top_level_promise.get().reject(vm, throw.value());
+            this.reject_top_level(vm, throw.value());
         }
     }
 }

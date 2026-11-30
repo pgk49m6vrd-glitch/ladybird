@@ -7,6 +7,7 @@
 use core::cell::Cell;
 use core::ops::Deref;
 
+use ak::ScopeGuard;
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, define_cell};
@@ -76,7 +77,7 @@ impl Deref for CyclicModule {
 //       Badges cannot be used because other hosts must be able to call this (and it is called recursively)
 pub const CYCLIC_MODULE_METHODS: ModuleMethods = ModuleMethods {
     link: |module, vm| as_cyclic_module(module).link(vm),
-    evaluate: |module, vm| as_cyclic_module(module).evaluate(vm),
+    evaluate: |module, vm| Ok(as_cyclic_module(module).evaluate(vm)),
     load_requested_modules: |module, vm, host_defined| {
         as_cyclic_module(module).load_requested_modules(vm, host_defined)
     },
@@ -194,8 +195,8 @@ impl CyclicModule {
         // 4. Perform InnerModuleLoading(state, module).
         inner_module_loading(vm, state, self.as_gc());
 
-        // NOTE: This is likely a spec bug, see https://matrixlogs.bakkot.com/WHATWG/2023-02-13#L1
-        // FIXME: 5. Return pc.[[Promise]].
+        // 5. Return pc.[[Promise]].
+        // AD-HOC: Return the promise capability so hosts (e.g. LibWeb's WebIDL::react_to_promise) can react to it directly.
         promise_capability
     }
 
@@ -368,35 +369,38 @@ impl CyclicModule {
     }
 
     // 16.2.1.5.3 Evaluate ( ), https://tc39.es/ecma262/#sec-moduleevaluation
-    fn evaluate(&self, vm: &Vm) -> ThrowCompletionOr<Gc<PromiseCapability>> {
+    fn evaluate(&self, vm: &Vm) -> Gc<PromiseCapability> {
         // 1. Assert: This call to Evaluate is not happening at the same time as another call to Evaluate within the surrounding agent.
-        // FIXME: Verify this somehow
+        assert!(!vm.is_evaluating_module());
+        vm.set_evaluating_module(true);
+        let _evaluating_guard = ScopeGuard::new(|| vm.set_evaluating_module(false));
+
+        let mut module = self.as_cyclic_module_gc();
 
         // 2. Assert: module.[[Status]] is one of linked, evaluating-async, or evaluated.
         assert!(matches!(
-            self.status(),
+            module.status(),
             ModuleStatus::Linked | ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated
         ));
 
         // 3. If module.[[Status]] is either evaluating-async or evaluated, then
-        if matches!(self.status(), ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated)
-            && self.cycle_root.get() != Some(self.as_cyclic_module_gc())
-        {
+        if matches!(module.status(), ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated) {
             // a. If module.[[CycleRoot]] is not empty, then
-            if let Some(cycle_root) = self.cycle_root.get() {
+            if let Some(cycle_root) = module.cycle_root.get() {
                 // i. Set module to module.[[CycleRoot]].
-                // NOTE: This will continue this function with module.[[CycleRoot]]
-                return cycle_root.evaluate(vm);
+                module = cycle_root;
             }
             // b. Else,
-            // i. Assert: module.[[Status]] is evaluated and module.[[EvaluationError]] is a throw completion.
-            assert!(self.status() == ModuleStatus::Evaluated && self.evaluation_error.get().is_some());
+            else {
+                // i. Assert: module.[[Status]] is evaluated and module.[[EvaluationError]] is a throw completion.
+                assert!(module.status() == ModuleStatus::Evaluated && module.evaluation_error.get().is_some());
+            }
         }
 
         // 4. If module.[[TopLevelCapability]] is not empty, then
-        if let Some(top_level_capability) = self.top_level_capability.get() {
+        if let Some(top_level_capability) = module.top_level_capability.get() {
             // a. Return module.[[TopLevelCapability]].[[Promise]].
-            return Ok(top_level_capability);
+            return top_level_capability;
         }
 
         // 5. Let stack be a new empty List.
@@ -407,17 +411,17 @@ impl CyclicModule {
         // 6. Let capability be ! NewPromiseCapability(%Promise%).
         // 7. Set module.[[TopLevelCapability]] to capability.
         let capability = new_intrinsic_promise_capability(vm, realm);
-        self.top_level_capability.set(Some(capability));
+        module.top_level_capability.set(Some(capability));
 
         // 8. Let result be Completion(InnerModuleEvaluation(module, stack, 0)).
-        let result = self.inner_module_evaluation(vm, &stack, 0);
+        let result = module.inner_module_evaluation(vm, &stack, 0);
 
         // 9. If result is an abrupt completion, then
         if let Err(error) = result {
             // a. For each Cyclic Module Record m of stack, do
             for index in 0..stack.len() {
-                let module = stack.get(index).expect("the index is in bounds");
-                let Some(cyclic_module) = module.as_cyclic_module() else {
+                let stacked_module = stack.get(index).expect("the index is in bounds");
+                let Some(cyclic_module) = stacked_module.as_cyclic_module() else {
                     continue;
                 };
 
@@ -432,10 +436,10 @@ impl CyclicModule {
             }
 
             // b. Assert: module.[[Status]] is evaluated.
-            assert_eq!(self.status(), ModuleStatus::Evaluated);
+            assert_eq!(module.status(), ModuleStatus::Evaluated);
 
             // c. Assert: module.[[EvaluationError]] is result.
-            let evaluation_error = self.evaluation_error.get().expect("the module has an evaluation error");
+            let evaluation_error = module.evaluation_error.get().expect("the module has an evaluation error");
             assert!(same_value(evaluation_error, error.value()));
 
             // d. Perform ! Call(capability.[[Reject]], undefined, « result.[[Value]] »).
@@ -445,16 +449,16 @@ impl CyclicModule {
         else {
             // a. Assert: module.[[Status]] is either evaluating-async or evaluated.
             assert!(matches!(
-                self.status(),
+                module.status(),
                 ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated
             ));
             // b. Assert: module.[[EvaluationError]] is empty.
-            assert!(self.evaluation_error.get().is_none());
+            assert!(module.evaluation_error.get().is_none());
 
             // c. If _module_.[[Status]] is ~evaluated~, then
-            if self.status() == ModuleStatus::Evaluated {
+            if module.status() == ModuleStatus::Evaluated {
                 // i. Assert: _module_.[[AsyncEvaluationOrder]] is either ~unset~ or ~done~.
-                assert!(self.async_evaluation_order.get().is_none());
+                assert!(module.async_evaluation_order.get().is_none());
 
                 // ii. NOTE: _module_.[[AsyncEvaluationOrder]] is ~done~ if and only if _module_ had already been evaluated and
                 //     that evaluation was asynchronous.
@@ -469,7 +473,7 @@ impl CyclicModule {
 
         // 11. Return capability.[[Promise]].
         // AD-HOC: Return the promise capability and let the caller unwrap the promise
-        Ok(capability)
+        capability
     }
 
     // 16.2.1.5.2.1 InnerModuleEvaluation ( module, stack, index ), https://tc39.es/ecma262/#sec-innermoduleevaluation
@@ -1189,7 +1193,7 @@ pub fn continue_dynamic_import(
     );
 
     // 8. Perform PerformPromiseThen(loadPromise, linkAndEvaluate, onRejected).
-    // FIXME: This is likely a spec bug, see load_requested_modules.
+    // AD-HOC: `load_requested_modules()` returns the PromiseCapability directly (see above).
     promise_of(load_promise).perform_then(
         vm,
         Value::from_object(link_and_evaluate),

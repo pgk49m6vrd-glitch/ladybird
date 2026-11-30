@@ -695,6 +695,7 @@ pub struct Vm {
     keeps_long_stack_traces: Cell<bool>,
     loaded_modules: OnceCell<Gc<LoadedModules>>,
     module_execution_depth: Cell<u32>,
+    evaluating_module: Cell<bool>,
     module_async_evaluation_count: Cell<u64>, // [[ModuleAsyncEvaluationCount]]
     /// The id the next PrivateEnvironment gives its names. It starts at one such that 0 can be invalid / default
     /// initialized.
@@ -877,6 +878,7 @@ impl Vm {
             keeps_long_stack_traces: Cell::new(false),
             loaded_modules: OnceCell::new(),
             module_execution_depth: Cell::new(0),
+            evaluating_module: Cell::new(false),
             module_async_evaluation_count: Cell::new(0),
             intrinsic_accessors: RefCell::new(HashMap::default()),
             debugger: RefCell::new(None),
@@ -2233,6 +2235,14 @@ impl Vm {
         self.module_execution_depth.get() > 0
     }
 
+    pub fn is_evaluating_module(&self) -> bool {
+        self.evaluating_module.get()
+    }
+
+    pub fn set_evaluating_module(&self, evaluating: bool) {
+        self.evaluating_module.set(evaluating);
+    }
+
     pub fn increment_module_async_evaluation_count(&self) -> u64 {
         let count = self.module_async_evaluation_count.get();
         self.module_async_evaluation_count.set(count + 1);
@@ -2882,18 +2892,23 @@ impl Vm {
         import_meta
     }
 
-    fn get_stored_module(&self, filename: &str, module_type: &str) -> Option<Gc<Module>> {
+    fn get_stored_module(&self, realm: Gc<Realm>, filename: &str, module_type: &str) -> Option<Gc<Module>> {
         // Note the spec says:
         // If this operation is called multiple times with the same (referrer, specifier) pair and it performs
         // FinishLoadingImportedModule(referrer, specifier, payload, result) where result is a normal completion,
         // then it must perform FinishLoadingImportedModule(referrer, specifier, payload, result) with the same result each time.
-        // Because `filename` is already canonicalized relative to `referrer`, matching on `(filename, module_type)`
-        // guarantees both consistent caching per (referrer, specifier) and distinct entries for JS vs JSON modules.
+        // Because `filename` is already canonicalized relative to `referrer`, matching on `(realm, filename, module_type)`
+        // guarantees consistent caching per (referrer, specifier), distinct entries for JS vs JSON modules, and
+        // isolation across realms within the same VM.
         self.loaded_modules()
             .stored_modules
             .borrow()
             .iter()
-            .find(|stored_module| stored_module.filename == filename && stored_module.module_type == module_type)
+            .find(|stored_module| {
+                stored_module.module.realm() == realm
+                    && stored_module.filename == filename
+                    && stored_module.module_type == module_type
+            })
             .map(|stored_module| stored_module.module)
     }
 
@@ -2914,7 +2929,7 @@ impl Vm {
         let filename = module.filename().to_string();
         if !filename.is_empty() {
             let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), "");
-            if self.get_stored_module(&absolute_filename, "").is_none() {
+            if self.get_stored_module(module.realm(), &absolute_filename, "").is_none() {
                 // Register the entry module before loading dependencies so self-imports resolve to this Module Record.
                 self.store_module(
                     ImportedModuleReferrer::CyclicModule(module),
@@ -2999,24 +3014,25 @@ impl Vm {
             .map(|attribute| Utf16View::of_string(&attribute.value).to_utf8())
             .unwrap_or_default();
 
-        let base_filename = match referrer {
-            ImportedModuleReferrer::Realm(_) => {
+        let (base_filename, referrer_realm) = match referrer {
+            ImportedModuleReferrer::Realm(realm) => {
                 // Generally within ECMA262 we always get a referencing_script_or_module. However, ShadowRealm gives an explicit null.
                 // To get around this is we attempt to get the active script_or_module otherwise we might start loading "random" files from the working directory.
-                match vm.get_active_script_or_module() {
+                let base_filename = match vm.get_active_script_or_module() {
                     ScriptOrModule::Empty => ".".to_string(),
                     ScriptOrModule::Script(script) => script.filename().to_string(),
                     ScriptOrModule::Module(module) => module.filename().to_string(),
-                }
+                };
+                (base_filename, realm)
             }
-            ImportedModuleReferrer::Script(script) => script.filename().to_string(),
-            ImportedModuleReferrer::CyclicModule(module) => module.filename().to_string(),
+            ImportedModuleReferrer::Script(script) => (script.filename().to_string(), script.realm()),
+            ImportedModuleReferrer::CyclicModule(module) => (module.filename().to_string(), module.realm()),
         };
 
         let filename = lexical_path::absolute_path(&lexical_path::dirname(&base_filename), &module_specifier);
         let filename = resolve_module_filename(&filename, &module_type);
 
-        if let Some(loaded_module) = vm.get_stored_module(&filename, &module_type) {
+        if let Some(loaded_module) = vm.get_stored_module(referrer_realm, &filename, &module_type) {
             finish_loading_imported_module(vm, referrer, module_request, payload, Ok(loaded_module));
             return;
         }

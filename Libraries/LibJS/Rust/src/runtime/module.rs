@@ -395,7 +395,12 @@ impl Module {
     // 16.2.1.10 GetModuleNamespace ( module ), https://tc39.es/ecma262/#sec-getmodulenamespace
     pub fn get_module_namespace(&self, vm: &Vm) -> Gc<Object> {
         // 1. Assert: If module is a Cyclic Module Record, then module.[[Status]] is not NEW or UNLINKED.
-        // FIXME: Spec bug: https://github.com/tc39/ecma262/issues/3114
+        // NOTE: Per https://github.com/tc39/ecma262/issues/3114, circular namespace re-exports can reach
+        //       GetModuleNamespace() during InnerModuleLinking on a sibling Cyclic Module Record whose status
+        //       is still UNLINKED, so we only assert that loading has finished (not NEW).
+        if let Some(cyclic_module) = self.as_cyclic_module() {
+            assert_ne!(cyclic_module.status(), crate::runtime::cyclic_module::ModuleStatus::New);
+        }
 
         // 2. Let namespace be module.[[Namespace]].
         // 3. If namespace is EMPTY, then

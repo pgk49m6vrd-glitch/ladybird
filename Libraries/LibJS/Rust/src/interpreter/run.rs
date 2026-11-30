@@ -352,7 +352,8 @@ impl Vm {
         // 15. Assert: The execution context stack is not empty.
         assert!(!vm.execution_context_stack_is_empty());
 
-        // FIXME: 16. Resume the context that is now on the top of the execution context stack as the running execution context.
+        // 16. Resume the context that is now on the top of the execution context stack as the running execution context.
+        // NOTE: `pop_execution_context()` restores the previous top context and its realm as the running context.
 
         vm.head.finish_execution_generation();
 
@@ -360,10 +361,9 @@ impl Vm {
         result
     }
 
+    /// Host entry point for loading, linking, evaluating, and draining jobs for a standalone Source Text Module Record.
+    /// Module caching in `link_and_eval_module` is scoped per realm so runs in distinct realms remain isolated.
     pub fn run_module(&self, module: Gc<SourceTextModule>) -> ThrowCompletionOr<Gc<Promise>> {
-        // FIXME: This is not a entry point as defined in the spec, but is convenient.
-        //        To avoid work we use link_and_eval_module however that can already be
-        //        dangerous if the vm loaded other modules.
         let evaluation = Root::new(self, self.link_and_eval_module(module.upcast())?);
 
         self.run_queued_promise_jobs();

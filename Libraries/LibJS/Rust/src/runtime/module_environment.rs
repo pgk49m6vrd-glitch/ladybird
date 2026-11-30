@@ -161,7 +161,23 @@ impl ModuleEnvironment {
         // 1. Assert: envRec does not already have a binding for N.
         assert!(self.get_indirect_binding(&name).is_none());
         // 2. Assert: When M.[[Environment]] is instantiated it will have a direct binding for N2.
-        // FIXME: I don't know what this means or how to check it.
+        if let Some(target_module) = module {
+            if let Some(target_env) = environment_of_module(target_module) {
+                let target_module_environment = target_env
+                    .downcast::<ModuleEnvironment>()
+                    .expect("a module's environment is a module environment");
+                debug_assert!(
+                    target_module_environment
+                        .base
+                        .declarative_find_binding_and_index(&binding_name)
+                        .is_some()
+                );
+            } else if let Some(source_text_module) =
+                target_module.downcast::<crate::runtime::source_text_module::SourceTextModule>()
+            {
+                debug_assert!(source_text_module.has_local_export_binding(&binding_name));
+            }
+        }
 
         // 3. Create an immutable indirect binding in envRec for N that references M and N2 as its target binding and record that the binding is initialized.
         // Note: We use the fact that the binding is in this map as it being initialized.

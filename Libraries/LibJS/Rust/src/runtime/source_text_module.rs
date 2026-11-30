@@ -27,12 +27,13 @@ use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
 use crate::parser_error::ParserError;
-use crate::runtime::abstract_operations::{call, call_function_object, dispose_resources};
+use crate::runtime::abstract_operations::{call_function_object, dispose_resources};
+use crate::runtime::async_function_driver_wrapper::AsyncFunctionDriverWrapper;
 use crate::runtime::completion::{Completion, CompletionType, Must, ThrowCompletionOr};
 use crate::runtime::cyclic_module::{CYCLIC_MODULE_METHODS, CyclicModule, ModuleStatus};
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::EcmascriptFunctionObject;
-use crate::runtime::environment::{Environment, InitializeBindingHint};
+use crate::runtime::environment::InitializeBindingHint;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::module::{
@@ -43,7 +44,7 @@ use crate::runtime::module_environment::ModuleEnvironment;
 use crate::runtime::module_request::ModuleRequest;
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::promise_capability::PromiseCapability;
-use crate::runtime::shared_function_instance_data::{FunctionKind, SharedFunctionInstanceData};
+use crate::runtime::shared_function_instance_data::SharedFunctionInstanceData;
 use crate::source_code::SourceCode;
 use crate::utf16::Utf16View;
 
@@ -100,7 +101,6 @@ pub struct SourceTextModule {
     default_export_binding_name: Option<Utf16FlyString>,
 
     executable: Cell<Option<Gc<Executable>>>,
-    tla_shared_data: Option<Gc<SharedFunctionInstanceData>>,
     /// What the module's functions compile themselves from when they are first called.
     #[gc(untraced)]
     source_code: Rc<SourceCode>,
@@ -269,12 +269,6 @@ impl SourceTextModule {
         let requested_modules = requested_modules.iter().map(ModuleRequest::from_frontend).collect();
         let executable = Executable::create_with_source_code(vm, executable, Some(&source_code));
 
-        let (executable, tla_shared_data) = if has_top_level_await {
-            (None, Some(Self::create_top_level_await_shared_data(vm, executable)))
-        } else {
-            (Some(executable), None)
-        };
-
         let module = vm.heap().allocate(|defer_gc| SourceTextModule {
             base: CyclicModule::new(
                 defer_gc,
@@ -301,39 +295,11 @@ impl SourceTextModule {
                 .map(|(&shared_data, name)| FunctionToInitialize { shared_data, name })
                 .collect(),
             default_export_binding_name: default_export_binding_name.as_ref().map(fly_string_of),
-            executable: Cell::new(executable),
-            tla_shared_data,
+            executable: Cell::new(Some(executable)),
             source_code,
         });
-        assert!(
-            module.executable.get().is_some() || module.tla_shared_data.is_some_and(|data| data.executable().is_some())
-        );
+        assert!(module.executable.get().is_some());
         module
-    }
-
-    /// The shared data of the async function whose body is that of a module with top-level await.
-    fn create_top_level_await_shared_data(
-        vm: &Vm,
-        top_level_await_executable: Gc<Executable>,
-    ) -> Gc<SharedFunctionInstanceData> {
-        // NB: As an arrow function, the wrapper has no this binding, so GetThisEnvironment finds the module Environment
-        //     Record, as it does for the code that AsyncBlockStart evaluates in moduleContext.
-        let tla_shared_data = SharedFunctionInstanceData::create_without_compile_input(
-            vm,
-            FunctionKind::Async,
-            Utf16FlyString::from_utf8("module code with top-level await"),
-            0,
-            0,
-            true,
-            true,
-            true,
-            Vec::new(),
-        );
-        tla_shared_data.set_is_module_wrapper(true);
-        tla_shared_data.set_uses_this(true);
-        tla_shared_data.set_function_environment_needed(true);
-        tla_shared_data.set_executable(Some(top_level_await_executable));
-        tla_shared_data
     }
 
     pub fn import_meta(&self) -> Option<Gc<Object>> {
@@ -344,15 +310,16 @@ impl SourceTextModule {
         self.import_meta.set(Some(import_meta));
     }
 
-    /// The executable of the module's body, which a module with top-level await does not have, as its body compiles to
-    /// an async function instead.
+    /// The executable of the module's body.
     pub fn cached_executable(&self) -> Option<Gc<Executable>> {
         self.executable.get()
     }
 
-    /// The shared data of the async function whose executable is the body of a module with top-level await.
-    pub fn top_level_await_shared_data(&self) -> Option<Gc<SharedFunctionInstanceData>> {
-        self.tla_shared_data
+    /// Whether `binding_name` is a local binding exported directly by this module.
+    pub(crate) fn has_local_export_binding(&self, binding_name: &Utf16FlyString) -> bool {
+        self.local_export_entries
+            .iter()
+            .any(|entry| entry.local_or_import_name.as_ref() == Some(binding_name))
     }
 
     // 16.2.1.7.2.1 GetExportedNames ( [ exportStarSet ] ), https://tc39.es/ecma262/#sec-getexportednames
@@ -366,7 +333,7 @@ impl SourceTextModule {
         // 3. If exportStarSet contains module, then
         if (0..export_star_set.len()).any(|index| export_star_set.get(index) == Some(self.as_gc())) {
             // a. Assert: We've reached the starting point of an export * circularity.
-            // FIXME: How do we check that?
+            debug_assert!(!export_star_set.is_empty());
 
             // b. Return a new empty List.
             return Vec::new();
@@ -381,7 +348,7 @@ impl SourceTextModule {
         // 6. For each ExportEntry Record e of module.[[LocalExportEntries]], do
         for entry in &self.local_export_entries {
             // a. Assert: module provides the direct binding for this export.
-            // FIXME: How do we check that?
+            debug_assert!(entry.module_request.is_none() && entry.local_or_import_name.is_some());
 
             // b. Assert: e.[[ExportName]] is not null.
             // c. Append e.[[ExportName]] to exportedNames.
@@ -390,8 +357,11 @@ impl SourceTextModule {
 
         // 7. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
         for entry in &self.indirect_export_entries {
-            // a. a. Assert: module imports a specific binding for this export.
-            // FIXME: How do we check that?
+            // a. Assert: module imports a specific binding for this export.
+            debug_assert!(
+                entry.module_request.is_some()
+                    && (entry.kind == ExportEntryKind::ModuleRequestAll || entry.local_or_import_name.is_some())
+            );
 
             // b. Assert: e.[[ExportName]] is not null.
             // c. Append e.[[ExportName]] to exportedNames.
@@ -761,7 +731,7 @@ impl SourceTextModule {
             }
 
             // i. Assert: module provides the direct binding for this export.
-            // FIXME: What does this mean?
+            debug_assert!(entry.module_request.is_none() && entry.local_or_import_name.is_some());
 
             // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
             return ResolvedBinding {
@@ -790,7 +760,7 @@ impl SourceTextModule {
             // iii. If e.[[ImportName]] is all, then
             if entry.kind == ExportEntryKind::ModuleRequestAll {
                 // 1. Assert: module does not provide the direct binding for this export.
-                // FIXME: What does this mean? / How do we check this
+                debug_assert!(entry.module_request.is_some() && entry.local_or_import_name.is_none());
 
                 // 2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: NAMESPACE }.
                 return ResolvedBinding {
@@ -801,7 +771,7 @@ impl SourceTextModule {
             }
             // iv. Else,
             // 1. Assert: module imports a specific binding for this export.
-            // FIXME: What does this mean? / How do we check this
+            debug_assert!(entry.module_request.is_some() && entry.local_or_import_name.is_some());
 
             // 2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
             return imported_module.resolve_export_with_resolve_set(
@@ -816,7 +786,12 @@ impl SourceTextModule {
         // 7. If exportName is "default", then
         if *export_name == Utf16FlyString::from_utf8("default") {
             // a. Assert: A default export was not explicitly defined by this module.
-            // FIXME: What does this mean? / How do we check this
+            debug_assert!(
+                self.local_export_entries
+                    .iter()
+                    .chain(&self.indirect_export_entries)
+                    .all(|entry| entry.export_name.as_ref() != Some(export_name))
+            );
 
             // b. Return null.
             return ResolvedBinding::null();
@@ -859,7 +834,7 @@ impl SourceTextModule {
             // iii. Else,
             else {
                 // 1. Assert: There is more than one * export that includes the requested name.
-                // FIXME: Assert this
+                debug_assert!(self.star_export_entries.len() > 1 && entry_index > 0);
 
                 // 2. If resolution.[[Module]] and starResolution.[[Module]] are not the same Module Record, return AMBIGUOUS.
                 if resolution.module != star_resolution.module {
@@ -888,15 +863,10 @@ impl SourceTextModule {
     // 16.2.1.6.5 ExecuteModule ( [ capability ] ), https://tc39.es/ecma262/#sec-source-text-module-record-execute-module
     // 9.1.1.1.2 ExecuteModule ( [ capability ] ), https://tc39.es/proposal-explicit-resource-management/#sec-source-text-module-record-execute-module
     pub(crate) fn execute_module(&self, vm: &Vm, capability: Option<Gc<PromiseCapability>>) -> ThrowCompletionOr<()> {
-        assert!(self.has_top_level_await() || self.executable.get().is_some());
+        let executable = self.executable.get().expect("a module has an executable");
 
-        let (registers_and_locals_count, constant_count) = match self.executable.get() {
-            Some(executable) => (
-                executable.registers_and_locals_count(),
-                u32::try_from(executable.constants().len()).expect("the constant count fits in u32"),
-            ),
-            None => (0, 0),
-        };
+        let registers_and_locals_count = executable.registers_and_locals_count();
+        let constant_count = u32::try_from(executable.constants().len()).expect("the constant count fits in u32");
 
         // 1. Let moduleContext be a new ECMAScript code execution context.
         let stack = vm.interpreter_stack();
@@ -944,10 +914,6 @@ impl SourceTextModule {
             vm.push_execution_context_checking_stack_space(module_context)?;
 
             // c. Let result be the result of evaluating module.[[ECMAScriptCode]].
-            let executable = self
-                .executable
-                .get()
-                .expect("a module without top-level await has an executable");
             let mut result = match vm.run_executable(module_context, executable, 0) {
                 Err(exception) => Completion::new(CompletionType::Throw, exception),
                 Ok(value) if value.is_empty() => Completion::normal(Value::UNDEFINED),
@@ -970,10 +936,9 @@ impl SourceTextModule {
             }
 
             // f. Suspend moduleContext and remove it from the execution context stack.
-            vm.pop_execution_context();
-
             // g. Resume the context that is now on the top of the execution context stack as the running execution context.
-            // FIXME: We don't have resume yet.
+            // NOTE: `pop_execution_context()` restores the previous top context and its realm as the running context.
+            vm.pop_execution_context();
 
             // h. If result is an abrupt completion, then
             if result.is_error() {
@@ -987,38 +952,11 @@ impl SourceTextModule {
             let capability = capability.expect("a module with top-level await is executed with a capability");
 
             // b. Perform AsyncBlockStart(capability, module.[[ECMAScriptCode]], moduleContext).
-
-            // AD-HOC: We implement asynchronous execution via synthetic generator functions,
-            //         so we fake "AsyncBlockStart" here by creating an async function to wrap
-            //         the top-level module code.
-            // FIXME: Improve this situation, so we can match the spec better.
-
-            // NOTE: Like AsyncBlockStart, we need to push/pop the moduleContext around the function construction to ensure that
-            //       the async execution context captures the module execution context.
-            vm.push_execution_context(module_context);
-
-            let module_wrapper_function = EcmascriptFunctionObject::create_from_function_data(
-                vm,
-                self.realm(),
-                self.tla_shared_data
-                    .expect("a module with top-level await has the shared data of its wrapper"),
-                Some(environment.upcast::<Environment>()),
-                None,
-            );
-
-            vm.pop_execution_context();
-
-            let result = call(vm, Value::from_object(module_wrapper_function), Value::UNDEFINED, &[]);
-
-            // AD-HOC: This is basically analogous to what AsyncBlockStart would do.
-            match result {
-                Err(error) => {
-                    call_function_object(vm, capability.reject(), Value::UNDEFINED, &[error.value()]).must();
-                }
-                Ok(value) => {
-                    call_function_object(vm, capability.resolve(), Value::UNDEFINED, &[value]).must();
-                }
+            if let Err(error) = vm.push_execution_context_checking_stack_space(module_context) {
+                call_function_object(vm, capability.reject(), Value::UNDEFINED, &[error.value()]).must();
+                return Ok(());
             }
+            AsyncFunctionDriverWrapper::start_async_block(vm, self.realm(), capability, executable, module_context);
         }
 
         // 11. Return unused.

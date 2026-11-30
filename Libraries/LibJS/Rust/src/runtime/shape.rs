@@ -9,6 +9,7 @@ use core::mem::ManuallyDrop;
 use core::ops::ControlFlow;
 use std::collections::{HashMap, HashSet};
 
+use ak::Utf16FlyString;
 use indexmap::IndexMap;
 
 use crate::gc::class::{GcCell, define_cell};
@@ -32,14 +33,71 @@ use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::realm::Realm;
 use crate::runtime::special_property_cache::SpecialPropertyCache;
+use crate::runtime::symbol::Symbol;
 use crate::runtime::watchpoint_set::WatchpointSet;
 
 type RandomState = foldhash::fast::RandomState;
 
+/// A transition table key that keeps no GC cells alive. Numbers and interned strings hold no GC cells, while symbols
+/// are keyed by their address and verified against `WeakTransitionTarget::key_symbol` on lookup so dead or moved
+/// symbols are pruned rather than matched by address reuse.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct TransitionKey {
-    pub property_key: PropertyKey,
-    pub attributes: PropertyAttributes,
+enum WeakPropertyKey {
+    Number(u32),
+    String(Utf16FlyString),
+    SymbolAddress(usize),
+}
+
+impl WeakPropertyKey {
+    fn from_property_key(property_key: &PropertyKey) -> Self {
+        if property_key.is_number() {
+            Self::Number(property_key.as_number())
+        } else if property_key.is_string() {
+            Self::String(property_key.as_string().clone())
+        } else {
+            Self::SymbolAddress(property_key.as_symbol().as_ptr().addr())
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct WeakTransitionKey {
+    property_key: WeakPropertyKey,
+    attributes: PropertyAttributes,
+}
+
+struct WeakTransitionTarget {
+    shape: GcWeak<Shape>,
+    key_symbol: Option<GcWeak<Symbol>>,
+}
+
+impl WeakTransitionTarget {
+    fn new(vm: &Vm, property_key: &PropertyKey, shape: Gc<Shape>) -> Self {
+        Self::from_weak_shape(vm, property_key, GcWeak::new(vm.heap(), shape))
+    }
+
+    fn from_weak_shape(vm: &Vm, property_key: &PropertyKey, shape: GcWeak<Shape>) -> Self {
+        Self {
+            shape,
+            key_symbol: property_key
+                .is_symbol()
+                .then(|| GcWeak::new(vm.heap(), property_key.as_symbol())),
+        }
+    }
+
+    fn shape(&self) -> Option<Gc<Shape>> {
+        self.shape.get()
+    }
+
+    fn get_for_key(&self, property_key: &PropertyKey) -> Option<Gc<Shape>> {
+        let shape = self.shape.get()?;
+        if property_key.is_symbol()
+            && self.key_symbol.as_ref().and_then(GcWeak::get) != Some(property_key.as_symbol())
+        {
+            return None;
+        }
+        Some(shape)
+    }
 }
 
 /// The bits of Shape::flags, the flags of a shape that are not its forward transition storage.
@@ -67,7 +125,7 @@ enum PropertyCountChange {
 }
 
 type PropertyTable = IndexMap<PropertyKey, PropertyMetadata, RandomState>;
-type ForwardTransitionMap = HashMap<TransitionKey, GcWeak<Shape>, RandomState>;
+type ForwardTransitionMap = HashMap<WeakTransitionKey, WeakTransitionTarget, RandomState>;
 
 /// The properties of a dictionary shape, which it changes in place. A shape keeps it where other shapes keep their
 /// descriptor array.
@@ -99,14 +157,9 @@ struct ShapeExtra {
     rare_data: GcRefCell<Option<Box<RareData>>>,
 }
 
-// SAFETY: Visits the keys of the forward transitions, the caches and the rare data. The shapes of transitions are weak.
+// SAFETY: Visits the caches and the rare data. Forward transition keys and target shapes are weak.
 unsafe impl Trace for ShapeExtra {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // FIXME: The forward transition keys should be weak, but we have to mark them for now in case they go stale.
-        // SAFETY: Nothing writes the transitions while a collection traces them.
-        for transition_key in unsafe { self.forward_transitions.borrow_for_trace() }.keys() {
-            transition_key.property_key.trace(visitor);
-        }
         self.property_iterator_cache.trace(visitor);
         self.special_property_cache.trace(visitor);
         self.rare_data.trace(visitor);
@@ -118,7 +171,7 @@ struct RareData {
     /// Keyed by the address of the new prototype, which is only compared. A transition's shape keeps its prototype
     /// alive, so the shape of an entry whose prototype died is dead as well, and the entry is pruned when found.
     prototype_transitions: HashMap<usize, GcWeak<Shape>, RandomState>,
-    delete_transitions: HashMap<PropertyKey, GcWeak<Shape>, RandomState>,
+    delete_transitions: HashMap<WeakPropertyKey, WeakTransitionTarget, RandomState>,
     child_prototype_shapes: Vec<GcWeak<Shape>>,
     own_string_keys: Option<OwnStringKeys>,
     assign_copy: Option<AssignCopy>,
@@ -295,15 +348,10 @@ unsafe impl Trace for OwnStringKeys {
     }
 }
 
-// SAFETY: Visits the keys of delete transitions, the own string keys, the assign copy, the shapes of integrity levels and
-// the watchpoint sets of slots. The shapes of transitions and child prototype shapes are weak, and so are the keys of
-// prototype transitions, which are only compared.
+// SAFETY: Visits the own string keys, the assign copy, the shapes of integrity levels and the watchpoint sets of slots.
+// The shapes and keys of transitions and child prototype shapes are weak.
 unsafe impl Trace for RareData {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // FIXME: The delete transition keys should be weak, but we have to mark them for now in case they go stale.
-        for property_key in self.delete_transitions.keys() {
-            property_key.trace(visitor);
-        }
         self.own_string_keys.trace(visitor);
         // NB: The shapes and watchpoint sets are visited as owned slots, so that a collection that moves them rewrites
         //     them here rather than keeping them where they are.
@@ -623,11 +671,7 @@ impl Shape {
     }
 
     /// The extra of this shape, which it gets now if it had none, and which takes over its forward transition.
-    fn ensure_extra(&self) -> &ShapeExtra {
-        #[cfg_attr(
-            ladybird_gc_lints,
-            expect(gc_container_on_stack, reason = "nothing is allocated before the shape owns the map")
-        )]
+    fn ensure_extra(&self, vm: &Vm) -> &ShapeExtra {
         let mut forward_transitions = ForwardTransitionMap::default();
         match self.storage.state() {
             ShapeStorageState::Extra(extra) => return extra,
@@ -637,12 +681,14 @@ impl Shape {
                     .descriptors()
                     .expect("the target of a transition has descriptors")
                     .property_at_enum_index(self.property_count());
+                let transition_target =
+                    WeakTransitionTarget::from_weak_shape(vm, &property_key, self.storage.clone_put_transition());
                 forward_transitions.insert(
-                    TransitionKey {
-                        property_key,
+                    WeakTransitionKey {
+                        property_key: WeakPropertyKey::from_property_key(&property_key),
                         attributes,
                     },
-                    self.storage.clone_put_transition(),
+                    transition_target,
                 );
             }
         }
@@ -665,7 +711,7 @@ impl Shape {
     }
 
     fn with_rare_data<R>(&self, vm: &Vm, callback: impl FnOnce(&mut RareData) -> R) -> R {
-        let mut rare_data = self.ensure_extra().rare_data.borrow_mut(vm);
+        let mut rare_data = self.ensure_extra(vm).rare_data.borrow_mut(vm);
         callback(rare_data.get_or_insert_with(Box::default))
     }
 
@@ -706,7 +752,12 @@ impl Shape {
                 reaches_depth_limit(target);
             }
             ShapeStorageState::Extra(extra) => {
-                for target in extra.forward_transitions.borrow().values().filter_map(GcWeak::get) {
+                for target in extra
+                    .forward_transitions
+                    .borrow()
+                    .values()
+                    .filter_map(WeakTransitionTarget::shape)
+                {
                     if reaches_depth_limit(target) {
                         break;
                     }
@@ -716,7 +767,12 @@ impl Shape {
         longest
     }
 
-    fn get_or_prune_cached_forward_transition(&self, vm: &Vm, key: &TransitionKey) -> Option<Gc<Shape>> {
+    fn get_or_prune_cached_forward_transition(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        attributes: PropertyAttributes,
+    ) -> Option<Gc<Shape>> {
         if self.is_prototype_shape() {
             return None;
         }
@@ -732,15 +788,19 @@ impl Shape {
                     .descriptors()
                     .expect("the target of a transition has descriptors");
                 descriptors
-                    .has_property_at_enum_index(self.property_count(), &key.property_key, key.attributes)
+                    .has_property_at_enum_index(self.property_count(), property_key, attributes)
                     .then_some(target)
             }
             ShapeStorageState::Extra(extra) => {
+                let weak_key = WeakTransitionKey {
+                    property_key: WeakPropertyKey::from_property_key(property_key),
+                    attributes,
+                };
                 let mut forward_transitions = extra.forward_transitions.borrow_mut(vm);
-                let target = forward_transitions.get(key)?;
-                let Some(shape) = target.get() else {
-                    // The cached forward transition has gone stale (from garbage collection). Prune it.
-                    forward_transitions.remove(key);
+                let target = forward_transitions.get(&weak_key)?;
+                let Some(shape) = target.get_for_key(property_key) else {
+                    // The cached forward transition or its symbol key has gone stale (from garbage collection). Prune it.
+                    forward_transitions.remove(&weak_key);
                     return None;
                 };
                 Some(shape)
@@ -749,36 +809,47 @@ impl Shape {
     }
 
     /// Remembers a transition that adds a property, which the word of the storage can hold when it is the only one.
-    fn cache_put_transition(&self, vm: &Vm, key: TransitionKey, shape: Gc<Shape>) {
+    fn cache_put_transition(&self, vm: &Vm, property_key: &PropertyKey, attributes: PropertyAttributes, shape: Gc<Shape>) {
         assert!(!self.is_prototype_shape());
         match self.storage.state() {
             ShapeStorageState::Empty | ShapeStorageState::PutTransition(None) => {
                 self.storage.set_put_transition(GcWeak::new(vm.heap(), shape));
             }
             ShapeStorageState::PutTransition(Some(_)) | ShapeStorageState::Extra(_) => {
-                self.cache_forward_transition(vm, key, shape);
+                self.cache_forward_transition(vm, property_key, attributes, shape);
             }
         }
     }
 
-    fn cache_forward_transition(&self, vm: &Vm, key: TransitionKey, shape: Gc<Shape>) {
+    fn cache_forward_transition(
+        &self,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        attributes: PropertyAttributes,
+        shape: Gc<Shape>,
+    ) {
         assert!(!self.is_prototype_shape());
-        let target = GcWeak::new(vm.heap(), shape);
-        self.ensure_extra()
+        let weak_key = WeakTransitionKey {
+            property_key: WeakPropertyKey::from_property_key(property_key),
+            attributes,
+        };
+        let target = WeakTransitionTarget::new(vm, property_key, shape);
+        self.ensure_extra(vm)
             .forward_transitions
             .borrow_mut(vm)
-            .insert(key, target);
+            .insert(weak_key, target);
     }
 
     fn get_or_prune_cached_delete_transition(&self, vm: &Vm, key: &PropertyKey) -> Option<Gc<Shape>> {
         if self.is_prototype_shape() {
             return None;
         }
+        let weak_key = WeakPropertyKey::from_property_key(key);
         self.with_existing_rare_data(vm, |rare_data| {
-            let target = rare_data.delete_transitions.get(key)?;
-            let Some(shape) = target.get() else {
-                // The cached delete transition has gone stale (from garbage collection). Prune it.
-                rare_data.delete_transitions.remove(key);
+            let target = rare_data.delete_transitions.get(&weak_key)?;
+            let Some(shape) = target.get_for_key(key) else {
+                // The cached delete transition or its symbol key has gone stale (from garbage collection). Prune it.
+                rare_data.delete_transitions.remove(&weak_key);
                 return None;
             };
             Some(shape)
@@ -823,11 +894,7 @@ impl Shape {
         {
             return target;
         }
-        let key = TransitionKey {
-            property_key: property_key.clone(),
-            attributes,
-        };
-        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, &key) {
+        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, property_key, attributes) {
             return existing_shape;
         }
         let new_shape = vm
@@ -852,7 +919,7 @@ impl Shape {
         }
         self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
         if !self.is_prototype_shape() {
-            self.cache_put_transition(vm, key, new_shape);
+            self.cache_put_transition(vm, property_key, attributes, new_shape);
         }
         new_shape
     }
@@ -864,11 +931,7 @@ impl Shape {
         attributes: PropertyAttributes,
     ) -> Gc<Shape> {
         self.mark_unstable(vm);
-        let key = TransitionKey {
-            property_key: property_key.clone(),
-            attributes,
-        };
-        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, &key) {
+        if let Some(existing_shape) = self.get_or_prune_cached_forward_transition(vm, property_key, attributes) {
             return existing_shape;
         }
         let new_shape = vm
@@ -879,7 +942,7 @@ impl Shape {
         descriptors.set_attributes(vm, property_key, attributes, self.property_count());
         self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
         if !self.is_prototype_shape() {
-            self.cache_forward_transition(vm, key, new_shape);
+            self.cache_forward_transition(vm, property_key, attributes, new_shape);
         }
         new_shape
     }
@@ -954,10 +1017,11 @@ impl Shape {
         new_shape.set_descriptors(Some(descriptors));
         descriptors.remove(vm, property_key, self.property_count());
         self.invalidate_prototype_if_needed_for_new_prototype(vm, new_shape);
-        let target = GcWeak::new(vm.heap(), new_shape);
-        self.with_rare_data(vm, |rare_data| {
-            rare_data.delete_transitions.insert(property_key.clone(), target)
-        });
+        if !self.is_prototype_shape() {
+            let weak_key = WeakPropertyKey::from_property_key(property_key);
+            let target = WeakTransitionTarget::new(vm, property_key, new_shape);
+            self.with_rare_data(vm, |rare_data| rare_data.delete_transitions.insert(weak_key, target));
+        }
         new_shape
     }
 
@@ -1357,9 +1421,9 @@ impl Shape {
         self.extra()?.special_property_cache.get()
     }
 
-    pub fn set_special_property_cache(&self, cache: Gc<SpecialPropertyCache>) {
+    pub fn set_special_property_cache(&self, vm: &Vm, cache: Gc<SpecialPropertyCache>) {
         assert!(!self.is_dictionary() && !self.is_prototype_shape());
-        self.ensure_extra().special_property_cache.set(Some(cache));
+        self.ensure_extra(vm).special_property_cache.set(Some(cache));
     }
 
     /// The watchpoint set that fires when the value in slot `offset` of the object of this prototype shape changes, or
@@ -1475,8 +1539,8 @@ impl Shape {
         self.extra()?.property_iterator_cache.get()
     }
 
-    pub fn set_property_iterator_cache(&self, cache: Gc<ObjectPropertyIteratorCacheData>) {
-        self.ensure_extra().property_iterator_cache.set(Some(cache));
+    pub fn set_property_iterator_cache(&self, vm: &Vm, cache: Gc<ObjectPropertyIteratorCacheData>) {
+        self.ensure_extra(vm).property_iterator_cache.set(Some(cache));
     }
 
     pub fn realm(&self) -> Gc<Realm> {

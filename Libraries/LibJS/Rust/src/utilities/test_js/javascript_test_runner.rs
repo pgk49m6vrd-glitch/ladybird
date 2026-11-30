@@ -8,6 +8,7 @@
 //! test-common.js and the file in a new realm and collects the results the harness recorded.
 
 use core::cell::Cell;
+use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
@@ -20,7 +21,10 @@ use super::test_runner::{
     COUNTS, Case, Modifier, Suite, TOP_LEVEL_TEST_NAME, TestResult, TestRunner, cleanup_and_exit, format_file_time,
     get_time_in_ms, iterate_directory_recursively, print_modifiers, set_currently_running_test,
 };
+use crate::ast::ProgramType;
+use crate::compile::{CompiledScript, compile_script, parse};
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::heap::Heap;
 use crate::gc::root::Root;
 use crate::hash_table::HashTable;
@@ -218,10 +222,30 @@ fn file_parser_error(errors: Vec<ParserError>, source_text: &[u16]) -> FileParse
     FileParserError { error, hint }
 }
 
-pub fn parse_script(vm: &Vm, path: &str, realm: Gc<Realm>) -> Result<Gc<Script>, FileParserError> {
+fn compile_script_file(path: &str) -> Result<(CompiledScript, Rc<SourceCode>), FileParserError> {
     let source_text = source_text_of(path);
     let source = Utf16String::from_utf16(&source_text);
-    Script::parse_with_filename(vm, &source, realm, path).map_err(|errors| file_parser_error(errors, &source_text))
+    let parsed = parse(&source, ProgramType::Script, 1);
+    if parsed.has_errors() {
+        return Err(file_parser_error(
+            ParserError::all_from_parsed_program(&parsed),
+            &source_text,
+        ));
+    }
+    let source_code = SourceCode::create(Utf16String::from_utf8(path), source);
+    Ok((compile_script(parsed), source_code))
+}
+
+pub fn parse_script(vm: &Vm, path: &str, realm: Gc<Realm>) -> Result<Gc<Script>, FileParserError> {
+    let (compiled, source_code) = compile_script_file(path)?;
+    Ok(Script::create(
+        vm,
+        realm,
+        compiled,
+        source_code,
+        path,
+        ForeignCellSlot::empty(),
+    ))
 }
 
 pub fn parse_module(vm: &Vm, path: &str, realm: Gc<Realm>) -> Result<Gc<SourceTextModule>, FileParserError> {
@@ -364,17 +388,26 @@ impl TestRunner {
             Err(RunFileHookResult::RunAsNormal) => {}
         }
 
-        // FIXME: Since a new realm is created every time, we no longer cache the test-common.js file as scripts are parsed for the current realm only.
-        //        Find a way to cache this.
-        let test_script = match parse_script(vm, &self.common_path, realm) {
-            Ok(test_script) => test_script,
-            Err(error) => {
-                eprintln!("Unable to parse test-common.js");
-                eprintln!("{}", error.error);
-                eprintln!("{}", String::from_utf8_lossy(&Utf16View::Utf16(&error.hint).to_wtf8()));
-                cleanup_and_exit();
+        // Parse and compile test-common.js once, then instantiate it into each test realm.
+        let (compiled_common, common_source_code) = self.common_script.get_or_insert_with(|| {
+            match compile_script_file(&self.common_path) {
+                Ok(compiled) => compiled,
+                Err(error) => {
+                    eprintln!("Unable to parse test-common.js");
+                    eprintln!("{}", error.error);
+                    eprintln!("{}", String::from_utf8_lossy(&Utf16View::Utf16(&error.hint).to_wtf8()));
+                    cleanup_and_exit();
+                }
             }
-        };
+        });
+        let test_script = Script::create(
+            vm,
+            realm,
+            compiled_common.clone(),
+            common_source_code.clone(),
+            &self.common_path,
+            ForeignCellSlot::empty(),
+        );
 
         vm.push_execution_context(global_execution_context);
         vm.run_script(test_script, None).must();

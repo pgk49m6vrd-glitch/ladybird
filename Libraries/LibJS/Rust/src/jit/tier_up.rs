@@ -148,15 +148,16 @@ fn code_to_compile(vm: &Vm) -> Option<CompileTarget> {
         //     a function, like that of eval, is not compiled.
         let top_level_executable = match frame.script_or_module() {
             ScriptOrModule::Script(script) => script.cached_executable(),
-            ScriptOrModule::Module(module) => module.downcast_ref::<SourceTextModule>()?.cached_executable(),
+            ScriptOrModule::Module(module) => module
+                .downcast_ref::<SourceTextModule>()
+                .filter(|module| !module.has_top_level_await())
+                .and_then(SourceTextModule::cached_executable),
             _ => None,
         };
         return (top_level_executable? == vm.current_executable()).then_some(CompileTarget::TopLevel);
     };
-    // NB: The body of a module with top-level await runs once, as an async function. Generators, async functions and
-    //     async generators resume in their code at the entries of their continuations.
     let function = as_ecmascript_function_object(function)?;
-    (!function.shared_data().is_module_wrapper()).then_some(CompileTarget::Function(function))
+    Some(CompileTarget::Function(function))
 }
 
 /// Whether the running frame runs a builtin written in JavaScript.

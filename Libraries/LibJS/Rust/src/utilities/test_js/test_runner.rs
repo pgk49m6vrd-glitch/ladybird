@@ -11,10 +11,13 @@ use core::ffi::c_char;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::ffi::CString;
 use std::io::Write;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::json::{JsonObject, JsonValue, format_double, format_double_with_precision};
 use super::live_display::{Color, Counter, LabelColor, LiveDisplay, RenderTarget, stdout_is_tty};
+use crate::compile::CompiledScript;
+use crate::source_code::SourceCode;
 use crate::standard_output::{out, outln};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +349,7 @@ pub struct TestRunner {
 
     pub total_elapsed_time_in_ms: f64,
     pub suites: Option<Vec<Suite>>,
+    pub common_script: Option<(CompiledScript, Rc<SourceCode>)>,
 
     live_display: LiveDisplay,
     current_test_label: String,
@@ -384,6 +388,7 @@ impl TestRunner {
             run_test262_parser_tests: options.run_test262_parser_tests,
             total_elapsed_time_in_ms: 0.0,
             suites: None,
+            common_script: None,
             live_display: LiveDisplay::default(),
             current_test_label: String::new(),
             invocation_cwd: options.invocation_cwd,
