@@ -151,6 +151,9 @@ pub struct FfiRasterPainter {
     pub pop_mask: unsafe extern "C" fn(*mut c_void),
     pub pop: unsafe extern "C" fn(*mut c_void),
     pub push_device_space_plane_clip: unsafe extern "C" fn(*mut c_void, *const FloatVector3, usize),
+    pub begin_split_plane_raster: unsafe extern "C" fn(*mut c_void, u32, IntRect) -> bool,
+    pub end_split_plane_raster: unsafe extern "C" fn(*mut c_void, u32),
+    pub draw_split_plane_raster: unsafe extern "C" fn(*mut c_void, u32, f32, f32, bool),
     pub push_transform: unsafe extern "C" fn(*mut c_void, *const AffineTransform),
     pub push_clip_path_bytes: unsafe extern "C" fn(*mut c_void, *const u8, usize, WindingRule, ClipMode),
     // Arguments: the command type, the command struct, and the payload its spans point into, with its size.
@@ -236,6 +239,21 @@ impl ReplayPainter for FfiRasterPainter {
     fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]) {
         // SAFETY: The C++ painter reads the vertices synchronously.
         unsafe { (self.push_device_space_plane_clip)(self.context, vertices.as_ptr(), vertices.len()) };
+    }
+
+    fn begin_split_plane_raster(&mut self, plane_id: u32, device_bounds: IntRect) -> bool {
+        // SAFETY: The C++ painter allocates the offscreen raster synchronously.
+        unsafe { (self.begin_split_plane_raster)(self.context, plane_id, device_bounds) }
+    }
+
+    fn end_split_plane_raster(&mut self, plane_id: u32) {
+        // SAFETY: The C++ painter snapshots and pops the offscreen raster synchronously.
+        unsafe { (self.end_split_plane_raster)(self.context, plane_id) };
+    }
+
+    fn draw_split_plane_raster(&mut self, plane_id: u32, offset_x: f32, offset_y: f32, release_after_draw: bool) {
+        // SAFETY: The C++ painter draws the raster synchronously.
+        unsafe { (self.draw_split_plane_raster)(self.context, plane_id, offset_x, offset_y, release_after_draw) };
     }
 
     fn push_transform(&mut self, transform: &AffineTransform) {

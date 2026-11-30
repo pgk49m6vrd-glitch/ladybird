@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/HashMap.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/StringHash.h>
 #include <AK/TemporaryChange.h>
@@ -75,6 +76,18 @@ struct DisplayListPlayerSkia::RasterState {
         bool draws_pixel_exact { false };
     };
     Vector<VectorImageInProgress, 2> vector_images_in_progress;
+
+    struct SplitPlaneRasterInProgress {
+        u32 plane_id { 0 };
+        Gfx::IntRect device_bounds {};
+    };
+    Vector<SplitPlaneRasterInProgress, 2> split_plane_rasters_in_progress;
+
+    struct SplitPlaneRaster {
+        Gfx::IntRect device_bounds {};
+        sk_sp<SkImage> image;
+    };
+    HashMap<u32, SplitPlaneRaster> split_plane_rasters;
 };
 
 DisplayListPlayerSkia::DisplayListPlayerSkia(RefPtr<Gfx::SkiaBackendContext> skia_backend_context)
@@ -110,6 +123,9 @@ struct DisplayListPlayerSkia::PainterCallbacks {
             .pop_mask = [](void* context) { PainterCallbacks::player(context).pop_mask(); },
             .pop = [](void* context) { PainterCallbacks::player(context).pop(); },
             .push_device_space_plane_clip = [](void* context, Gfx::FloatVector3 const* vertices, size_t vertex_count) { PainterCallbacks::player(context).push_device_space_plane_clip({ vertices, vertex_count }); },
+            .begin_split_plane_raster = [](void* context, u32 plane_id, Gfx::IntRect device_bounds) -> bool { return PainterCallbacks::player(context).begin_split_plane_raster(plane_id, device_bounds); },
+            .end_split_plane_raster = [](void* context, u32 plane_id) { PainterCallbacks::player(context).end_split_plane_raster(plane_id); },
+            .draw_split_plane_raster = [](void* context, u32 plane_id, float offset_x, float offset_y, bool release_after_draw) { PainterCallbacks::player(context).draw_split_plane_raster(plane_id, offset_x, offset_y, release_after_draw); },
             .push_transform = [](void* context, Gfx::AffineTransform const* transform) { PainterCallbacks::player(context).push_transform(*transform); },
             .push_clip_path_bytes = [](void* context, u8 const* path_bytes, size_t path_bytes_size, Gfx::WindingRule winding_rule, Compositing::ClipMode mode) { PainterCallbacks::player(context).push_clip_path_bytes({ path_bytes, path_bytes_size }, winding_rule, mode); },
             .play_command = [](void* context, DisplayListCommandType command_type, u8 const* command, u8 const* payload, size_t payload_size) { PainterCallbacks::player(context).play_command_bytes(command_type, command, { payload, payload_size }); },
@@ -149,6 +165,8 @@ void DisplayListPlayerSkia::end_painting()
     VERIFY(m_surfaces.size() == 1);
     VERIFY(m_raster_state->tile_rasters_in_progress.is_empty());
     VERIFY(m_raster_state->vector_images_in_progress.is_empty());
+    VERIFY(m_raster_state->split_plane_rasters_in_progress.is_empty());
+    m_raster_state->split_plane_rasters.clear();
     m_raster_state->tile_raster_for_next_command = nullptr;
     m_surfaces.clear();
     m_fonts = nullptr;
@@ -1809,6 +1827,71 @@ void DisplayListPlayerSkia::push_device_space_plane_clip(ReadonlySpan<Gfx::Float
     canvas.save();
     canvas.setMatrix(SkM44());
     clip_path(SkPath::Polygon({ polygon_points.data(), polygon_points.size() }, true), Gfx::WindingRule::Nonzero, false);
+}
+
+bool DisplayListPlayerSkia::begin_split_plane_raster(u32 plane_id, Gfx::IntRect device_bounds)
+{
+    constexpr int max_split_plane_raster_dimension = 16384;
+    constexpr size_t max_split_plane_raster_bytes = 64 * MiB;
+    if (device_bounds.is_empty()
+        || device_bounds.width() > max_split_plane_raster_dimension
+        || device_bounds.height() > max_split_plane_raster_dimension) {
+        return false;
+    }
+    auto byte_size = static_cast<size_t>(device_bounds.width()) * static_cast<size_t>(device_bounds.height()) * 4;
+    if (byte_size > max_split_plane_raster_bytes)
+        return false;
+
+    auto offscreen_surface_or_error = Gfx::PaintingSurface::try_create_with_size(
+        device_bounds.size(), Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, m_skia_backend_context);
+    if (offscreen_surface_or_error.is_error())
+        return false;
+
+    auto offscreen_surface = offscreen_surface_or_error.release_value();
+    offscreen_surface->canvas().clear(SK_ColorTRANSPARENT);
+    m_surfaces.append(move(offscreen_surface));
+    m_raster_state->split_plane_rasters_in_progress.append({
+        .plane_id = plane_id,
+        .device_bounds = device_bounds,
+    });
+    return true;
+}
+
+void DisplayListPlayerSkia::end_split_plane_raster(u32 plane_id)
+{
+    auto in_progress = m_raster_state->split_plane_rasters_in_progress.take_last();
+    VERIFY(in_progress.plane_id == plane_id);
+    auto offscreen_surface = m_surfaces.take_last();
+    offscreen_surface->canvas().resetMatrix();
+    auto image = offscreen_surface->sk_surface().makeImageSnapshot();
+    if (!image)
+        return;
+    m_raster_state->split_plane_rasters.set(plane_id, {
+        .device_bounds = in_progress.device_bounds,
+        .image = move(image),
+    });
+}
+
+void DisplayListPlayerSkia::draw_split_plane_raster(u32 plane_id, float offset_x, float offset_y, bool release_after_draw)
+{
+    auto raster = release_after_draw
+        ? m_raster_state->split_plane_rasters.take(plane_id)
+        : m_raster_state->split_plane_rasters.get(plane_id).copy();
+    if (!raster.has_value() || !raster->image)
+        return;
+
+    auto& canvas = surface().canvas();
+    canvas.save();
+    canvas.setMatrix(SkMatrix::I());
+    SkPaint paint;
+    paint.setBlendMode(SkBlendMode::kSrcOver);
+    canvas.drawImage(
+        raster->image.get(),
+        static_cast<float>(raster->device_bounds.x()) + offset_x,
+        static_cast<float>(raster->device_bounds.y()) + offset_y,
+        SkSamplingOptions(),
+        &paint);
+    canvas.restore();
 }
 
 void DisplayListPlayerSkia::set_matrix(Gfx::FloatMatrix4x4 const& matrix)

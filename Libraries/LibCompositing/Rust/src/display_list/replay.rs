@@ -14,7 +14,9 @@ use crate::display_list::commands::{
     FillRect, FillRectWithRoundedCorners, InlineClipKind, OptionalFloatRect, PaintCaret, PaintScrollBar,
     PaintVectorImage, PathPaintKind, ReplayClip, ReplayLayer, ReplayMask, SpatialNodeIndex, StrokePath,
 };
-use crate::display_list::depth_sorted_plan::{DepthSortedReplayStep, build_depth_sorted_replay_plan};
+use crate::display_list::depth_sorted_plan::{
+    DepthSortedReplayPlan, DepthSortedReplayStep, build_depth_sorted_replay_plan,
+};
 use crate::display_list::effect_clip_plan::EffectClipPlan;
 use crate::display_list::effect_geometry::{
     EffectGeometry, Extent, compute_effect_geometry, nearest_effects_at_or_above_where,
@@ -34,10 +36,12 @@ use libgfx_rust::filter::Filter;
 use libgfx_rust::path::Path;
 use libgfx_rust::{
     AffineTransform, Color, CompositingAndBlendingOperator, CornerRadii, FloatMatrix4x4, FloatPoint, FloatRect,
-    FloatVector3, IntRect, IntSize, MaskKind, WindingRule, enclosing_int_rect, multiply_affine,
+    FloatVector3, IntRect, IntSize, MaskKind, WindingRule, enclosing_int_rect, multiply_affine, translation_matrix,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::Hasher;
+use std::ops::Range;
 
 /// The raster primitives a replay draws through. Everything a painter is handed is resolved for the frame: it never
 /// sees the visual context tree, the scroll offsets or the scrollbars of the frame.
@@ -57,6 +61,12 @@ pub trait ReplayPainter {
     fn pop_mask(&mut self);
     fn pop(&mut self);
     fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]);
+    /// Begins an offscreen raster covering `device_bounds` in device pixels for a BSP-split 3D plane carrying filter
+    /// effects. Returns false if the surface cannot be allocated, in which case the plane replays directly per piece.
+    fn begin_split_plane_raster(&mut self, plane_id: u32, device_bounds: IntRect) -> bool;
+    fn end_split_plane_raster(&mut self, plane_id: u32);
+    /// Draws the completed raster of `plane_id` at its `device_bounds` shifted by `(offset_x, offset_y)`.
+    fn draw_split_plane_raster(&mut self, plane_id: u32, offset_x: f32, offset_y: f32, release_after_draw: bool);
     fn push_transform(&mut self, transform: &AffineTransform);
     fn push_clip_path_bytes(&mut self, path_bytes: &[u8], winding_rule: WindingRule, mode: ClipMode);
     /// Plays one command as it was recorded. `command` holds the command struct, which can differ from the one at the
@@ -798,6 +808,7 @@ struct ReplayDriver<'a, Painter: ReplayPainter + ?Sized> {
     clips_left_to_composite_around_composited_effect: Vec<bool>,
     content_reads_layer_by_effect_index: Option<Vec<bool>>,
     first_backdrop_drawn_by_masks_by_reading_mask: std::cell::OnceCell<Vec<EffectNodeIndex>>,
+    surface_origin_offset_stack: Vec<(f32, f32)>,
 }
 
 fn effects_and_clips_left_to_composite_around(
@@ -1026,12 +1037,28 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
             && !(self.selection.skip_root_isolation_layer && self.tree.root_isolation_effect == Some(effect))
     }
 
+    fn current_surface_origin_offset(&self) -> (f32, f32) {
+        self.surface_origin_offset_stack.last().copied().unwrap_or((0.0, 0.0))
+    }
+
+    fn apply_surface_origin_offset(offset: (f32, f32), matrix: FloatMatrix4x4) -> FloatMatrix4x4 {
+        if offset == (0.0, 0.0) {
+            matrix
+        } else {
+            translation_matrix(offset.0, offset.1, 0.0).multiplied(matrix)
+        }
+    }
+
     fn ensure_canvas_matrix_in_draw_space_of(&mut self, spatial: SpatialNodeIndex) {
         let draw_space = self.world.draw_space[spatial.0 as usize];
         if self.draw_space_of_canvas_matrix == Some(draw_space) {
             return;
         }
-        self.painter.set_matrix(&self.world.to_root[draw_space.0 as usize]);
+        let matrix = Self::apply_surface_origin_offset(
+            self.current_surface_origin_offset(),
+            self.world.to_root[draw_space.0 as usize],
+        );
+        self.painter.set_matrix(&matrix);
         self.draw_space_of_canvas_matrix = Some(draw_space);
     }
 
@@ -1464,7 +1491,12 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         let display_list = self.display_list;
         let records = &display_list.chunk(chunk_index).records()[begin_offset as usize..end_offset as usize];
         let world = &self.world;
-        let to_root_matrix_of_inline_clip_space = |space: SpatialNodeIndex| world.draw_matrix_if_known(space);
+        let surface_origin_offset = self.current_surface_origin_offset();
+        let to_root_matrix_of_inline_clip_space = |space: SpatialNodeIndex| {
+            world
+                .draw_matrix_if_known(space)
+                .map(|matrix| Self::apply_surface_origin_offset(surface_origin_offset, matrix))
+        };
         let records_context = RecordsContext {
             tree: self.tree,
             frame: self.frame,
@@ -1515,6 +1547,142 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
         })
     }
 
+    fn unwind_to_plane_clip_base(
+        &mut self,
+        root_isolation_effect: Option<EffectNodeIndex>,
+        canvas_stack_length_below_plane_clips: usize,
+    ) {
+        if let Some(root_isolation_effect) = root_isolation_effect {
+            self.switch_to_context(
+                ContextRef {
+                    spatial: self.tree.effect_nodes[root_isolation_effect.0 as usize].spatial,
+                    clip: ClipNodeIndex::NONE,
+                    effect: root_isolation_effect,
+                },
+                false,
+            );
+        }
+        self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
+    }
+
+    fn execute_depth_sorted_steps(
+        &mut self,
+        depth_sorted_plan: &DepthSortedReplayPlan,
+        step_range: Range<usize>,
+        root_isolation_effect: Option<EffectNodeIndex>,
+        canvas_stack_length_below_plane_clips: usize,
+        failed_split_plane_step_ranges: &mut HashMap<u32, Range<usize>>,
+    ) {
+        let mut step_index = step_range.start;
+        while step_index < step_range.end {
+            match depth_sorted_plan.steps[step_index] {
+                DepthSortedReplayStep::RunSpan { first_run, run_count } => {
+                    let first_run_index = first_run as usize;
+                    for run_index in first_run_index..first_run_index + run_count as usize {
+                        self.execute_selected_records_of_run(run_index);
+                    }
+                    step_index += 1;
+                }
+                DepthSortedReplayStep::PushPlaneClip {
+                    vertex_offset,
+                    vertex_count,
+                } => {
+                    // The root isolation effect is the root of the effect tree under no clip, so the plane clip
+                    // sits right above it.
+                    self.unwind_to_plane_clip_base(root_isolation_effect, canvas_stack_length_below_plane_clips);
+                    let vertex_offset = vertex_offset as usize;
+                    let vertices = &depth_sorted_plan.vertices[vertex_offset..vertex_offset + vertex_count as usize];
+                    let (offset_x, offset_y) = self.current_surface_origin_offset();
+                    if (offset_x, offset_y) == (0.0, 0.0) {
+                        self.painter.push_device_space_plane_clip(vertices);
+                    } else {
+                        let shifted: Vec<FloatVector3> = vertices
+                            .iter()
+                            .map(|vertex| FloatVector3 {
+                                x: vertex.x + offset_x,
+                                y: vertex.y + offset_y,
+                                z: vertex.z,
+                            })
+                            .collect();
+                        self.painter.push_device_space_plane_clip(&shifted);
+                    }
+                    self.draw_space_of_canvas_matrix = None;
+                    step_index += 1;
+                }
+                DepthSortedReplayStep::PopPlaneClip => {
+                    self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
+                    self.painter.pop();
+                    self.draw_space_of_canvas_matrix = None;
+                    step_index += 1;
+                }
+                DepthSortedReplayStep::BeginSplitPlaneRaster {
+                    plane_id,
+                    device_bounds,
+                } => {
+                    self.unwind_to_plane_clip_base(root_isolation_effect, canvas_stack_length_below_plane_clips);
+                    let end_index = ((step_index + 1)..step_range.end)
+                        .find(|&index| {
+                            depth_sorted_plan.steps[index] == DepthSortedReplayStep::EndSplitPlaneRaster { plane_id }
+                        })
+                        .expect("BeginSplitPlaneRaster must have a matching EndSplitPlaneRaster");
+                    let inner_range = (step_index + 1)..end_index;
+                    if self.painter.begin_split_plane_raster(plane_id, device_bounds) {
+                        self.surface_origin_offset_stack
+                            .push((-device_bounds.x as f32, -device_bounds.y as f32));
+                        self.draw_space_of_canvas_matrix = None;
+                        self.execute_depth_sorted_steps(
+                            depth_sorted_plan,
+                            inner_range,
+                            root_isolation_effect,
+                            canvas_stack_length_below_plane_clips,
+                            failed_split_plane_step_ranges,
+                        );
+                        self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
+                        self.painter.end_split_plane_raster(plane_id);
+                        self.surface_origin_offset_stack.pop();
+                        self.draw_space_of_canvas_matrix = None;
+                    } else {
+                        failed_split_plane_step_ranges.insert(plane_id, inner_range);
+                    }
+                    step_index = end_index + 1;
+                }
+                DepthSortedReplayStep::EndSplitPlaneRaster { .. } => {
+                    unreachable!("EndSplitPlaneRaster is consumed by its matching BeginSplitPlaneRaster");
+                }
+                DepthSortedReplayStep::DrawSplitPlaneRaster {
+                    plane_id,
+                    release_after_draw,
+                } => {
+                    let failed_range = if release_after_draw {
+                        failed_split_plane_step_ranges.remove(&plane_id)
+                    } else {
+                        failed_split_plane_step_ranges.get(&plane_id).cloned()
+                    };
+                    if let Some(fallback_range) = failed_range {
+                        self.execute_depth_sorted_steps(
+                            depth_sorted_plan,
+                            fallback_range,
+                            root_isolation_effect,
+                            canvas_stack_length_below_plane_clips,
+                            failed_split_plane_step_ranges,
+                        );
+                    } else {
+                        if self.canvas_stack.len() != canvas_stack_length_below_plane_clips {
+                            self.unwind_to_plane_clip_base(
+                                root_isolation_effect,
+                                canvas_stack_length_below_plane_clips,
+                            );
+                        }
+                        let (offset_x, offset_y) = self.current_surface_origin_offset();
+                        self.painter
+                            .draw_split_plane_raster(plane_id, offset_x, offset_y, release_after_draw);
+                    }
+                    step_index += 1;
+                }
+            }
+        }
+    }
+
     fn execute(&mut self) {
         let tree = self.tree;
         if let Some(record_spans) = self.selection.record_spans
@@ -1540,6 +1708,7 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
             );
             let depth_sorted_plan = build_depth_sorted_replay_plan(
                 self.display_list.runs(),
+                &tree.effect_nodes,
                 &sorting_contexts,
                 &self.world.to_root,
                 &leaf_to_context_palette,
@@ -1547,44 +1716,14 @@ impl<Painter: ReplayPainter + ?Sized> ReplayDriver<'_, Painter> {
                 &self.world.backface_culled,
                 &self.culling,
             );
-            for &step in &depth_sorted_plan.steps {
-                match step {
-                    DepthSortedReplayStep::RunSpan { first_run, run_count } => {
-                        let first_run_index = first_run as usize;
-                        for run_index in first_run_index..first_run_index + run_count as usize {
-                            self.execute_selected_records_of_run(run_index);
-                        }
-                    }
-                    DepthSortedReplayStep::PushPlaneClip {
-                        vertex_offset,
-                        vertex_count,
-                    } => {
-                        // The root isolation effect is the root of the effect tree under no clip, so the plane clip
-                        // sits right above it.
-                        if let Some(root_isolation_effect) = root_isolation_effect {
-                            self.switch_to_context(
-                                ContextRef {
-                                    spatial: tree.effect_nodes[root_isolation_effect.0 as usize].spatial,
-                                    clip: ClipNodeIndex::NONE,
-                                    effect: root_isolation_effect,
-                                },
-                                false,
-                            );
-                        }
-                        self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
-                        let vertex_offset = vertex_offset as usize;
-                        self.painter.push_device_space_plane_clip(
-                            &depth_sorted_plan.vertices[vertex_offset..vertex_offset + vertex_count as usize],
-                        );
-                        self.draw_space_of_canvas_matrix = None;
-                    }
-                    DepthSortedReplayStep::PopPlaneClip => {
-                        self.restore_canvas_stack_to_length(canvas_stack_length_below_plane_clips);
-                        self.painter.pop();
-                        self.draw_space_of_canvas_matrix = None;
-                    }
-                }
-            }
+            let mut failed_split_plane_step_ranges = HashMap::new();
+            self.execute_depth_sorted_steps(
+                &depth_sorted_plan,
+                0..depth_sorted_plan.steps.len(),
+                root_isolation_effect,
+                canvas_stack_length_below_plane_clips,
+                &mut failed_split_plane_step_ranges,
+            );
         }
 
         self.restore_canvas_stack_to_length(0);
@@ -1645,6 +1784,7 @@ impl<'a, Painter: ReplayPainter + ?Sized> ReplayDriver<'a, Painter> {
             clips_left_to_composite_around_composited_effect: clips_left_to_composite,
             content_reads_layer_by_effect_index: None,
             first_backdrop_drawn_by_masks_by_reading_mask: std::cell::OnceCell::new(),
+            surface_origin_offset_stack: Vec::new(),
         };
         driver.world.fill(
             tree,
@@ -1942,6 +2082,9 @@ mod tests {
         PopMask,
         Pop,
         PushPlaneClip(usize),
+        BeginSplitPlaneRaster(u32, IntRect),
+        EndSplitPlaneRaster(u32),
+        DrawSplitPlaneRaster(u32, f32, f32, bool),
         Run(usize),
     }
 
@@ -1949,6 +2092,7 @@ mod tests {
         events: Vec<PainterEvent>,
         base_matrix: FloatMatrix4x4,
         fully_clipped_x: i32,
+        fail_split_plane_raster: bool,
         layer_content_bounds: Vec<Option<FloatRect>>,
         layers_that_can_draw_directly_for_lcd_text: Vec<bool>,
         backdrop_base_colors: Vec<Color>,
@@ -1964,6 +2108,7 @@ mod tests {
                 events: Vec::new(),
                 base_matrix: translation_matrix(100.0, 200.0, 0.0),
                 fully_clipped_x: i32::MIN,
+                fail_split_plane_raster: false,
                 layer_content_bounds: Vec::new(),
                 layers_that_can_draw_directly_for_lcd_text: Vec::new(),
                 backdrop_base_colors: Vec::new(),
@@ -2016,6 +2161,28 @@ mod tests {
         }
         fn push_device_space_plane_clip(&mut self, vertices: &[FloatVector3]) {
             self.events.push(PainterEvent::PushPlaneClip(vertices.len()));
+        }
+        fn begin_split_plane_raster(&mut self, plane_id: u32, device_bounds: IntRect) -> bool {
+            self.events
+                .push(PainterEvent::BeginSplitPlaneRaster(plane_id, device_bounds));
+            !self.fail_split_plane_raster
+        }
+        fn end_split_plane_raster(&mut self, plane_id: u32) {
+            self.events.push(PainterEvent::EndSplitPlaneRaster(plane_id));
+        }
+        fn draw_split_plane_raster(
+            &mut self,
+            plane_id: u32,
+            offset_x: f32,
+            offset_y: f32,
+            release_after_draw: bool,
+        ) {
+            self.events.push(PainterEvent::DrawSplitPlaneRaster(
+                plane_id,
+                offset_x,
+                offset_y,
+                release_after_draw,
+            ));
         }
         fn push_transform(&mut self, _transform: &AffineTransform) {}
 
@@ -3497,4 +3664,153 @@ mod tests {
         // A tile wider than one surface stays at 1.
         assert_eq!(raster_scale_of_repeated_tile(&at_8, 20000.0, 1.0, size(20000, 1)), 1);
     }
+
+    #[test]
+    fn split_filtered_plane_rasterizes_once_offscreen_preserving_root_isolation_layer() {
+        let mut tree = identity_tree();
+        let root_layer = effect_under(&mut tree, effects(1.0), EffectNodeIndex::NONE, ClipNodeIndex::NONE);
+        tree.root_isolation_effect = Some(root_layer);
+        let context_root = tree.append_spatial(transform(FloatMatrix4x4::identity(), None), VISUAL_VIEWPORT_NODE_INDEX);
+        let first_plane = tree.append_spatial(transform(rotate_y(45.0), Some(context_root)), context_root);
+        let second_plane = tree.append_spatial(transform(rotate_y(-45.0), Some(context_root)), context_root);
+        let blur_layer = tree.append_effect(blurring(10.0), root_layer, first_plane, ClipNodeIndex::NONE);
+        let plane_bounds = IntRect::new(-50, -50, 100, 100);
+        let runs = [
+            run(first_plane, context_of(ClipNodeIndex::NONE, blur_layer), plane_bounds),
+            run(second_plane, context_of(ClipNodeIndex::NONE, root_layer), plane_bounds),
+        ];
+        let mut painter = RecordingPainter::new();
+        let base = painter.base_matrix;
+        replay(&tree, &runs, &mut painter);
+
+        let begin_index = painter
+            .events
+            .iter()
+            .position(|event| matches!(event, PainterEvent::BeginSplitPlaneRaster(0, _)))
+            .expect("expected BeginSplitPlaneRaster for split blurred plane");
+        let end_index = painter
+            .events
+            .iter()
+            .position(|event| matches!(event, PainterEvent::EndSplitPlaneRaster(0)))
+            .expect("expected EndSplitPlaneRaster for split blurred plane");
+        assert!(begin_index < end_index);
+
+        // Inside Begin..End, the blur layer pushes and pops once, and the root isolation layer is NOT re-pushed.
+        let inside_raster = &painter.events[begin_index + 1..end_index];
+        assert_eq!(
+            inside_raster
+                .iter()
+                .filter(|event| matches!(event, PainterEvent::PushLayer(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            inside_raster
+                .iter()
+                .filter(|event| matches!(event, PainterEvent::Run(0)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            inside_raster
+                .iter()
+                .filter(|event| **event == PainterEvent::Pop)
+                .count(),
+            1
+        );
+
+        // Outside Begin..End, run 0 is never replayed directly; instead DrawSplitPlaneRaster draws each split piece.
+        assert_eq!(
+            painter
+                .events
+                .iter()
+                .filter(|event| matches!(event, PainterEvent::Run(0)))
+                .count(),
+            1
+        );
+        let draws: Vec<bool> = painter
+            .events
+            .iter()
+            .filter_map(|event| match *event {
+                PainterEvent::DrawSplitPlaneRaster(0, offset_x, offset_y, release) => {
+                    assert_eq!((offset_x, offset_y), (0.0, 0.0));
+                    Some(release)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(draws.len() >= 2);
+        assert!(draws[..draws.len() - 1].iter().all(|release| !*release));
+        assert_eq!(draws.last(), Some(&true));
+
+        // Total stack pushes (root layer + blur layer + plane clips) match total pops cleanly.
+        let total_pushes = painter
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    PainterEvent::PushLayer(_) | PainterEvent::PushPlaneClip(_) | PainterEvent::PushClip(_)
+                )
+            })
+            .count();
+        let total_pops = painter
+            .events
+            .iter()
+            .filter(|event| **event == PainterEvent::Pop)
+            .count();
+        assert_eq!(total_pushes, total_pops);
+        assert_eq!(painter.events.last(), Some(&PainterEvent::SetMatrix(base)));
+    }
+
+    #[test]
+    fn split_filtered_plane_falls_back_to_direct_replay_when_raster_allocation_fails() {
+        let mut tree = identity_tree();
+        let context_root = tree.append_spatial(transform(FloatMatrix4x4::identity(), None), VISUAL_VIEWPORT_NODE_INDEX);
+        let first_plane = tree.append_spatial(transform(rotate_y(45.0), Some(context_root)), context_root);
+        let second_plane = tree.append_spatial(transform(rotate_y(-45.0), Some(context_root)), context_root);
+        let blur_layer = tree.append_effect(blurring(10.0), EffectNodeIndex::NONE, first_plane, ClipNodeIndex::NONE);
+        let plane_bounds = IntRect::new(-50, -50, 100, 100);
+        let runs = [
+            run(first_plane, context_of(ClipNodeIndex::NONE, blur_layer), plane_bounds),
+            run(second_plane, ContextRef::default(), plane_bounds),
+        ];
+        let mut painter = RecordingPainter::new();
+        painter.fail_split_plane_raster = true;
+        let base = painter.base_matrix;
+        replay(&tree, &runs, &mut painter);
+
+        assert!(
+            painter
+                .events
+                .iter()
+                .any(|event| matches!(event, PainterEvent::BeginSplitPlaneRaster(0, _)))
+        );
+        assert!(
+            !painter
+                .events
+                .iter()
+                .any(|event| matches!(event, PainterEvent::EndSplitPlaneRaster(_) | PainterEvent::DrawSplitPlaneRaster(..)))
+        );
+        // Fallback replays run 0 once per split piece under its plane clip.
+        let filtered_run_count = painter
+            .events
+            .iter()
+            .filter(|event| matches!(event, PainterEvent::Run(0)))
+            .count();
+        assert!(filtered_run_count >= 2);
+        let total_pushes = painter
+            .events
+            .iter()
+            .filter(|event| matches!(event, PainterEvent::PushLayer(_) | PainterEvent::PushPlaneClip(_)))
+            .count();
+        let total_pops = painter
+            .events
+            .iter()
+            .filter(|event| **event == PainterEvent::Pop)
+            .count();
+        assert_eq!(total_pushes, total_pops);
+        assert_eq!(painter.events.last(), Some(&PainterEvent::SetMatrix(base)));
+    }
 }
+

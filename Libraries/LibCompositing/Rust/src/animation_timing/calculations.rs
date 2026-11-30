@@ -27,6 +27,76 @@ pub struct ResolvedEffectTiming {
     pub overall_progress: Option<f64>,
 }
 
+/// The kind of animation effect whose intrinsic iteration duration is calculated.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnimationEffectKind<'a> {
+    Keyframe,
+    Group(&'a [AnimationEffectTiming]),
+    Sequence(&'a [AnimationEffectTiming]),
+}
+
+/// https://drafts.csswg.org/web-animations-2/#the-intrinsic-iteration-duration-of-a-group-effect
+#[must_use]
+pub fn group_effect_intrinsic_iteration_duration(
+    children: &[AnimationEffectTiming],
+    time_unit: TimeValueType,
+) -> TimeValue {
+    // 1. If the group effect has no child effects, return 0.
+    // 2. Otherwise, return the maximum value of the end time of each child effect.
+    children.iter().map(end_time).fold(TimeValue::zero(time_unit), max)
+}
+
+/// https://drafts.csswg.org/web-animations-2/#the-intrinsic-iteration-duration-of-a-sequence-effect
+#[must_use]
+pub fn sequence_effect_intrinsic_iteration_duration(
+    children: &[AnimationEffectTiming],
+    time_unit: TimeValueType,
+) -> TimeValue {
+    // 1. Let total duration be 0.
+    // 2. For each child effect, add the child effect's end time to total duration.
+    // 3. Return total duration.
+    children
+        .iter()
+        .map(end_time)
+        .fold(TimeValue::zero(time_unit), |total, child_end| total + child_end)
+}
+
+/// https://drafts.csswg.org/web-animations-2/#intrinsic-iteration-duration
+/// `time_unit` is the unit of the associated timeline's times, milliseconds without one.
+#[must_use]
+pub fn intrinsic_iteration_duration_for_effect(
+    effect_kind: AnimationEffectKind<'_>,
+    timeline_duration: Option<TimeValue>,
+    iteration_count: f64,
+    start_delay: TimeValue,
+    end_delay: TimeValue,
+    time_unit: TimeValueType,
+) -> TimeValue {
+    // The intrinsic iteration duration is calculated from the first matching condition from below:
+    match effect_kind {
+        // If the animation effect is a group effect,
+        //     Follow the procedure in § 2.10.3 The intrinsic iteration duration of a group effect
+        AnimationEffectKind::Group(children) => group_effect_intrinsic_iteration_duration(children, time_unit),
+        // If the animation effect is a sequence effect,
+        //     Follow the procedure in § 2.10.4.2 The intrinsic iteration duration of a sequence effect
+        AnimationEffectKind::Sequence(children) => sequence_effect_intrinsic_iteration_duration(children, time_unit),
+        AnimationEffectKind::Keyframe => match timeline_duration {
+            // If timeline duration is unresolved or iteration count is zero,
+            //     Return 0
+            None => TimeValue::zero(time_unit),
+            Some(_) if iteration_count == 0.0 => TimeValue::zero(time_unit),
+            // Otherwise
+            Some(timeline_duration) => {
+                // Return (100% - start delay - end delay) / iteration count
+                // Note: Presently start and end delays are zero until such time as percentage based delays are supported.
+                // AD-HOC: An effect fills its animation's attachment range rather than the whole timeline, which is what the
+                //         timeline duration is here. This matches WebKit.
+                (timeline_duration - start_delay - end_delay) / iteration_count
+            }
+        },
+    }
+}
+
 /// https://drafts.csswg.org/web-animations-2/#intrinsic-iteration-duration
 /// `time_unit` is the unit of the associated timeline's times, milliseconds without one.
 #[must_use]
@@ -37,28 +107,14 @@ pub fn intrinsic_iteration_duration(
     end_delay: TimeValue,
     time_unit: TimeValueType,
 ) -> TimeValue {
-    // The intrinsic iteration duration is calculated from the first matching condition from below:
-
-    // FIXME: If the animation effect is a group effect,
-    //            Follow the procedure in § 2.10.3 The intrinsic iteration duration of a group effect
-
-    // FIXME: If the animation effect is a sequence effect,
-    //            Follow the procedure in § 2.10.4.2 The intrinsic iteration duration of a sequence effect
-
-    match timeline_duration {
-        // If timeline duration is unresolved or iteration count is zero,
-        //     Return 0
-        None => TimeValue::zero(time_unit),
-        Some(_) if iteration_count == 0.0 => TimeValue::zero(time_unit),
-        // Otherwise
-        Some(timeline_duration) => {
-            // Return (100% - start delay - end delay) / iteration count
-            // Note: Presently start and end delays are zero until such time as percentage based delays are supported.
-            // AD-HOC: An effect fills its animation's attachment range rather than the whole timeline, which is what the
-            //         timeline duration is here. This matches WebKit.
-            (timeline_duration - start_delay - end_delay) / iteration_count
-        }
-    }
+    intrinsic_iteration_duration_for_effect(
+        AnimationEffectKind::Keyframe,
+        timeline_duration,
+        iteration_count,
+        start_delay,
+        end_delay,
+        time_unit,
+    )
 }
 
 /// https://drafts.csswg.org/web-animations-2/#time-based-animation-to-a-proportional-animation

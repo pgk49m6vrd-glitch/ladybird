@@ -104,6 +104,9 @@ private:
     void pop_mask();
     void pop();
     void push_device_space_plane_clip(ReadonlySpan<Gfx::FloatVector3> polygon_vertices);
+    bool begin_split_plane_raster(u32 plane_id, Gfx::IntRect device_bounds);
+    void end_split_plane_raster(u32 plane_id);
+    void draw_split_plane_raster(u32 plane_id, float offset_x, float offset_y, bool release_after_draw);
     void fill_rect(Compositing::RustFFI::ResolvedFillRect const&);
     void fill_rect_with_rounded_corners(Compositing::RustFFI::ResolvedFillRectWithRoundedCorners const&);
     void paint_scrollbar(PresentedScrollbar const&);

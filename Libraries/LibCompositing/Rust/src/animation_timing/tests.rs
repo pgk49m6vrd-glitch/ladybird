@@ -519,3 +519,91 @@ fn a_relevant_animation_has_a_current_or_in_effect_effect_and_is_not_removed() {
     };
     assert!(!is_relevant(&removed, Some(&timeline), Some(&filling), local_time));
 }
+
+#[test]
+fn group_and_sequence_effects_compute_intrinsic_iteration_duration_from_children() {
+    assert_eq!(
+        intrinsic_iteration_duration_for_effect(
+            AnimationEffectKind::Group(&[]),
+            Some(ms(5000.0)),
+            1.0,
+            ms(0.0),
+            ms(0.0),
+            TimeValueType::Milliseconds,
+        ),
+        ms(0.0)
+    );
+    assert_eq!(
+        intrinsic_iteration_duration_for_effect(
+            AnimationEffectKind::Sequence(&[]),
+            Some(ms(5000.0)),
+            1.0,
+            ms(0.0),
+            ms(0.0),
+            TimeValueType::Milliseconds,
+        ),
+        ms(0.0)
+    );
+
+    let first_child = AnimationEffectTiming {
+        start_delay: ms(200.0),
+        iteration_duration: ms(500.0),
+        iteration_count: 2.0,
+        end_delay: ms(100.0),
+        ..AnimationEffectTiming::default()
+    };
+    let second_child = AnimationEffectTiming {
+        start_delay: ms(0.0),
+        iteration_duration: ms(1500.0),
+        iteration_count: 1.0,
+        end_delay: ms(250.0),
+        ..AnimationEffectTiming::default()
+    };
+    let negative_end_child = AnimationEffectTiming {
+        start_delay: ms(-500.0),
+        iteration_duration: ms(100.0),
+        iteration_count: 1.0,
+        ..AnimationEffectTiming::default()
+    };
+    let children = [first_child, second_child, negative_end_child];
+
+    // Child end times are 1300ms, 1750ms, and max(-400ms, 0ms) = 0ms.
+    assert_eq!(
+        intrinsic_iteration_duration_for_effect(
+            AnimationEffectKind::Group(&children),
+            None,
+            1.0,
+            ms(0.0),
+            ms(0.0),
+            TimeValueType::Milliseconds,
+        ),
+        ms(1750.0)
+    );
+    assert_eq!(
+        intrinsic_iteration_duration_for_effect(
+            AnimationEffectKind::Sequence(&children),
+            None,
+            1.0,
+            ms(0.0),
+            ms(0.0),
+            TimeValueType::Milliseconds,
+        ),
+        ms(3050.0)
+    );
+
+    let infinite_child = AnimationEffectTiming {
+        iteration_duration: ms(100.0),
+        iteration_count: f64::INFINITY,
+        ..AnimationEffectTiming::default()
+    };
+    let with_infinite = [first_child, infinite_child];
+    assert_eq!(
+        group_effect_intrinsic_iteration_duration(&with_infinite, TimeValueType::Milliseconds),
+        ms(f64::INFINITY)
+    );
+    assert_eq!(
+        sequence_effect_intrinsic_iteration_duration(&with_infinite, TimeValueType::Milliseconds),
+        ms(f64::INFINITY)
+    );
+}
+
