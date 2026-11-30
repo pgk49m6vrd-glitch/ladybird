@@ -39,7 +39,7 @@ use crate::runtime::intrinsics::Intrinsics;
 use crate::runtime::math_object::round_to_binary16;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
 use crate::runtime::realm::Realm;
-use crate::runtime::shared_backing_store::SharedBackingStore;
+use crate::runtime::shared_backing_store::{SharedBackingStore, SharedGrowError};
 use crate::runtime::typed_array::TypedArrayBase;
 use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
@@ -524,21 +524,29 @@ impl DataBlock {
 
     #[inline]
     pub fn size(&self) -> usize {
+        self.size_with_order(Order::SeqCst)
+    }
+
+    #[inline]
+    pub fn size_with_order(&self, order: Order) -> usize {
         match &self.byte_buffer {
             DataBlockStorage::Owned(buffer) => buffer.size(),
             DataBlockStorage::Empty => 0,
-            _ => self.size_of_storage_the_block_does_not_own(),
+            _ => self.size_of_storage_the_block_does_not_own(order),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn size_of_storage_the_block_does_not_own(&self) -> usize {
+    fn size_of_storage_the_block_does_not_own(&self, order: Order) -> usize {
         match &self.byte_buffer {
             DataBlockStorage::Empty => 0,
             DataBlockStorage::Owned(buffer) => buffer.size(),
             DataBlockStorage::External(storage) => storage.byte_length(),
-            DataBlockStorage::Shared(store) => store.size(),
+            DataBlockStorage::Shared(store) => store.byte_length(match order {
+                Order::SeqCst => Ordering::SeqCst,
+                Order::Unordered => Ordering::Relaxed,
+            }),
         }
     }
 
@@ -547,7 +555,7 @@ impl DataBlock {
             DataBlockStorage::Empty => 0,
             DataBlockStorage::Owned(buffer) => buffer.capacity(),
             DataBlockStorage::External(storage) => storage.storage.capacity(),
-            DataBlockStorage::Shared(store) => store.size(),
+            DataBlockStorage::Shared(store) => store.capacity(),
         }
     }
 
@@ -561,12 +569,13 @@ impl DataBlock {
         }
     }
 
-    /// Whether the bytes are in the cage. Owned and shared storage always are, as the runtime fails to create a block
-    /// rather than fall back to memory outside of it, and external storage is while its handle names storage.
+    /// Whether the bytes are in the cage. Owned and non-empty shared storage always are, as the runtime fails to create
+    /// a block rather than fall back to memory outside of it, and external storage is while its handle names storage.
     pub fn is_caged(&self) -> bool {
         match &self.byte_buffer {
             DataBlockStorage::Empty => false,
-            DataBlockStorage::Owned(_) | DataBlockStorage::Shared(_) => true,
+            DataBlockStorage::Owned(_) => true,
+            DataBlockStorage::Shared(store) => store.is_caged(),
             DataBlockStorage::External(storage) => storage.storage.is_valid(),
         }
     }
@@ -576,7 +585,7 @@ impl DataBlock {
         match &self.byte_buffer {
             DataBlockStorage::Empty | DataBlockStorage::External(_) => 0,
             DataBlockStorage::Owned(buffer) => buffer.capacity(),
-            DataBlockStorage::Shared(store) => store.size(),
+            DataBlockStorage::Shared(store) => store.capacity(),
         }
     }
 
@@ -591,11 +600,13 @@ impl DataBlock {
     }
 
     pub fn shares_storage_with(&self, other: &DataBlock) -> bool {
-        if matches!(self.byte_buffer, DataBlockStorage::Empty) || matches!(other.byte_buffer, DataBlockStorage::Empty) {
+        let data = self.data_or_null();
+        let other_data = other.data_or_null();
+        if data.is_null() || other_data.is_null() {
             return false;
         }
         // NB: Two blocks of zero bytes share the storage they do not have.
-        core::ptr::eq(self.data(), other.data())
+        core::ptr::eq(data, other_data)
     }
 
     fn atomic_load(&self, byte_index: usize, size: usize, ordering: Ordering) -> u64 {
@@ -877,14 +888,48 @@ impl ArrayBuffer {
         array_buffer
     }
 
-    /// A fixed-length SharedArrayBuffer over a store that another agent of this process made, as structured
+    /// A fixed-length or growable SharedArrayBuffer over a store that another agent of this process made, as structured
     /// deserialization creates it.
     pub fn create_from_shared_store(vm: &Vm, realm: Gc<Realm>, store: Arc<SharedBackingStore>) -> Gc<ArrayBuffer> {
-        Self::create_from_data_block(vm, realm, DataBlock::shared(store))
+        let growable_max_byte_length = store.growable_max_byte_length();
+        let buffer = Self::create_from_data_block(vm, realm, DataBlock::shared(store));
+        if let Some(max_byte_length) = growable_max_byte_length {
+            buffer.set_max_byte_length(max_byte_length);
+        }
+        buffer
     }
 
     pub fn byte_length(&self) -> usize {
         self.data_block.borrow().size()
+    }
+
+    pub fn byte_length_with_order(&self, order: Order) -> usize {
+        self.data_block.borrow().size_with_order(order)
+    }
+
+    /// Atomically grows a growable SharedArrayBuffer to `new_byte_length`.
+    pub fn try_grow_shared(&self, vm: &Vm, new_byte_length: usize) -> Result<(), SharedGrowError> {
+        let shared_store = match &self.data_block.borrow().byte_buffer {
+            DataBlockStorage::Shared(store) => Some(Arc::clone(store)),
+            _ => None,
+        };
+        if let Some(store) = shared_store {
+            return store.try_grow(new_byte_length);
+        }
+
+        let current_byte_length = self.byte_length();
+        if new_byte_length == current_byte_length {
+            return Ok(());
+        }
+        if new_byte_length < current_byte_length {
+            return Err(SharedGrowError::LessThanPrevious(current_byte_length));
+        }
+        let max_byte_length = self.max_byte_length();
+        if new_byte_length > max_byte_length {
+            return Err(SharedGrowError::ExceedsMax(max_byte_length));
+        }
+        self.try_resize(vm, new_byte_length, ZeroFillNewBytes::Yes)
+            .map_err(|_| SharedGrowError::OutOfMemory)
     }
 
     /// The storage of the data block, for code that has to look into its kind, like StructuredSerialize, which shares
@@ -1309,14 +1354,15 @@ impl ArrayBuffer {
             assert!(value.is_number());
         }
 
-        // FIXME: 5. Let elementSize be the Element Size value specified in Table 70 for Element Type type.
+        // 5. Let elementSize be the Element Size value specified in Table 70 for Element Type type.
+        let element_size = element_type.size();
 
         // 6. If isLittleEndian is not present, set isLittleEndian to the value of the [[LittleEndian]] field of the surrounding agent's Agent Record.
         //    NOTE: Done by default parameter at declaration of this function.
 
         // 7. Let rawBytes be NumericToRawBytes(type, value, isLittleEndian).
         let raw_bytes = numeric_to_raw_bytes(vm, element_type, value, is_little_endian);
-        let raw_bytes = &raw_bytes[..element_type.size()];
+        let raw_bytes = &raw_bytes[..element_size];
 
         let data_block = self.data_block.borrow();
 
@@ -1491,11 +1537,14 @@ pub fn create_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> 
     Ok(DataBlock::new(data_block, Shared::No))
 }
 
-// FIXME: The returned DataBlock is not shared in the sense that the standard specifies it.
 // 6.2.9.2 CreateSharedByteDataBlock ( size ), https://tc39.es/ecma262/#sec-createsharedbytedatablock
-fn create_shared_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) -> ThrowCompletionOr<DataBlock> {
+fn create_shared_byte_data_block(
+    vm: &Vm,
+    size: usize,
+    max_byte_length: Option<usize>,
+) -> ThrowCompletionOr<DataBlock> {
     // AD-HOC: See MAX_ARRAY_BUFFER_BYTE_LENGTH.
-    if exceeds_max_array_buffer_byte_length(size, capacity) {
+    if exceeds_max_array_buffer_byte_length(size, max_byte_length) {
         return vm.throw_completion(
             ErrorKind::RangeError,
             ErrorType::InvalidLength,
@@ -1503,48 +1552,38 @@ fn create_shared_byte_data_block(vm: &Vm, size: usize, capacity: Option<usize>) 
         );
     }
 
-    let capacity = capacity.unwrap_or(size);
-
-    // AD-HOC: A fixed-length shared Data Block is a store that the agents of the process share, so that the
-    //         SharedArrayBuffer is genuinely shared with agents on other threads, rather than copied. A growable shared
-    //         Data Block (capacity > size) is owned by its heap, so a growable SharedArrayBuffer reaches another thread
-    //         as a copy.
-    if capacity == size && size > 0 {
-        // AD-HOC: Cap the shared allocation, as Chromium caps its shared regions at INT_MAX.
-        if size > i32::MAX as usize {
-            return vm.throw_completion(
-                ErrorKind::RangeError,
-                ErrorType::InvalidLength,
-                &[&"shared array buffer"],
-            );
-        }
-
-        let block = allocate_or_retry_after_gc(vm.heap(), || Ok(DataBlock::shared(SharedBackingStore::create(size)?)));
-        let Ok(block) = block else {
-            return vm.throw_completion(ErrorKind::RangeError, ErrorType::NotEnoughMemoryToAllocate, &[&size]);
-        };
-        return Ok(block);
+    let alloc_length = max_byte_length.unwrap_or(size);
+    // AD-HOC: Cap fixed-length shared allocations at INT_MAX, matching Chromium's shared region cap.
+    if max_byte_length.is_none() && size > i32::MAX as usize {
+        return vm.throw_completion(
+            ErrorKind::RangeError,
+            ErrorType::InvalidLength,
+            &[&"shared array buffer"],
+        );
     }
 
     // 1. Let db be a new Shared Data Block value consisting of size bytes. If it is impossible to create such a Shared Data Block, throw a RangeError exception.
-    let data_block = allocate_or_retry_after_gc(vm.heap(), || {
-        OwnedBackingStore::create_zeroed_with_capacity(size, capacity)
-    });
-    let Ok(data_block) = data_block else {
-        return vm.throw_completion(
-            ErrorKind::RangeError,
-            ErrorType::NotEnoughMemoryToAllocate,
-            &[&capacity],
-        );
-    };
-
     // 2. Let execution be the [[CandidateExecution]] field of the surrounding agent's Agent Record.
     // 3. Let eventsRecord be the Agent Events Record of execution.[[EventsRecords]] whose [[AgentSignifier]] is AgentSignifier().
     // 4. Let zero be « 0 ».
     // 5. For each index i of db, do
-    // a. Append WriteSharedMemory { [[Order]]: init, [[NoTear]]: true, [[Block]]: db, [[ByteIndex]]: i, [[ElementSize]]: 1, [[Payload]]: zero } to eventsRecord.[[EventList]].
+    //    a. Append WriteSharedMemory { [[Order]]: init, [[NoTear]]: true, [[Block]]: db, [[ByteIndex]]: i, [[ElementSize]]: 1, [[Payload]]: zero } to eventsRecord.[[EventList]].
     // 6. Return db.
-    Ok(DataBlock::new(data_block, Shared::Yes))
+    let block = allocate_or_retry_after_gc(vm.heap(), || {
+        let store = match max_byte_length {
+            Some(max_byte_length) => SharedBackingStore::create_growable(size, max_byte_length)?,
+            None => SharedBackingStore::create(size)?,
+        };
+        Ok(DataBlock::shared(store))
+    });
+    let Ok(block) = block else {
+        return vm.throw_completion(
+            ErrorKind::RangeError,
+            ErrorType::NotEnoughMemoryToAllocate,
+            &[&alloc_length],
+        );
+    };
+    Ok(block)
 }
 
 // 6.2.9.3 CopyDataBlockBytes ( toBlock, toIndex, fromBlock, fromIndex, count ), https://tc39.es/ecma262/#sec-copydatablockbytes
@@ -1791,43 +1830,39 @@ pub fn allocate_shared_array_buffer(
     )?;
 
     // 6. If allocatingGrowableBuffer is true, let allocLength be maxByteLength; otherwise let allocLength be byteLength.
-    let alloc_length = max_byte_length.unwrap_or(byte_length);
-
     // 7. Let block be ? CreateSharedByteDataBlock(allocLength).
-    // AD-HOC: We track [[ArrayBufferByteLength(Data)]] via the length of the Data Block, so reserve allocLength
-    //         up front and expose byteLength as the current length.
-    let block = create_shared_byte_data_block(vm, byte_length, Some(alloc_length))?;
-
     // 8. Set obj.[[ArrayBufferData]] to block.
-    object.set_data_block(vm, block);
-
     // 9. If allocatingGrowableBuffer is true, then
+    //        a. Assert: byteLength ≤ maxByteLength.
+    //        b. Let byteLengthBlock be ? CreateSharedByteDataBlock(8).
+    //        c. Perform SetValueInBuffer(byteLengthBlock, 0, biguint64, ℤ(byteLength), true, seq-cst).
+    //        d. Set obj.[[ArrayBufferByteLengthData]] to byteLengthBlock.
+    //        e. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
+    // 10. Else,
+    //        a. Set obj.[[ArrayBufferByteLength]] to byteLength.
+    // NOTE: SharedBackingStore carries both the shared backing pages (reserved to maxByteLength when growable) and
+    //       the shared atomic [[ArrayBufferByteLengthData]] word initialized to byteLength.
+    let block = create_shared_byte_data_block(vm, byte_length, max_byte_length)?;
+    object.set_data_block(vm, block);
     if let Some(max_byte_length) = max_byte_length {
-        // a. Assert: byteLength ≤ maxByteLength.
         assert!(byte_length <= max_byte_length);
-
-        // FIXME: b. Let byteLengthBlock be ? CreateSharedByteDataBlock(8).
-        // FIXME: c. Perform SetValueInBuffer(byteLengthBlock, 0, biguint64, ℤ(byteLength), true, seq-cst).
-        // FIXME: d. Set obj.[[ArrayBufferByteLengthData]] to byteLengthBlock.
-
-        // e. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
         object.set_max_byte_length(max_byte_length);
     }
-
-    // 10. Else,
-    //         a. Set obj.[[ArrayBufferByteLength]] to byteLength.
 
     // 11. Return obj.
     Ok(object)
 }
 
 // 25.1.3.2 ArrayBufferByteLength ( arrayBuffer, order ), https://tc39.es/ecma262/#sec-arraybufferbytelength
-pub fn array_buffer_byte_length(array_buffer: &ArrayBuffer, _order: Order) -> usize {
-    // FIXME: 1. If IsSharedArrayBuffer(arrayBuffer) is true and arrayBuffer has an [[ArrayBufferByteLengthData]] internal slot, then
-    // FIXME:     a. Let bufferByteLengthBlock be arrayBuffer.[[ArrayBufferByteLengthData]].
-    // FIXME:     b. Let rawLength be GetRawBytesFromSharedBlock(bufferByteLengthBlock, 0, biguint64, true, order).
-    // FIXME:     c. Let isLittleEndian be the value of the [[LittleEndian]] field of the surrounding agent's Agent Record.
-    // FIXME:     d. Return ℝ(RawBytesToNumeric(biguint64, rawLength, isLittleEndian)).
+pub fn array_buffer_byte_length(array_buffer: &ArrayBuffer, order: Order) -> usize {
+    // 1. If IsSharedArrayBuffer(arrayBuffer) is true and arrayBuffer has an [[ArrayBufferByteLengthData]] internal slot, then
+    //     a. Let bufferByteLengthBlock be arrayBuffer.[[ArrayBufferByteLengthData]].
+    //     b. Let rawLength be GetRawBytesFromSharedBlock(bufferByteLengthBlock, 0, biguint64, true, order).
+    //     c. Let isLittleEndian be the value of the [[LittleEndian]] field of the surrounding agent's Agent Record.
+    //     d. Return ℝ(RawBytesToNumeric(biguint64, rawLength, isLittleEndian)).
+    if array_buffer.is_shared_array_buffer() && !array_buffer.is_fixed_length() {
+        return array_buffer.byte_length_with_order(order);
+    }
 
     // 2. Assert: IsDetachedBuffer(arrayBuffer) is false.
     assert!(!array_buffer.is_detached());

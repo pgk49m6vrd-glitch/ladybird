@@ -175,6 +175,9 @@ pub type HostUnrecognizedDateString = fn(&Vm, Utf16View<'_>);
 /// HostPromiseRejectionTracker calls.
 pub type PromiseRejectionCallback = fn(&Vm, Gc<Promise>);
 
+/// Callback invoked when a FinalizationRegistry cleanup job throws an uncaught exception.
+pub type UncaughtExceptionCallback = fn(&Vm, Value);
+
 /// VM::on_unimplemented_property_access, which [[GetOwnProperty]] calls for a missing property that was defined with
 /// Object::define_unimplemented_property.
 pub type OnUnimplementedPropertyAccess = fn(&Vm, &Object, &PropertyKey);
@@ -281,12 +284,33 @@ pub(crate) fn default_host_system_utc_epoch_nanoseconds(_: &Vm, _: &Object) -> S
     nanoseconds.clamp(NANOSECONDS_MIN_INSTANT.clone(), NANOSECONDS_MAX_INSTANT.clone())
 }
 
+/// A promise job queued via HostEnqueuePromiseJob along with the realm and active script/module captured at enqueue time.
+#[derive(Clone, Copy)]
+struct PromiseJob {
+    function: Gc<HeapFunction>,
+    realm: Option<Gc<Realm>>,
+    script_or_module: ScriptOrModule,
+}
+
+// SAFETY: Visits every GC cell held by the queued promise job.
+unsafe impl Trace for PromiseJob {
+    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+        self.function.trace(visitor);
+        self.realm.trace(visitor);
+        match &self.script_or_module {
+            ScriptOrModule::Empty => {}
+            ScriptOrModule::Script(script) => script.trace(visitor),
+            ScriptOrModule::Module(module) => module.trace(visitor),
+        }
+    }
+}
+
 /// The VM's promise jobs, cleanup jobs, standalone timer tasks, and pending async waits, in a cell the VM roots.
 #[repr(C)]
 #[derive(Trace)]
 pub struct JobQueues {
     header: CellHeader,
-    promise_jobs: GcRefCell<VecDeque<Gc<HeapFunction>>>,
+    promise_jobs: GcRefCell<VecDeque<PromiseJob>>,
     finalization_registry_cleanup_jobs: GcRefCell<Vec<Gc<FinalizationRegistry>>>,
     // Ephemerons must be visited during marking, not by the VM's root-gathering visitor.
     async_waits: GcRefCell<Vec<crate::runtime::async_wait::PendingWait>>,
@@ -648,6 +672,7 @@ pub struct Vm {
     host_unrecognized_date_string: Cell<HostUnrecognizedDateString>,
     on_promise_unhandled_rejection: Cell<Option<PromiseRejectionCallback>>,
     on_promise_rejection_handled: Cell<Option<PromiseRejectionCallback>>,
+    on_uncaught_exception: Cell<Option<UncaughtExceptionCallback>>,
     job_queues: OnceCell<Gc<JobQueues>>,
     /// How many run_executable() calls are running: the outermost one runs the promise jobs its code queued.
     run_executable_depth: Cell<u32>,
@@ -836,6 +861,7 @@ impl Vm {
             host_unrecognized_date_string: Cell::new(default_host_unrecognized_date_string),
             on_promise_unhandled_rejection: Cell::new(None),
             on_promise_rejection_handled: Cell::new(None),
+            on_uncaught_exception: Cell::new(None),
             job_queues: OnceCell::new(),
             run_executable_depth: Cell::new(0),
             running_promise_jobs: Cell::new(false),
@@ -1992,6 +2018,10 @@ impl Vm {
         self.on_promise_rejection_handled.set(callback);
     }
 
+    pub fn set_on_uncaught_exception(&self, callback: Option<UncaughtExceptionCallback>) {
+        self.on_uncaught_exception.set(callback);
+    }
+
     fn job_queues(&self) -> Gc<JobQueues> {
         *self.job_queues.get().expect("the VM allocates its job queues")
     }
@@ -2045,19 +2075,40 @@ impl Vm {
             let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
                 break;
             };
-            let _ = HeapFunction::call(job, self);
+            if let Some(realm) = job.realm {
+                // Prepare an execution context for the job's realm and restore the active ScriptOrModule captured
+                // when HostEnqueuePromiseJob was invoked.
+                let context = crate::interpreter::execution_context::OwnedExecutionContext::create(0, 0, 0);
+                context.set_realm(Some(realm));
+                context.set_script_or_module(job.script_or_module);
+                self.push_execution_context_in_realm(NonNull::from(&*context), Some(realm));
+                let _pop_guard = ak::ScopeGuard::new(|| {
+                    self.pop_execution_context();
+                });
+                let _ = HeapFunction::call(job.function, self);
+            } else {
+                let _ = HeapFunction::call(job.function, self);
+            }
         }
         self.running_promise_jobs.set(was_running_promise_jobs);
     }
 
     // 9.5.4 HostEnqueuePromiseJob ( job, realm ), https://tc39.es/ecma262/#sec-hostenqueuepromisejob
-    pub fn enqueue_promise_job(&self, job: Gc<HeapFunction>, _realm: Option<Gc<Realm>>) {
+    pub fn enqueue_promise_job(&self, job: Gc<HeapFunction>, realm: Option<Gc<Realm>>) {
         // An implementation of HostEnqueuePromiseJob must conform to the requirements in 9.5 as well as the following:
-        // - FIXME: If realm is not null, each time job is invoked the implementation must perform implementation-defined steps such that execution is prepared to evaluate ECMAScript code at the time of job's invocation.
-        // - FIXME: Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
-        //          such that scriptOrModule is the active script or module at the time of job's invocation.
+        // - If realm is not null, each time job is invoked the implementation must perform implementation-defined steps such that execution is prepared to evaluate ECMAScript code at the time of job's invocation.
+        // - Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is invoked. If realm is not null, each time job is invoked the implementation must perform implementation-defined steps
+        //   such that scriptOrModule is the active script or module at the time of job's invocation.
         // - Jobs must run in the same order as the HostEnqueuePromiseJob invocations that scheduled them.
-        self.job_queues().promise_jobs.borrow_mut(self).push_back(job);
+        let script_or_module = self.get_active_script_or_module();
+        self.job_queues()
+            .promise_jobs
+            .borrow_mut(self)
+            .push_back(PromiseJob {
+                function: job,
+                realm,
+                script_or_module,
+            });
     }
 
     pub fn run_queued_finalization_registry_cleanup_jobs(&self) {
@@ -2068,13 +2119,17 @@ impl Vm {
             else {
                 break;
             };
-            // FIXME: Handle any uncatched exceptions here.
             let result = finalization_registry.cleanup(self, None);
-            if result.is_err() && finalization_registry.has_empty_cells() {
-                job_queues
-                    .finalization_registry_cleanup_jobs
-                    .borrow_mut(self)
-                    .push(finalization_registry);
+            if let Err(throw) = result {
+                if let Some(on_uncaught_exception) = self.on_uncaught_exception.get() {
+                    on_uncaught_exception(self, throw.value());
+                }
+                if finalization_registry.has_empty_cells() {
+                    job_queues
+                        .finalization_registry_cleanup_jobs
+                        .borrow_mut(self)
+                        .push(finalization_registry);
+                }
             }
         }
     }
@@ -2827,33 +2882,29 @@ impl Vm {
         import_meta
     }
 
-    fn get_stored_module(&self, filename: &str) -> Option<Gc<Module>> {
+    fn get_stored_module(&self, filename: &str, module_type: &str) -> Option<Gc<Module>> {
         // Note the spec says:
         // If this operation is called multiple times with the same (referrer, specifier) pair and it performs
         // FinishLoadingImportedModule(referrer, specifier, payload, result) where result is a normal completion,
         // then it must perform FinishLoadingImportedModule(referrer, specifier, payload, result) with the same result each time.
-
-        // Editor's Note from https://tc39.es/ecma262/#sec-hostresolveimportedmodule
-        // The above text requires that hosts support JSON modules when imported with type: "json" (and HostLoadImportedModule
-        // completes normally), but it does not prohibit hosts from supporting JSON modules when imported without type: "json".
-
-        // FIXME: This should probably check referrer as well.
+        // Because `filename` is already canonicalized relative to `referrer`, matching on `(filename, module_type)`
+        // guarantees both consistent caching per (referrer, specifier) and distinct entries for JS vs JSON modules.
         self.loaded_modules()
             .stored_modules
             .borrow()
             .iter()
-            .find(|stored_module| stored_module.filename == filename)
+            .find(|stored_module| stored_module.filename == filename && stored_module.module_type == module_type)
             .map(|stored_module| stored_module.module)
     }
 
-    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module: Gc<Module>) {
+    fn store_module(&self, referrer: ImportedModuleReferrer, filename: String, module_type: String, module: Gc<Module>) {
         self.loaded_modules()
             .stored_modules
             .borrow_mut(self)
             .push(StoredModule {
                 referrer,
                 filename,
-                module_type: String::new(),
+                module_type,
                 module,
                 has_once_started_linking: true,
             });
@@ -2863,11 +2914,12 @@ impl Vm {
         let filename = module.filename().to_string();
         if !filename.is_empty() {
             let absolute_filename = resolve_module_filename(&lexical_path::absolute_path(".", &filename), "");
-            if self.get_stored_module(&absolute_filename).is_none() {
+            if self.get_stored_module(&absolute_filename, "").is_none() {
                 // Register the entry module before loading dependencies so self-imports resolve to this Module Record.
                 self.store_module(
                     ImportedModuleReferrer::CyclicModule(module),
                     absolute_filename,
+                    String::new(),
                     module.upcast(),
                 );
             }
@@ -2964,7 +3016,7 @@ impl Vm {
         let filename = lexical_path::absolute_path(&lexical_path::dirname(&base_filename), &module_specifier);
         let filename = resolve_module_filename(&filename, &module_type);
 
-        if let Some(loaded_module) = vm.get_stored_module(&filename) {
+        if let Some(loaded_module) = vm.get_stored_module(&filename, &module_type) {
             finish_loading_imported_module(vm, referrer, module_request, payload, Ok(loaded_module));
             return;
         }
@@ -2982,16 +3034,30 @@ impl Vm {
             return;
         };
 
-        // FIXME: Don't read the file in one go.
         let mut file_content = Vec::new();
-        if let Err(error) = std::io::Read::read_to_end(&mut file, &mut file_content) {
-            let result = if error.kind() == std::io::ErrorKind::OutOfMemory {
-                vm.throw_completion(ErrorKind::InternalError, ErrorType::OutOfMemory, &[])
-            } else {
-                module_not_found()
-            };
-            finish_loading_imported_module(vm, referrer, module_request, payload, result);
-            return;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            match std::io::Read::read(&mut file, &mut chunk) {
+                Ok(0) => break,
+                Ok(bytes_read) => {
+                    if file_content.try_reserve(bytes_read).is_err() {
+                        let oom = vm.throw_completion(ErrorKind::InternalError, ErrorType::OutOfMemory, &[]);
+                        finish_loading_imported_module(vm, referrer, module_request, payload, oom);
+                        return;
+                    }
+                    file_content.extend_from_slice(&chunk[..bytes_read]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let result = if error.kind() == std::io::ErrorKind::OutOfMemory {
+                        vm.throw_completion(ErrorKind::InternalError, ErrorType::OutOfMemory, &[])
+                    } else {
+                        module_not_found()
+                    };
+                    finish_loading_imported_module(vm, referrer, module_request, payload, result);
+                    return;
+                }
+            }
         }
 
         let source = decode_module_source(&file_content);
@@ -3012,7 +3078,7 @@ impl Vm {
         };
 
         if let Ok(module) = module {
-            vm.store_module(referrer, module.filename().to_string(), module);
+            vm.store_module(referrer, module.filename().to_string(), module_type, module);
         }
 
         finish_loading_imported_module(vm, referrer, module_request, payload, module);

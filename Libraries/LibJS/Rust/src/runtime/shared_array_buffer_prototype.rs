@@ -12,7 +12,7 @@ use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{construct, species_constructor};
-use crate::runtime::array_buffer::{ArrayBuffer, ZeroFillNewBytes};
+use crate::runtime::array_buffer::ArrayBuffer;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
@@ -155,56 +155,42 @@ impl SharedArrayBufferPrototype {
             return Ok(Value::UNDEFINED);
         }
 
-        // FIXME: 7. Let AR be the Agent Record of the surrounding agent.
-        // FIXME: 8. Let isLittleEndian be AR.[[LittleEndian]].
-        // FIXME: 9. Let byteLengthBlock be O.[[ArrayBufferByteLengthData]].
-        // FIXME: 10. Let currentByteLengthRawBytes be GetRawBytesFromSharedBlock(byteLengthBlock, 0, biguint64, true, seq-cst).
-        // FIXME: 11. Let newByteLengthRawBytes be NumericToRawBytes(biguint64, ℤ(newByteLength), isLittleEndian).
-        // FIXME: 12. Repeat,
-        // FIXME:         a. NOTE: This is a compare-and-exchange loop to ensure that parallel, racing grows of the same buffer are totally ordered, are not lost, and do not silently do nothing. The loop exits if it was able to attempt to grow uncontended.
-        // FIXME:         b. Let currentByteLength be ℝ(RawBytesToNumeric(biguint64, currentByteLengthRawBytes, isLittleEndian)).
-        let current_byte_length = array_buffer_object.byte_length();
-
-        //                c. If newByteLength = currentByteLength, return undefined.
-        if new_byte_length == current_byte_length {
-            return Ok(Value::UNDEFINED);
-        }
-
-        //                d. If newByteLength < currentByteLength or newByteLength > O.[[ArrayBufferMaxByteLength]], throw a RangeError exception.
-        if new_byte_length < current_byte_length {
-            return vm.throw_completion(
-                ErrorKind::RangeError,
-                ErrorType::ByteLengthLessThanPreviousByteLength,
-                &[&new_byte_length, &current_byte_length],
-            );
-        }
-        if new_byte_length > array_buffer_object.max_byte_length() {
-            return vm.throw_completion(
-                ErrorKind::RangeError,
-                ErrorType::ByteLengthExceedsMaxByteLength,
-                &[&new_byte_length, &array_buffer_object.max_byte_length()],
-            );
-        }
-
-        // FIXME:         e. Let byteLengthDelta be newByteLength - currentByteLength.
-        // FIXME:         f. If it is impossible to create a new Shared Data Block value consisting of byteLengthDelta bytes, throw a RangeError exception.
-        // FIXME:         g. NOTE: No new Shared Data Block is constructed and used here. The observable behaviour of growable SharedArrayBuffers is specified by allocating a max-sized Shared Data Block at construction time, and this step captures the requirement that implementations that run out of memory must throw a RangeError.
-        // FIXME:         h. Let readByteLengthRawBytes be AtomicCompareExchangeInSharedBlock(byteLengthBlock, 0, 8, currentByteLengthRawBytes, newByteLengthRawBytes).
-        // FIXME:         i. If ByteListEqual(readByteLengthRawBytes, currentByteLengthRawBytes) is true, return undefined.
-        // FIXME:         j. Set currentByteLengthRawBytes to readByteLengthRawBytes.
-
-        if array_buffer_object
-            .try_resize(vm, new_byte_length, ZeroFillNewBytes::Yes)
-            .is_err()
-        {
-            return vm.throw_completion(
+        // 7. Let AR be the Agent Record of the surrounding agent.
+        // 8. Let isLittleEndian be AR.[[LittleEndian]].
+        // 9. Let byteLengthBlock be O.[[ArrayBufferByteLengthData]].
+        // 10. Let currentByteLengthRawBytes be GetRawBytesFromSharedBlock(byteLengthBlock, 0, biguint64, true, seq-cst).
+        // 11. Let newByteLengthRawBytes be NumericToRawBytes(biguint64, ℤ(newByteLength), isLittleEndian).
+        // 12. Repeat,
+        //         a. NOTE: This is a compare-and-exchange loop to ensure that parallel, racing grows of the same buffer are totally ordered, are not lost, and do not silently do nothing. The loop exits if it was able to attempt to grow uncontended.
+        //         b. Let currentByteLength be ℝ(RawBytesToNumeric(biguint64, currentByteLengthRawBytes, isLittleEndian)).
+        //         c. If newByteLength = currentByteLength, return undefined.
+        //         d. If newByteLength < currentByteLength or newByteLength > O.[[ArrayBufferMaxByteLength]], throw a RangeError exception.
+        //         e. Let byteLengthDelta be newByteLength - currentByteLength.
+        //         f. If it is impossible to create a new Shared Data Block value consisting of byteLengthDelta bytes, throw a RangeError exception.
+        //         g. NOTE: No new Shared Data Block is constructed and used here. The observable behaviour of growable SharedArrayBuffers is specified by allocating a max-sized Shared Data Block at construction time, and this step captures the requirement that implementations that run out of memory must throw a RangeError.
+        //         h. Let readByteLengthRawBytes be AtomicCompareExchangeInSharedBlock(byteLengthBlock, 0, 8, currentByteLengthRawBytes, newByteLengthRawBytes).
+        //         i. If ByteListEqual(readByteLengthRawBytes, currentByteLengthRawBytes) is true, return undefined.
+        //         j. Set currentByteLengthRawBytes to readByteLengthRawBytes.
+        match array_buffer_object.try_grow_shared(vm, new_byte_length) {
+            Ok(()) => Ok(Value::UNDEFINED),
+            Err(crate::runtime::shared_backing_store::SharedGrowError::LessThanPrevious(current_byte_length)) => vm
+                .throw_completion(
+                    ErrorKind::RangeError,
+                    ErrorType::ByteLengthLessThanPreviousByteLength,
+                    &[&new_byte_length, &current_byte_length],
+                ),
+            Err(crate::runtime::shared_backing_store::SharedGrowError::ExceedsMax(max_byte_length)) => vm
+                .throw_completion(
+                    ErrorKind::RangeError,
+                    ErrorType::ByteLengthExceedsMaxByteLength,
+                    &[&new_byte_length, &max_byte_length],
+                ),
+            Err(crate::runtime::shared_backing_store::SharedGrowError::OutOfMemory) => vm.throw_completion(
                 ErrorKind::RangeError,
                 ErrorType::NotEnoughMemoryToAllocate,
                 &[&new_byte_length],
-            );
+            ),
         }
-
-        Ok(Value::UNDEFINED)
     }
 
     // 25.2.5.4 get SharedArrayBuffer.prototype.growable, https://tc39.es/ecma262/#sec-get-sharedarraybuffer.prototype.growable

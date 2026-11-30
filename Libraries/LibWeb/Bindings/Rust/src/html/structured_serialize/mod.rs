@@ -478,23 +478,20 @@ fn serialize_array_buffer(
             // 2. If value has an [[ArrayBufferMaxByteLength]] internal slot, then set serialized to { [[Type]]: "GrowableSharedArrayBuffer",
             //           [[ArrayBufferData]]: value.[[ArrayBufferData]], [[ArrayBufferByteLengthData]]: value.[[ArrayBufferByteLengthData]],
             //           [[ArrayBufferMaxByteLength]]: value.[[ArrayBufferMaxByteLength]] }.
-            // To share with a same-agent target, stash the source buffer in the side table. The byte copy keeps the
-            // wire format self-contained for records that cross a process boundary.
-            // AD-HOC: A growable SharedArrayBuffer isn't backed by cross-process shared memory (its storage is
-            //         process-local) — so only a same-agent target can share it. A record that crosses a process
-            //         boundary hands the peer a copy.
-            // FIXME: Share it across processes too: a max-sized shared mapping with a shared length word (#11682).
+            // To share with a same-agent target, stash the source buffer in the side table. On the messaging path,
+            // share the backing SharedBackingStore (which holds both the reserved max-sized region and the shared
+            // atomic byte-length word) or WebAssembly memory by id.
             data_holder.encode_u8(ValueTag::GrowableSharedArrayBuffer as u8);
             serialize_agent_cluster(data_holder, allow_shared_array_buffers)?;
             data_holder.encode_u32(data_holder.add_shared_array_buffer(array_buffer));
-            // AD-HOC: The buffer of a shared WebAssembly memory is the exception. Every agent of the process that has
-            //         the memory shares its bytes and its size, so on the messaging path, such a buffer goes by the id
-            //         of its memory.
-            let web_assembly_memory_id = data_holder.name_web_assembly_memory_of(array_buffer);
-            data_holder.encode_bool(web_assembly_memory_id.is_some());
-            if let Some(id) = web_assembly_memory_id {
+            if let Some(id) = data_holder.name_web_assembly_memory_of(array_buffer) {
+                data_holder.encode_u8(SharedBytes::OfWebAssemblyMemory as u8);
+                data_holder.encode_u64(id);
+            } else if let Some(id) = data_holder.name_store_of(array_buffer) {
+                data_holder.encode_u8(SharedBytes::InStore as u8);
                 data_holder.encode_u64(id);
             } else {
+                data_holder.encode_u8(SharedBytes::Copied as u8);
                 data_holder.encode_bytes(&array_buffer.copy_all_to_byte_buffer());
                 data_holder.encode_u64(array_buffer.max_byte_length() as u64);
             }
@@ -1376,13 +1373,22 @@ impl Deserializer<'_, '_, '_> {
 
                 let side_table_index = self.serialized.decode_u32()?;
 
-                // AD-HOC: A record on the messaging path names the WebAssembly memory, which this agent shares with the
-                //         sender.
-                let has_web_assembly_memory = self.serialized.decode_bool()?;
-                if has_web_assembly_memory {
+                let shared_bytes = self.serialized.decode_u8()?;
+                if shared_bytes == SharedBytes::InStore as u8 {
+                    let id = self.serialized.decode_u64()?;
+                    value = self.serialized.array_buffer_from_shared_store(vm, id)?;
+                    break 'growable_shared_array_buffer;
+                }
+                if shared_bytes == SharedBytes::OfWebAssemblyMemory as u8 {
                     let id = self.serialized.decode_u64()?;
                     value = self.serialized.array_buffer_of_web_assembly_memory(vm, id, None)?;
                     break 'growable_shared_array_buffer;
+                }
+                if shared_bytes != SharedBytes::Copied as u8 {
+                    return Err(data_clone_error_from_serialization_error(
+                        realm,
+                        "Unknown GrowableSharedArrayBuffer record",
+                    ));
                 }
 
                 let bytes = self.serialized.decode_bytes()?;

@@ -22,23 +22,40 @@
 
 use core::any::Any;
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
-use libgc_api::capi::GCPrimitiveStorageHandle;
+use libgc_api::capi::{GC_PRIMITIVE_STORAGE_NULL_HANDLE, GCPrimitiveStorageHandle};
 
-use crate::gc::primitive_storage::{OutOfMemory, OwnedPrimitiveStorage, ZeroFillNewBytes};
+use crate::gc::primitive_storage::{INVALID_OFFSET, OutOfMemory, OwnedPrimitiveStorage, ZeroFillNewBytes};
 use crate::random::get_random_u64;
 
-/// DataBlock::SharedBackingStore: the bytes of a fixed-length Shared Data Block, which every agent of the process that
-/// has the block shares. The last agent to drop it frees the bytes.
+/// Failure modes of `SharedBackingStore::try_grow()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedGrowError {
+    LessThanPrevious(usize),
+    ExceedsMax(usize),
+    OutOfMemory,
+}
+
+/// DataBlock::SharedBackingStore: the bytes of a fixed-length or growable Shared Data Block, which every agent of the
+/// process that has the block shares. The last agent to drop it frees the bytes.
 pub struct SharedBackingStore {
-    storage: OwnedPrimitiveStorage,
+    /// Backing cage storage, or `None` for a 0-byte fixed-length or 0-max-byte-length store.
+    storage: Option<OwnedPrimitiveStorage>,
+    /// Serializes in-place page commits during concurrent grows so pages are committed before the length advances.
+    grow_lock: Mutex<()>,
+    /// The spec's `[[ArrayBufferByteLengthData]]`: updated atomically via compare-and-exchange on `grow()`.
+    current_byte_length: AtomicUsize,
+    /// `Some(max_byte_length)` for a growable SharedArrayBuffer; `None` for a fixed-length SharedArrayBuffer.
+    growable_max_byte_length: Option<usize>,
     id: u64,
 }
 
-// SAFETY: LibGC's primitive storage takes a lock, the storage is never resized, and what agents do to the bytes goes
-//         through atomics.
+// SAFETY: LibGC's primitive storage takes a lock, reserved growable storage never relocates its base address within
+//         its reserved capacity, grows serialize page commits under `grow_lock` before advancing `current_byte_length`
+//         with SeqCst CAS, and element accesses go through atomics.
 unsafe impl Send for SharedBackingStore {}
 // SAFETY: As above.
 unsafe impl Sync for SharedBackingStore {}
@@ -51,18 +68,51 @@ fn stores_by_id() -> std::sync::MutexGuard<'static, StoresById> {
 }
 
 impl SharedBackingStore {
-    /// A new zero-filled store of `size` bytes.
-    pub fn create(size: usize) -> Result<Arc<Self>, OutOfMemory> {
-        let storage = OwnedPrimitiveStorage::allocate(size, ZeroFillNewBytes::Yes)?;
+    fn register(
+        storage: Option<OwnedPrimitiveStorage>,
+        initial_byte_length: usize,
+        growable_max_byte_length: Option<usize>,
+    ) -> Arc<Self> {
         let mut stores = stores_by_id();
         // NB: An id that a message carries should not be guessable, as a message can come from another process.
         let mut id = get_random_u64();
         while id == 0 || stores.contains_key(&id) {
             id = get_random_u64();
         }
-        let store = Arc::new(Self { storage, id });
+        let store = Arc::new(Self {
+            storage,
+            grow_lock: Mutex::new(()),
+            current_byte_length: AtomicUsize::new(initial_byte_length),
+            growable_max_byte_length,
+            id,
+        });
         stores.insert(id, Arc::downgrade(&store));
-        Ok(store)
+        store
+    }
+
+    /// A new zero-filled fixed-length store of `size` bytes.
+    pub fn create(size: usize) -> Result<Arc<Self>, OutOfMemory> {
+        let storage = if size > 0 {
+            Some(OwnedPrimitiveStorage::allocate(size, ZeroFillNewBytes::Yes)?)
+        } else {
+            None
+        };
+        Ok(Self::register(storage, size, None))
+    }
+
+    /// A new zero-filled growable store of `size` initial bytes reserved up to `max_byte_length` bytes.
+    pub fn create_growable(size: usize, max_byte_length: usize) -> Result<Arc<Self>, OutOfMemory> {
+        assert!(size <= max_byte_length);
+        let storage = if max_byte_length > 0 {
+            Some(OwnedPrimitiveStorage::reserve(
+                size,
+                max_byte_length,
+                ZeroFillNewBytes::Yes,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self::register(storage, size, Some(max_byte_length)))
     }
 
     /// The store of this process that `id` names, if there is one.
@@ -75,19 +125,78 @@ impl SharedBackingStore {
     }
 
     pub fn handle(&self) -> GCPrimitiveStorageHandle {
-        self.storage.handle()
+        self.storage
+            .as_ref()
+            .map_or(GC_PRIMITIVE_STORAGE_NULL_HANDLE, OwnedPrimitiveStorage::handle)
     }
 
     pub fn size(&self) -> usize {
-        self.storage.size()
+        self.byte_length(Ordering::SeqCst)
+    }
+
+    pub fn byte_length(&self, ordering: Ordering) -> usize {
+        self.current_byte_length.load(ordering)
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.storage.as_ref().map_or(0, OwnedPrimitiveStorage::capacity)
+    }
+
+    pub fn growable_max_byte_length(&self) -> Option<usize> {
+        self.growable_max_byte_length
+    }
+
+    pub fn is_caged(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    /// Atomically grows a growable store to `new_byte_length` using a SeqCst compare-and-exchange loop per
+    /// SharedArrayBuffer.prototype.grow (25.2.5.3).
+    pub fn try_grow(&self, new_byte_length: usize) -> Result<(), SharedGrowError> {
+        let max_byte_length = self
+            .growable_max_byte_length
+            .expect("try_grow() is only called on growable SharedBackingStore");
+        let _guard = self.grow_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.current_byte_length.load(Ordering::SeqCst);
+        loop {
+            if new_byte_length == current {
+                return Ok(());
+            }
+            if new_byte_length < current {
+                return Err(SharedGrowError::LessThanPrevious(current));
+            }
+            if new_byte_length > max_byte_length {
+                return Err(SharedGrowError::ExceedsMax(max_byte_length));
+            }
+            // Commit and zero-fill pages before publishing the new byte length so concurrent agents never observe
+            // uncommitted memory after seeing the updated length.
+            if let Some(storage) = &self.storage {
+                storage
+                    .grow_in_place(new_byte_length, ZeroFillNewBytes::Yes)
+                    .map_err(|_| SharedGrowError::OutOfMemory)?;
+            }
+            match self.current_byte_length.compare_exchange(
+                current,
+                new_byte_length,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     pub(crate) fn data(&self) -> *mut u8 {
-        self.storage.data()
+        self.storage
+            .as_ref()
+            .map_or(core::ptr::null_mut(), OwnedPrimitiveStorage::data)
     }
 
     pub(crate) fn offset(&self) -> usize {
-        self.storage.offset()
+        self.storage
+            .as_ref()
+            .map_or(INVALID_OFFSET, OwnedPrimitiveStorage::offset)
     }
 }
 

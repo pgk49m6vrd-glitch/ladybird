@@ -167,6 +167,28 @@ impl OwnedPrimitiveStorage {
         Ok(())
     }
 
+    /// Commits pages up to `new_size` within the already-reserved capacity without relocating the allocation.
+    /// The caller must ensure `new_size <= self.capacity()` and serialize concurrent calls.
+    pub fn grow_in_place(&self, new_size: usize, zero_fill_new_bytes: ZeroFillNewBytes) -> Result<(), OutOfMemory> {
+        assert!(new_size <= self.capacity());
+        let mut layout = self.layout;
+        // SAFETY: `self.handle` names storage whose capacity is at least `new_size`, so `gc_primitive_storage_resize`
+        //         commits pages in place under LibGC's mutex and never relocates `self.data` or `self.layout.offset`.
+        let resized = unsafe {
+            capi::gc_primitive_storage_resize(
+                self.handle.get(),
+                new_size,
+                zero_fill_new_bytes.as_bool(),
+                &raw mut layout,
+            )
+        };
+        if !resized {
+            return Err(OutOfMemory);
+        }
+        debug_assert_eq!(layout.offset, self.layout.offset);
+        Ok(())
+    }
+
     /// PrimitiveStorage::try_reserve(handle, capacity): grows the capacity to at least `new_capacity`, in a
     /// reservation of its own. Fails without changing anything.
     pub fn reserve_capacity(&mut self, new_capacity: usize) -> Result<(), OutOfMemory> {
