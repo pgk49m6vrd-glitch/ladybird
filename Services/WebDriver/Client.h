@@ -13,11 +13,12 @@
 #include <LibCore/EventReceiver.h>
 #include <LibCore/Process.h>
 #include <LibWebCommon/WebDriver/Client.h>
+#include <LibWebCommon/WebDriver/Proxy.h>
 #include <LibWebCommon/WebDriver/Response.h>
 
 namespace WebDriver {
 
-using LaunchBrowserCallback = Function<ErrorOr<Core::Process>(ByteString const& socket_path, bool headless, Optional<ByteString> const& proxy_autoconfig_url)>;
+using LaunchBrowserCallback = Function<ErrorOr<Core::Process>(ByteString const& socket_path, bool headless, Optional<Web::WebDriver::ProxyLaunchConfiguration> const& proxy_configuration)>;
 
 class Client final : public Web::WebDriver::Client {
     C_OBJECT_ABSTRACT(Client);

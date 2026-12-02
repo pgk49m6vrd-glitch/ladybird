@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
 #include <AK/JsonArray.h>
 #include <AK/JsonObject.h>
@@ -40,9 +41,14 @@ void set_default_interface_mode(InterfaceMode interface_mode)
     default_interface_mode = interface_mode;
 }
 
+static bool is_known_ladybird_capability(StringView name)
+{
+    return name.is_one_of("ladybird:headless"sv, "ladybird:enableTestHooks"sv);
+}
+
 static Response deserialize_as_ladybird_capability(StringView name, JsonValue value)
 {
-    if (name.is_one_of("ladybird:headless"sv, "ladybird:enableTestHooks"sv)) {
+    if (is_known_ladybird_capability(name)) {
         if (!value.is_bool())
             return Error::from_code(ErrorCode::InvalidArgument,
                 MUST(String::formatted("Extension capability {} must be a boolean", name)));
@@ -131,9 +137,9 @@ static ErrorOr<JsonObject, Error> validate_capabilities(JsonValue const& capabil
             deserialized = TRY(deserialize_as_an_unhandled_prompt_behavior(value));
         }
 
-        // FIXME: -> name is the name of an additional WebDriver capability
-        // FIXME:     Let deserialized be the result of trying to run the additional capability deserialization algorithm for the extension capability corresponding to name, with argument value.
-
+        // -> name is the name of an additional WebDriver capability
+        //    Let deserialized be the result of trying to run the additional capability deserialization algorithm for
+        //    the capability corresponding to name, with argument value.
         // https://w3c.github.io/webdriver-bidi/#type-session-CapabilityRequest
         else if (name == "webSocketUrl"sv) {
             // 1. If value is not a boolean, return error with code invalid argument.
@@ -150,6 +156,8 @@ static ErrorOr<JsonObject, Error> validate_capabilities(JsonValue const& capabil
             // an implementation-specific way. Otherwise, let deserialized be set to value.
             if (name.starts_with_bytes("ladybird:"sv))
                 deserialized = TRY(deserialize_as_ladybird_capability(name, value));
+            else
+                deserialized = value;
         }
 
         // -> The remote end is an endpoint node
@@ -209,10 +217,111 @@ static ErrorOr<JsonObject, Error> merge_capabilities(JsonObject const& primary, 
     return result;
 }
 
-static bool matches_browser_version(StringView requested_version, StringView required_version)
+static Optional<Vector<u64>> parse_numeric_version(StringView version)
 {
-    // FIXME: Handle relative (>, >=, <. <=) comparisons. For now, require an exact match.
-    return requested_version == required_version;
+    if (version.is_empty())
+        return {};
+
+    Vector<u64> parts;
+    bool valid = true;
+    version.for_each_split_view('.', SplitBehavior::KeepEmpty, [&](StringView part) {
+        if (!valid)
+            return;
+        if (part.is_empty()) {
+            valid = false;
+            return;
+        }
+        for (auto ch : part) {
+            if (!is_ascii_digit(ch)) {
+                valid = false;
+                return;
+            }
+        }
+        auto parsed = part.to_number<u64>(TrimWhitespace::No);
+        if (!parsed.has_value()) {
+            valid = false;
+            return;
+        }
+        parts.append(*parsed);
+    });
+
+    if (!valid || parts.is_empty())
+        return {};
+    return parts;
+}
+
+static bool matches_browser_version(StringView requested_version, StringView actual_version)
+{
+    enum class Comparison {
+        Equal,
+        Less,
+        LessOrEqual,
+        Greater,
+        GreaterOrEqual,
+    };
+
+    auto constraint = requested_version.trim_whitespace();
+    if (constraint.is_empty())
+        return false;
+
+    Comparison comparison = Comparison::Equal;
+    if (constraint.starts_with("<="sv)) {
+        comparison = Comparison::LessOrEqual;
+        constraint = constraint.substring_view(2);
+    } else if (constraint.starts_with(">="sv)) {
+        comparison = Comparison::GreaterOrEqual;
+        constraint = constraint.substring_view(2);
+    } else if (constraint.starts_with('<')) {
+        comparison = Comparison::Less;
+        constraint = constraint.substring_view(1);
+    } else if (constraint.starts_with('>')) {
+        comparison = Comparison::Greater;
+        constraint = constraint.substring_view(1);
+    } else if (constraint.starts_with('=')) {
+        comparison = Comparison::Equal;
+        constraint = constraint.substring_view(1);
+    }
+
+    constraint = constraint.trim_whitespace();
+    if (constraint.is_empty())
+        return false;
+
+    if (comparison == Comparison::Equal && constraint == actual_version)
+        return true;
+
+    auto target_parts = parse_numeric_version(constraint);
+    auto actual_parts = parse_numeric_version(actual_version);
+    if (!target_parts.has_value() || !actual_parts.has_value())
+        return false;
+
+    auto max_parts = max(target_parts->size(), actual_parts->size());
+    int ordering = 0;
+    for (size_t i = 0; i < max_parts; ++i) {
+        auto actual_component = i < actual_parts->size() ? (*actual_parts)[i] : 0;
+        auto target_component = i < target_parts->size() ? (*target_parts)[i] : 0;
+        if (actual_component < target_component) {
+            ordering = -1;
+            break;
+        }
+        if (actual_component > target_component) {
+            ordering = 1;
+            break;
+        }
+    }
+
+    switch (comparison) {
+    case Comparison::Equal:
+        return ordering == 0;
+    case Comparison::Less:
+        return ordering < 0;
+    case Comparison::LessOrEqual:
+        return ordering <= 0;
+    case Comparison::Greater:
+        return ordering > 0;
+    case Comparison::GreaterOrEqual:
+        return ordering >= 0;
+    }
+    VERIFY_NOT_REACHED();
 }
 
 static bool matches_platform_name(StringView requested_platform_name, StringView required_platform_name)
@@ -256,10 +365,8 @@ static JsonValue match_capabilities(JsonObject const& capabilities, SessionFlags
     // "acceptInsecureCerts"
     //     Boolean initially set to false, indicating the session will not implicitly trust untrusted or self-signed TLS certificates on navigation.
     matched_capabilities.set("acceptInsecureCerts"sv, false);
-    // "strictFileInteractability"
-    //     Boolean initially set to false, indicating that interactability checks will be applied to <input type=file>.
-    // FIXME: Spec issue: This item likely should have been removed in lieu of step 2.
-    //        https://github.com/w3c/webdriver/issues/1879
+    // NB: Spec issue (https://github.com/w3c/webdriver/issues/1879): "strictFileInteractability" is only added in step 2
+    //     when flags contains "http".
     // "setWindowRect"
     //     Boolean indicating whether the remote end supports all of the resizing and positioning commands.
     matched_capabilities.set("setWindowRect"sv, true);
@@ -281,6 +388,7 @@ static JsonValue match_capabilities(JsonObject const& capabilities, SessionFlags
     // 3. For each name and value corresponding to capabilities's own properties:
     auto result = capabilities.try_for_each_member([&](auto const& name, auto const& value) -> ErrorOr<void> {
         // a. Let match value equal value.
+        auto match_value = value;
 
         // b. Run the substeps of the first matching name:
         // -> "browserName"
@@ -323,23 +431,25 @@ static JsonValue match_capabilities(JsonObject const& capabilities, SessionFlags
         }
         // -> Otherwise
         else {
-            // FIXME: If name is the name of an additional WebDriver capability which defines a matched capability serialization algorithm, let match value be the result of running the matched capability serialization algorithm for capability name with arguments value, and flags.
-            // FIXME: Otherwise, if name is the key of an extension capability, let match value be the result of trying implementation-specific steps to match on name with value. If the match is not successful, return success with data null.
-
+            // If name is the name of an additional WebDriver capability which defines a matched capability
+            // serialization algorithm, let match value be the result of running that algorithm with value and flags.
             // https://w3c.github.io/webdriver-bidi/#type-session-CapabilityRequest
             if (name == "webSocketUrl"sv) {
                 // 1. If value is false, return success with data null.
-                // NB: This is the match value, which is then not set on matched capabilities.
-                if (!value.as_bool())
-                    return {};
-
                 // 2. Return success with data value.
+                if (!value.as_bool())
+                    match_value = JsonValue {};
+            }
+            // Otherwise, if name is the key of an extension capability, run implementation-specific matching steps.
+            else if (name.contains(':')) {
+                if (!is_known_ladybird_capability(name))
+                    match_value = JsonValue {};
             }
         }
 
         // c. If match value is not null, set a property on matched capabilities with name name and value match value.
-        if (!value.is_null())
-            matched_capabilities.set(name, value);
+        if (!match_value.is_null())
+            matched_capabilities.set(name, move(match_value));
 
         return {};
     });
@@ -372,9 +482,8 @@ Response process_capabilities(JsonValue const& parameters, SessionFlags flags)
     JsonObject required_capabilities;
 
     if (auto capability = capabilities_request.get("alwaysMatch"sv); capability.has_value()) {
-        // b. Let required capabilities be the result of trying to validate capabilities with arguments required capabilities and flag.
-        // FIXME: Spec issue: The "flags" parameter should not be provided to validate_capabilities.
-        // https://github.com/w3c/webdriver/issues/1879
+        // b. Let required capabilities be the result of trying to validate capabilities with arguments required capabilities.
+        // NB: Spec issue (https://github.com/w3c/webdriver/issues/1879): flags applies to match_capabilities, not validate_capabilities.
         required_capabilities = TRY(validate_capabilities(*capability));
     }
 
@@ -398,9 +507,8 @@ Response process_capabilities(JsonValue const& parameters, SessionFlags flags)
 
     // 5. For each first match capabilities corresponding to an indexed property in all first match capabilities:
     TRY(all_first_match_capabilities.try_for_each([&](auto const& first_match_capabilities) -> ErrorOr<void, Error> {
-        // a. Let validated capabilities be the result of trying to validate capabilities with arguments first match capabilities and flags.
-        // FIXME: Spec issue: The "flags" parameter should not be provided to validate_capabilities.
-        // https://github.com/w3c/webdriver/issues/1879
+        // a. Let validated capabilities be the result of trying to validate capabilities with arguments first match capabilities.
+        // NB: Spec issue (https://github.com/w3c/webdriver/issues/1879): flags applies to match_capabilities, not validate_capabilities.
         auto validated_capabilities = TRY(validate_capabilities(first_match_capabilities));
 
         // b. Append validated capabilities to validated first match capabilities.
@@ -424,9 +532,8 @@ Response process_capabilities(JsonValue const& parameters, SessionFlags flags)
 
     // 8. For each capabilities corresponding to an indexed property in merged capabilities:
     for (auto const& capabilities : merged_capabilities.values()) {
-        // a. Let matched capabilities be the result of trying to match capabilities with capabilities as an argument.
-        // FIXME: Spec issue: The "flags" parameter *should* be provided to match_capabilities.
-        // https://github.com/w3c/webdriver/issues/1879
+        // a. Let matched capabilities be the result of trying to match capabilities with capabilities and flags.
+        // NB: Spec issue (https://github.com/w3c/webdriver/issues/1879): flags is provided to match_capabilities.
         auto matched_capabilities = match_capabilities(capabilities.as_object(), flags);
 
         // b. If matched capabilities is not null, return success with data matched capabilities.

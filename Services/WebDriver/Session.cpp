@@ -223,22 +223,19 @@ ErrorOr<NonnullRefPtr<Session::NewSessionPromise>> Session::create(NonnullRefPtr
     return state->promise;
 }
 
-static Optional<ByteString> proxy_autoconfig_url(JsonObject const& capabilities)
+static Optional<Web::WebDriver::ProxyLaunchConfiguration> parse_proxy_configuration(JsonObject const& capabilities)
 {
     auto proxy = capabilities.get("proxy"sv);
     if (!proxy.has_value())
         return {};
 
-    auto url = Web::WebDriver::proxy_autoconfig_url(*proxy);
-    if (!url.has_value())
-        return {};
-    return url->to_byte_string();
+    return Web::WebDriver::parse_proxy_launch_configuration(*proxy);
 }
 
 Session::Session(NonnullRefPtr<Client> client, JsonObject const& capabilities, String session_id, Web::WebDriver::SessionFlags flags)
     : m_client(move(client))
     , m_options(capabilities)
-    , m_proxy_autoconfig_url(proxy_autoconfig_url(capabilities))
+    , m_proxy_configuration(parse_proxy_configuration(capabilities))
     , m_session_id(move(session_id))
     , m_session_flags(flags)
     , m_event_loop(Core::EventLoop::current())
@@ -762,7 +759,7 @@ ErrorOr<NonnullRefPtr<Session::ServerPromise>> Session::start(LaunchBrowserCallb
 #endif
     TRY(create_server());
 
-    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_proxy_autoconfig_url));
+    m_browser_process = TRY(launch_browser_callback(m_browser_endpoint, m_options.headless, m_proxy_configuration));
     arm_browser_startup_timeout(promise);
     return promise;
 }

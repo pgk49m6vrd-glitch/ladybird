@@ -38,7 +38,7 @@ static ErrorOr<Core::Process> launch_process(StringView application, ReadonlySpa
     return result;
 }
 
-static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, bool headless, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, Optional<ByteString> const& proxy_autoconfig_url)
+static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint, Optional<StringView> profile_name, Optional<StringView> profile_path, bool headless, bool expose_experimental_interfaces, bool expose_internals_object, bool force_cpu_painting, bool disable_sandbox, Optional<StringView> debug_process, Optional<StringView> default_time_zone, Optional<StringView> resource_substitution_map_path, Optional<Web::WebDriver::ProxyLaunchConfiguration> const& proxy_configuration)
 {
     Vector<ByteString> arguments;
 #if defined(AK_OS_MACOS)
@@ -82,8 +82,25 @@ static Vector<ByteString> create_arguments(ByteString const& webdriver_endpoint,
     if (resource_substitution_map_path.has_value())
         arguments.append(ByteString::formatted("--resource-map={}", resource_substitution_map_path.value()));
 
-    if (proxy_autoconfig_url.has_value())
-        arguments.append(ByteString::formatted("--proxy-autoconfig-url={}", *proxy_autoconfig_url));
+    if (proxy_configuration.has_value()) {
+        if (proxy_configuration->direct) {
+            arguments.append("--proxy-direct"sv);
+        } else if (proxy_configuration->proxy_configuration.has_value()) {
+            auto const& manual_proxy = *proxy_configuration->proxy_configuration;
+            if (manual_proxy.is_empty()) {
+                arguments.append("--proxy-direct"sv);
+            } else {
+                if (manual_proxy.http_proxy().has_value())
+                    arguments.append(ByteString::formatted("--http-proxy={}", manual_proxy.http_proxy()->to_curl_url()));
+                if (manual_proxy.https_proxy().has_value())
+                    arguments.append(ByteString::formatted("--https-proxy={}", manual_proxy.https_proxy()->to_curl_url()));
+                for (auto const& entry : manual_proxy.no_proxy())
+                    arguments.append(ByteString::formatted("--no-proxy={}", entry));
+            }
+        } else if (proxy_configuration->autoconfig_url.has_value()) {
+            arguments.append(ByteString::formatted("--proxy-autoconfig-url={}", *proxy_configuration->autoconfig_url));
+        }
+    }
 
     if (auto* stats_log = Core::StatsLog::the())
         arguments.append(ByteString::formatted("--stats-log-dir={}", stats_log->directory()));
@@ -210,8 +227,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
             return;
         }
 
-        auto launch_browser_callback = [&](ByteString const& webdriver_endpoint, bool headless, Optional<ByteString> const& proxy_autoconfig_url) {
-            auto arguments = create_arguments(webdriver_endpoint, profile_name, profile_path, headless, expose_experimental_interfaces, expose_internals_object, force_cpu_painting, disable_sandbox, debug_process, default_time_zone, resource_substitution_map_path, proxy_autoconfig_url);
+        auto launch_browser_callback = [&](ByteString const& webdriver_endpoint, bool headless, Optional<Web::WebDriver::ProxyLaunchConfiguration> const& proxy_configuration) {
+            auto arguments = create_arguments(webdriver_endpoint, profile_name, profile_path, headless, expose_experimental_interfaces, expose_internals_object, force_cpu_painting, disable_sandbox, debug_process, default_time_zone, resource_substitution_map_path, proxy_configuration);
             return launch_process("ladybird"sv, arguments.span());
         };
 

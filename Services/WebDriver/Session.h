@@ -139,7 +139,7 @@ private:
 
     NonnullRefPtr<Client> m_client;
     Web::WebDriver::LadybirdOptions m_options;
-    Optional<ByteString> m_proxy_autoconfig_url;
+    Optional<Web::WebDriver::ProxyLaunchConfiguration> m_proxy_configuration;
 
     String m_session_id;
     Web::WebDriver::SessionFlags m_session_flags { Web::WebDriver::SessionFlags::Default };

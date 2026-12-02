@@ -5,8 +5,18 @@
  */
 
 #include <AK/JsonObject.h>
+#include <AK/MemoryStream.h>
+#include <AK/Queue.h>
+#include <LibCore/BrowserVersion.h>
+#include <LibIPC/Attachment.h>
+#include <LibIPC/Decoder.h>
+#include <LibIPC/Encoder.h>
+#include <LibIPC/Message.h>
 #include <LibTest/TestCase.h>
+#include <LibWebCommon/WebDriver/Capabilities.h>
 #include <LibWebCommon/WebDriver/Input.h>
+#include <LibWebCommon/WebDriver/Proxy.h>
+#include <LibWebCommon/WebDriver/Response.h>
 
 static JsonValue parse(StringView json)
 {
@@ -81,4 +91,100 @@ TEST_CASE(success_reply_preserves_value_without_interpreting_its_fields)
     EXPECT(!response.is_error());
     EXPECT_EQ(response.value().as_object().get_u32("error"sv), 42u);
     EXPECT(state.is_object());
+}
+
+TEST_CASE(webdriver_capabilities_relative_version_and_extensions)
+{
+    auto match_version = [](StringView constraint) {
+        auto payload = parse(MUST(String::formatted(R"({{"capabilities":{{"alwaysMatch":{{"browserVersion":"{}"}}}}}})", constraint)));
+        auto result = Web::WebDriver::process_capabilities(payload, Web::WebDriver::SessionFlags::Http);
+        EXPECT(!result.is_error());
+        return !result.value().is_null();
+    };
+
+    EXPECT(match_version(StringView { BROWSER_VERSION, __builtin_strlen(BROWSER_VERSION) }));
+    EXPECT(match_version(">= 0.0.1"sv));
+    EXPECT(match_version("> 0.0.0"sv));
+    EXPECT(match_version("< 999.0.0"sv));
+    EXPECT(match_version("<= 999.0"sv));
+    EXPECT(!match_version("> 999.0.0"sv));
+    EXPECT(!match_version("< 0.0.0"sv));
+    EXPECT(!match_version(">="sv));
+
+    // Unknown extension capabilities are preserved during validation (detecting merge conflicts) and elided on match.
+    auto conflict = Web::WebDriver::process_capabilities(
+        parse(R"({"capabilities":{"alwaysMatch":{"custom:ext":1},"firstMatch":[{"custom:ext":2}]}})"sv),
+        Web::WebDriver::SessionFlags::Http);
+    EXPECT(conflict.is_error());
+    EXPECT_EQ(conflict.error().error, "invalid argument"sv);
+
+    auto unknown_ext = Web::WebDriver::process_capabilities(
+        parse(R"({"capabilities":{"alwaysMatch":{"custom:ext":{"foo":"bar"}}}})"sv),
+        Web::WebDriver::SessionFlags::Http);
+    EXPECT(!unknown_ext.is_error());
+    EXPECT(unknown_ext.value().is_object());
+    EXPECT(!unknown_ext.value().as_object().has("custom:ext"sv));
+}
+
+TEST_CASE(webdriver_proxy_types_and_validation)
+{
+    auto direct = Web::WebDriver::deserialize_as_a_proxy(parse(R"({"proxyType":"direct"})"sv));
+    EXPECT(!direct.is_error());
+    auto direct_cfg = Web::WebDriver::parse_proxy_launch_configuration(JsonValue { direct.value() });
+    EXPECT(direct_cfg.has_value());
+    EXPECT(direct_cfg->direct);
+
+    auto system = Web::WebDriver::deserialize_as_a_proxy(parse(R"({"proxyType":"system"})"sv));
+    EXPECT(!system.is_error());
+    EXPECT(Web::WebDriver::is_supported_proxy_configuration(JsonValue { system.value() }));
+
+    auto manual = Web::WebDriver::deserialize_as_a_proxy(
+        parse(R"({"proxyType":"manual","httpProxy":"127.0.0.1:8080","sslProxy":"[::1]:8443","socksProxy":"127.0.0.1:1080","socksVersion":5,"noProxy":["localhost","127.0.0.1"]})"sv));
+    EXPECT(!manual.is_error());
+    auto manual_cfg = Web::WebDriver::parse_proxy_launch_configuration(JsonValue { manual.value() });
+    EXPECT(manual_cfg.has_value());
+    EXPECT(manual_cfg->proxy_configuration.has_value());
+    EXPECT_EQ(manual_cfg->proxy_configuration->http_proxy()->host, "127.0.0.1"sv);
+    EXPECT_EQ(manual_cfg->proxy_configuration->http_proxy()->port, 8080u);
+    EXPECT_EQ(manual_cfg->proxy_configuration->https_proxy()->host, "::1"sv);
+    EXPECT_EQ(manual_cfg->proxy_configuration->https_proxy()->port, 8443u);
+    EXPECT_EQ(manual_cfg->proxy_configuration->no_proxy().size(), 2uz);
+
+    auto socks_only = Web::WebDriver::deserialize_as_a_proxy(
+        parse(R"({"proxyType":"manual","socksProxy":"127.0.0.1:9050","socksVersion":5})"sv));
+    EXPECT(!socks_only.is_error());
+    auto socks_cfg = Web::WebDriver::parse_proxy_launch_configuration(JsonValue { socks_only.value() });
+    EXPECT(socks_cfg.has_value());
+    EXPECT_EQ(socks_cfg->proxy_configuration->http_proxy()->type, HTTP::Proxy::Type::SOCKS5Hostname);
+    EXPECT_EQ(socks_cfg->proxy_configuration->https_proxy()->port, 9050u);
+
+    // Cross-property validation rejects missing socksVersion or mismatched proxyType.
+    EXPECT(Web::WebDriver::deserialize_as_a_proxy(parse(R"({"proxyType":"manual","socksProxy":"127.0.0.1:1080"})"sv)).is_error());
+    EXPECT(Web::WebDriver::deserialize_as_a_proxy(parse(R"({"proxyType":"direct","httpProxy":"127.0.0.1:8080"})"sv)).is_error());
+    EXPECT(Web::WebDriver::deserialize_as_a_proxy(parse(R"({})"sv)).is_error());
+}
+
+TEST_CASE(webdriver_response_ipc_roundtrip)
+{
+    auto roundtrip = [](Web::WebDriver::Response const& input) -> Web::WebDriver::Response {
+        IPC::MessageBuffer buffer;
+        IPC::Encoder encoder(buffer);
+        MUST(encoder.encode(input));
+        FixedMemoryStream stream { buffer.data().span() };
+        Queue<IPC::Attachment> attachments;
+        IPC::Decoder decoder { stream, attachments };
+        return MUST(decoder.decode<Web::WebDriver::Response>());
+    };
+
+    Web::WebDriver::Response ok_response { parse(R"({"sessionId":"abc"})"sv) };
+    auto decoded_ok = roundtrip(ok_response);
+    EXPECT(!decoded_ok.is_error());
+    EXPECT_EQ(decoded_ok.value().as_object().get_string("sessionId"sv), "abc"_string);
+
+    Web::WebDriver::Response err_response { Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::InvalidArgument, "bad input"sv) };
+    auto decoded_err = roundtrip(err_response);
+    EXPECT(decoded_err.is_error());
+    EXPECT_EQ(decoded_err.error().http_status, 400u);
+    EXPECT_EQ(decoded_err.error().error, "invalid argument"sv);
+    EXPECT_EQ(decoded_err.error().message, "bad input"sv);
 }

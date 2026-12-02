@@ -278,43 +278,41 @@ void Client::die()
 
 ErrorOr<void, Client::WrappedError> Client::on_ready_to_read()
 {
-    // FIXME: All this should be moved to LibHTTP and be made spec compliant.
     auto buffer = TRY(ByteBuffer::create_uninitialized(m_socket->buffer_size()));
+    bool saw_eof = false;
 
     for (;;) {
         if (!TRY(m_socket->can_read_without_blocking()))
             break;
 
         auto data = TRY(m_socket->read_some(buffer));
-        TRY(m_remaining_request.try_append(StringView { data }));
+        TRY(m_request_buffer.try_append(data));
 
         if (m_socket->is_eof()) {
-            die();
+            saw_eof = true;
             break;
         }
     }
 
-    if (m_remaining_request.is_empty())
-        return {};
-
-    auto parsed_request = HTTP::HttpRequest::from_raw_request(m_remaining_request.string_view().bytes());
-
-    if (parsed_request.is_error()) {
-        // If the request is not complete, we need to wait for more data to arrive.
-        if (parsed_request.error() == HTTP::HttpRequest::ParseError::RequestIncomplete)
+    while (!m_request_buffer.is_empty()) {
+        auto parsed_request = HTTP::HttpRequest::try_parse_from_buffer(m_request_buffer);
+        if (parsed_request.is_error()) {
+            handle_error(HTTP::HttpRequest { HTTP::HeaderList::create() }, parsed_request.release_error());
             return {};
+        }
 
-        m_remaining_request.clear();
-        handle_error(HTTP::HttpRequest { HTTP::HeaderList::create() }, parsed_request.release_error());
-        return {};
+        if (!parsed_request.value().has_value())
+            break;
+
+        auto pending_request = adopt_ref(*new PendingRequest(parsed_request.release_value().release_value()));
+        m_pending_requests.enqueue(move(pending_request));
+
+        if (m_pending_requests.size() == 1)
+            process_next_pending_request();
     }
 
-    m_remaining_request.clear();
-    auto pending_request = adopt_ref(*new PendingRequest(parsed_request.release_value()));
-    m_pending_requests.enqueue(move(pending_request));
-
-    if (m_pending_requests.size() == 1)
-        process_next_pending_request();
+    if (saw_eof && m_pending_requests.is_empty())
+        die();
 
     return {};
 }
@@ -374,23 +372,63 @@ void Client::dequeue_current_pending_request()
         process_next_pending_request();
 }
 
-ErrorOr<JsonValue, Client::WrappedError> Client::read_body_as_json(HTTP::HttpRequest const& request)
+static ErrorOr<void, Error> validate_json_content_type(StringView content_type, bool has_body)
 {
-    // FIXME: If we received a multipart body here, this would fail badly.
-    // FIXME: Check the Content-Type is actually application/json.
-    size_t content_length = 0;
+    auto semicolon = content_type.find(';');
+    auto essence = (semicolon.has_value() ? content_type.substring_view(0, *semicolon) : content_type).trim_whitespace();
 
-    for (auto const& header : request.headers().headers()) {
-        if (header.name.equals_ignoring_ascii_case("Content-Length"sv)) {
-            content_length = header.value.to_number<size_t>(TrimWhitespace::Yes).value_or(0);
-            break;
-        }
+    if (essence.starts_with("multipart/"sv, CaseSensitivity::CaseInsensitive))
+        return Error { 415, "invalid argument"_string, "Multipart request bodies are not supported"_string, {} };
+
+    if (!has_body)
+        return {};
+
+    if (!essence.equals_ignoring_ascii_case("application/json"sv))
+        return Error { 415, "invalid argument"_string, MUST(String::formatted("Unsupported Content-Type: {}", essence)), {} };
+
+    if (semicolon.has_value()) {
+        auto parameters = content_type.substring_view(*semicolon + 1);
+        Optional<Error> parameter_error;
+        parameters.for_each_split_view(';', SplitBehavior::Nothing, [&](StringView parameter) {
+            if (parameter_error.has_value())
+                return;
+            auto equals = parameter.find('=');
+            if (!equals.has_value())
+                return;
+            auto name = parameter.substring_view(0, *equals).trim_whitespace();
+            if (!name.equals_ignoring_ascii_case("charset"sv))
+                return;
+            auto charset = parameter.substring_view(*equals + 1).trim_whitespace();
+            if (charset.length() >= 2 && charset.starts_with('"') && charset.ends_with('"'))
+                charset = charset.substring_view(1, charset.length() - 2);
+            if (!charset.equals_ignoring_ascii_case("utf-8"sv))
+                parameter_error = Error { 415, "invalid argument"_string, "Unsupported Content-Type charset (expected utf-8)"_string, {} };
+        });
+        if (parameter_error.has_value())
+            return parameter_error.release_value();
     }
 
-    if (content_length == 0)
+    return {};
+}
+
+ErrorOr<JsonValue, Client::WrappedError> Client::read_body_as_json(HTTP::HttpRequest const& request)
+{
+    auto has_body = !request.body().is_empty();
+
+    if (auto content_type = find_header(request, "Content-Type"sv); content_type.has_value())
+        TRY(validate_json_content_type(*content_type, has_body));
+
+    if (!has_body)
         return JsonValue {};
 
-    return TRY(JsonValue::from_string(request.body()));
+    auto parsed = JsonValue::from_string(request.body());
+    if (parsed.is_error()) {
+        if (parsed.error().code() == ENOMEM)
+            return parsed.release_error();
+        return Error::from_code(ErrorCode::InvalidArgument, "Request body is not valid JSON"sv);
+    }
+
+    return parsed.release_value();
 }
 
 ErrorOr<Client::ResponsePromise, Client::WrappedError> Client::handle_request(HTTP::HttpRequest const& request, JsonValue body)
@@ -431,20 +469,21 @@ void Client::handle_error(HTTP::HttpRequest const& request, WrappedError const& 
         });
 }
 
-ErrorOr<void, Client::WrappedError> Client::send_success_response(HTTP::HttpRequest const& request, JsonValue result)
+ErrorOr<void, Client::WrappedError> Client::send_json_response(HTTP::HttpRequest const& request, unsigned http_status, JsonValue payload)
 {
+    auto reason = HTTP::reason_phrase_for_code(http_status);
     auto keep_alive = is_keep_alive_request(request);
-
-    result = make_success_response(move(result));
-    auto content = result.serialized();
+    auto content = payload.serialized();
 
     StringBuilder builder;
-    builder.append("HTTP/1.1 200 OK\r\n"sv);
-    builder.append("Server: WebDriver (SerenityOS)\r\n"sv);
+    builder.appendff("HTTP/1.1 {} {}\r\n", http_status, reason);
+    builder.append("Server: WebDriver (Ladybird)\r\n"sv);
     builder.append("X-Frame-Options: SAMEORIGIN\r\n"sv);
     builder.append("X-Content-Type-Options: nosniff\r\n"sv);
     if (keep_alive)
         builder.append("Connection: keep-alive\r\n"sv);
+    else
+        builder.append("Connection: close\r\n"sv);
     builder.append("Cache-Control: no-cache\r\n"sv);
     builder.append("Content-Type: application/json; charset=utf-8\r\n"sv);
     builder.appendff("Content-Length: {}\r\n", content.byte_count());
@@ -456,46 +495,39 @@ ErrorOr<void, Client::WrappedError> Client::send_success_response(HTTP::HttpRequ
     if (!keep_alive)
         die();
 
-    log_response(request, 200);
+    log_response(request, http_status);
     return {};
 }
 
+// https://w3c.github.io/webdriver/#dfn-send-a-response
+ErrorOr<void, Client::WrappedError> Client::send_success_response(HTTP::HttpRequest const& request, JsonValue result)
+{
+    return send_json_response(request, 200, make_success_response(move(result)));
+}
+
+// https://w3c.github.io/webdriver/#dfn-send-an-error
 ErrorOr<void, Client::WrappedError> Client::send_error_response(HTTP::HttpRequest const& request, Error const& error)
 {
-    // FIXME: Implement to spec.
     dbgln_if(WEBDRIVER_DEBUG, "Sending error response: {} {}: {}", error.http_status, error.error, error.message);
-    auto reason = HTTP::reason_phrase_for_code(error.http_status);
-    auto keep_alive = is_keep_alive_request(request);
 
+    // 1. Let body be a new JSON Object initialized with the following properties:
+    //    "error": error code's JSON Error Code
+    //    "message": implementation-defined string with a human-readable description of the error
+    //    "stacktrace": implementation-defined string containing a stacktrace report of the active stack frames
     JsonObject error_response;
     error_response.set("error"sv, error.error);
     error_response.set("message"sv, error.message);
     error_response.set("stacktrace"sv, ""sv);
+
+    // 2. If the error has optional error data, set the "data" property of body to that data.
     if (error.data.has_value())
         error_response.set("data"sv, *error.data);
 
+    // 3. Send a response with status equal to error's HTTP status and body wrapped in a "value" object.
     JsonObject result;
     result.set("value"sv, move(error_response));
 
-    auto content = result.serialized();
-
-    StringBuilder builder;
-    builder.appendff("HTTP/1.1 {} {}\r\n", error.http_status, reason);
-    if (keep_alive)
-        builder.append("Connection: keep-alive\r\n"sv);
-    builder.append("Cache-Control: no-cache\r\n"sv);
-    builder.append("Content-Type: application/json; charset=utf-8\r\n"sv);
-    builder.appendff("Content-Length: {}\r\n", content.byte_count());
-    builder.append("\r\n"sv);
-    builder.append(content);
-
-    TRY(m_socket->write_until_depleted(builder.string_view()));
-
-    if (!keep_alive)
-        die();
-
-    log_response(request, error.http_status);
-    return {};
+    return send_json_response(request, error.http_status, move(result));
 }
 
 void Client::log_response(HTTP::HttpRequest const& request, unsigned code)

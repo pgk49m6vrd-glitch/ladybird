@@ -26,7 +26,6 @@ Response unwrap_input_command_response(JsonValue const& value, JsonValue& input_
     if (result.has_value() == error_value.has_value())
         return malformed_response();
 
-    Response response;
     if (error_value.has_value()) {
         if (!error_value->is_object())
             return malformed_response();
@@ -39,13 +38,12 @@ Response unwrap_input_command_response(JsonValue const& value, JsonValue& input_
         Optional<JsonValue> data;
         if (auto data_value = error.get("data"sv); data_value.has_value())
             data = *data_value;
-        response = Error { *http_status, *error_code, *message, move(data) };
-    } else {
-        response = JsonValue { *result };
+        input_state = JsonValue { *state };
+        return Error { *http_status, *error_code, *message, move(data) };
     }
 
     input_state = JsonValue { *state };
-    return response;
+    return JsonValue { *result };
 }
 
 }

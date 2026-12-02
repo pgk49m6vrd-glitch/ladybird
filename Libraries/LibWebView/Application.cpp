@@ -348,6 +348,10 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     Optional<StringView> dns_server_address;
     Optional<StringView> default_time_zone;
     Optional<StringView> proxy_autoconfig_url;
+    bool proxy_direct = false;
+    Optional<HTTP::Proxy> http_proxy_override;
+    Optional<HTTP::Proxy> https_proxy_override;
+    Vector<ByteString> no_proxy_overrides;
     Optional<u16> dns_server_port;
     bool use_dns_over_tls = false;
     bool enable_test_mode = false;
@@ -420,6 +424,36 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     args_parser.add_option(window_height, "Set viewport height in pixels (default: 600) (currently only supported for headless mode)", "window-height", 0, "pixels");
     args_parser.add_option(device_pixel_ratio, "Set the device pixel ratio (default: 1) (only supported for headless terminal mode)", "device-pixel-ratio", 0, "ratio");
     args_parser.add_option(certificates, "Path to a certificate file", "certificate", 'C', "certificate");
+    args_parser.add_option(proxy_direct, "Connect directly without using any system or environment proxy", "proxy-direct", 0, Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown);
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Proxy URL to use for HTTP and WS requests",
+        .long_name = "http-proxy",
+        .value_name = "url",
+        .accept_value = [&](StringView value) {
+            auto parsed = HTTP::Proxy::parse(value);
+            if (!parsed.has_value())
+                return false;
+            http_proxy_override = move(parsed);
+            return true;
+        },
+        .hide_mode = Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown,
+    });
+    args_parser.add_option(Core::ArgsParser::Option {
+        .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
+        .help_string = "Proxy URL to use for HTTPS and WSS requests",
+        .long_name = "https-proxy",
+        .value_name = "url",
+        .accept_value = [&](StringView value) {
+            auto parsed = HTTP::Proxy::parse(value);
+            if (!parsed.has_value())
+                return false;
+            https_proxy_override = move(parsed);
+            return true;
+        },
+        .hide_mode = Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown,
+    });
+    args_parser.add_option(no_proxy_overrides, "Host or CIDR entry to exclude from proxying (may be specified multiple times)", "no-proxy", 0, "host", Core::ArgsParser::OptionHideMode::CommandLineAndMarkdown);
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
         .help_string = "URL of a PAC file (not supported yet, requests fail)",
@@ -637,12 +671,17 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     if (disable_http_disk_cache)
         http_disk_cache_mode = HTTPDiskCacheMode::Disabled;
 
+    auto has_proxy_override = proxy_direct || http_proxy_override.has_value() || https_proxy_override.has_value() || !no_proxy_overrides.is_empty();
+    auto proxy_configuration = has_proxy_override
+        ? HTTP::ProxyConfiguration { move(http_proxy_override), move(https_proxy_override), move(no_proxy_overrides) }
+        : HTTP::ProxyConfiguration::from_environment();
+
     m_request_server_options = {
         .certificates = move(certificates),
         .cache_path = {},
         .http_disk_cache_mode = http_disk_cache_mode,
         .resource_substitution_map_path = resource_substitution_map_path.has_value() ? Optional<ByteString> { *resource_substitution_map_path } : OptionalNone {},
-        .proxy_configuration = HTTP::ProxyConfiguration::from_environment(),
+        .proxy_configuration = move(proxy_configuration),
         .maximum_site_request_servers = maximum_site_request_servers.value_or(RequestServerOptions {}.maximum_site_request_servers),
     };
 

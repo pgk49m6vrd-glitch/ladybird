@@ -10,6 +10,7 @@
 #include <AK/ByteBuffer.h>
 #include <AK/ByteString.h>
 #include <AK/Noncopyable.h>
+#include <AK/Optional.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibURL/URL.h>
 
@@ -22,7 +23,8 @@ public:
         RequestIncomplete,
         OutOfMemory,
         UnsupportedMethod,
-        InvalidURL
+        InvalidURL,
+        MalformedRequest,
     };
 
     static StringView parse_error_to_string(ParseError error)
@@ -38,6 +40,8 @@ public:
             return "Unsupported method"sv;
         case ParseError::InvalidURL:
             return "Invalid URL"sv;
+        case ParseError::MalformedRequest:
+            return "Malformed request"sv;
         }
         VERIFY_NOT_REACHED();
     }
@@ -54,6 +58,8 @@ public:
         CONNECT,
         PUT,
     };
+
+    struct ParsedRequest;
 
     explicit HttpRequest(NonnullRefPtr<HeaderList>);
     ~HttpRequest() = default;
@@ -74,6 +80,8 @@ public:
 
     StringView method_name() const;
 
+    static ErrorOr<ParsedRequest, HttpRequest::ParseError> parse_next_request(ReadonlyBytes);
+    static ErrorOr<Optional<HttpRequest>, HttpRequest::ParseError> try_parse_from_buffer(ByteBuffer&);
     static ErrorOr<HttpRequest, HttpRequest::ParseError> from_raw_request(ReadonlyBytes);
 
 private:
@@ -82,6 +90,11 @@ private:
     Method m_method { GET };
     NonnullRefPtr<HeaderList> m_headers;
     ByteBuffer m_body;
+};
+
+struct HttpRequest::ParsedRequest {
+    HttpRequest request;
+    size_t bytes_consumed { 0 };
 };
 
 StringView to_string_view(HttpRequest::Method);

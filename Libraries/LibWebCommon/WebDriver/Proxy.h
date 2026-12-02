@@ -6,16 +6,26 @@
 
 #pragma once
 
+#include <AK/ByteString.h>
 #include <AK/JsonObject.h>
+#include <AK/Optional.h>
+#include <LibHTTP/Proxy.h>
 #include <LibWebCommon/Export.h>
 #include <LibWebCommon/WebDriver/Error.h>
 
 namespace Web::WebDriver {
 
+struct ProxyLaunchConfiguration {
+    bool direct { false };
+    Optional<HTTP::ProxyConfiguration> proxy_configuration;
+    Optional<ByteString> autoconfig_url;
+};
+
 WEBCOMMON_API bool has_proxy_configuration();
 WEBCOMMON_API void set_has_proxy_configuration(bool);
 WEBCOMMON_API void reset_has_proxy_configuration();
 
+WEBCOMMON_API Optional<ProxyLaunchConfiguration> parse_proxy_launch_configuration(JsonValue const&);
 WEBCOMMON_API bool is_supported_proxy_configuration(JsonValue const&);
 WEBCOMMON_API Optional<String> proxy_autoconfig_url(JsonValue const&);
 

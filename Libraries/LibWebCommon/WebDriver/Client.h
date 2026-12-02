@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <AK/ByteBuffer.h>
 #include <AK/Error.h>
 #include <AK/Function.h>
 #include <AK/NonnullOwnPtr.h>
@@ -152,6 +153,7 @@ private:
     ErrorOr<ResponsePromise, WrappedError> handle_request(HTTP::HttpRequest const&, JsonValue body);
     void handle_error(HTTP::HttpRequest const&, WrappedError const&);
 
+    ErrorOr<void, WrappedError> send_json_response(HTTP::HttpRequest const&, unsigned http_status, JsonValue payload);
     ErrorOr<void, WrappedError> send_success_response(HTTP::HttpRequest const&, JsonValue result);
     ErrorOr<void, WrappedError> send_error_response(HTTP::HttpRequest const&, Error const& error);
     static void log_response(HTTP::HttpRequest const&, unsigned code);
@@ -160,7 +162,7 @@ private:
     void dequeue_current_pending_request();
 
     NonnullOwnPtr<Core::BufferedTCPSocket> m_socket;
-    StringBuilder m_remaining_request;
+    ByteBuffer m_request_buffer;
     bool m_is_dying { false };
 
     struct PendingRequest final : public RefCounted<PendingRequest> {

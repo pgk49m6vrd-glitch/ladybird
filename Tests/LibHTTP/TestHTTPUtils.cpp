@@ -11,6 +11,7 @@
 #include <LibHTTP/Cache/Utilities.h>
 #include <LibHTTP/HTTP.h>
 #include <LibHTTP/Header.h>
+#include <LibHTTP/HttpRequest.h>
 #include <LibHTTP/Method.h>
 #include <LibHTTP/Port.h>
 
@@ -326,4 +327,85 @@ TEST_CASE(extract_length)
 
     auto overflow = HTTP::HeaderList::create({ { "Content-Length", "999999999999999999999999999999" } });
     EXPECT(overflow->extract_length().has<HTTP::HeaderList::ExtractLengthFailure>());
+}
+
+TEST_CASE(http_request_incremental_and_pipelined_parsing)
+{
+    auto buffer = MUST(ByteBuffer::copy(
+        "GET /status HTTP/1.1\r\n"
+        "Host:localhost:8000 \r\n"
+        "\r\n"
+        "POST /session HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8000\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n"
+        "{}"
+        "GET /partial HTTP/1.1\r\n"sv
+            .bytes()));
+
+    auto first = HTTP::HttpRequest::try_parse_from_buffer(buffer);
+    EXPECT(!first.is_error());
+    EXPECT(first.value().has_value());
+    EXPECT_EQ(first.value()->method(), HTTP::HttpRequest::Method::GET);
+    EXPECT_EQ(first.value()->resource(), "/status"sv);
+    EXPECT_EQ(first.value()->headers().headers().first().value, "localhost:8000"sv);
+    EXPECT(first.value()->body().is_empty());
+
+    auto second = HTTP::HttpRequest::try_parse_from_buffer(buffer);
+    EXPECT(!second.is_error());
+    EXPECT(second.value().has_value());
+    EXPECT_EQ(second.value()->method(), HTTP::HttpRequest::Method::POST);
+    EXPECT_EQ(second.value()->resource(), "/session"sv);
+    EXPECT_EQ(StringView { second.value()->body() }, "{}"sv);
+
+    auto third = HTTP::HttpRequest::try_parse_from_buffer(buffer);
+    EXPECT(!third.is_error());
+    EXPECT(!third.value().has_value());
+    EXPECT_EQ(StringView { buffer }, "GET /partial HTTP/1.1\r\n"sv);
+}
+
+TEST_CASE(http_request_chunked_and_validation)
+{
+    auto chunked = HTTP::HttpRequest::from_raw_request(
+        "POST /session HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5;ext=1\r\n"
+        "hello\r\n"
+        "6\r\n"
+        " world\r\n"
+        "0\r\n"
+        "X-Trailer: ok\r\n"
+        "\r\n"sv
+            .bytes());
+    EXPECT(!chunked.is_error());
+    EXPECT_EQ(StringView { chunked.value().body() }, "hello world"sv);
+
+    // Headerless request is valid per RFC 9112 syntax.
+    auto headerless = HTTP::HttpRequest::from_raw_request("GET /status HTTP/1.0\r\n\r\n"sv.bytes());
+    EXPECT(!headerless.is_error());
+    EXPECT_EQ(headerless.value().resource(), "/status"sv);
+
+    // Reject both Transfer-Encoding and Content-Length (RFC 9112 §6.3).
+    auto smuggling = HTTP::HttpRequest::from_raw_request(
+        "POST /session HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 0\r\n"
+        "\r\n"
+        "0\r\n\r\n"sv
+            .bytes());
+    EXPECT(smuggling.is_error());
+    EXPECT_EQ(smuggling.error(), HTTP::HttpRequest::ParseError::MalformedRequest);
+
+    // Reject conflicting Content-Length headers.
+    auto conflicting = HTTP::HttpRequest::from_raw_request(
+        "POST /session HTTP/1.1\r\n"
+        "Content-Length: 2\r\n"
+        "Content-Length: 3\r\n"
+        "\r\n"
+        "ab"sv
+            .bytes());
+    EXPECT(conflicting.is_error());
+    EXPECT_EQ(conflicting.error(), HTTP::HttpRequest::ParseError::MalformedRequest);
 }
