@@ -65,12 +65,9 @@ public:
             m_bits = exchange(other.m_bits, 0);
     }
 
-    template<Integral T>
+    template<Unsigned T>
     PropertyKey(T index)
     {
-        // FIXME: Replace this with requires(IsUnsigned<T>)?
-        //        Needs changes in various places using `int` (but not actually being in the negative range)
-        VERIFY(index >= 0);
         if constexpr (NumericLimits<T>::max() >= NumericLimits<u32>::max()) {
             if (index >= NumericLimits<u32>::max()) {
                 new (&m_string) Utf16FlyString { Utf16String::number(index) };

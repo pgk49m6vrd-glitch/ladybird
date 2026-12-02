@@ -972,20 +972,20 @@ TEST_CASE(rtc_encoded_audio_frame_serialization_preserves_metadata_and_buffer_id
     auto frame = Web::WebRTC::RTCEncodedAudioFrame::create(data, metadata);
     auto wrapper = Web::Bindings::wrap(Web::Bindings::host_defined_wrapper_world(realm), realm, frame);
     auto array = MUST(JS::Array::create(realm, 0));
-    MUST(array->create_data_property_or_throw(0, wrapper));
-    MUST(array->create_data_property_or_throw(1, data));
-    MUST(array->create_data_property_or_throw(2, wrapper));
+    MUST(array->create_data_property_or_throw(0u, wrapper));
+    MUST(array->create_data_property_or_throw(1u, data));
+    MUST(array->create_data_property_or_throw(2u, wrapper));
 
     auto record = MUST(Web::HTML::structured_serialize(vm, array));
     auto clone = MUST(Web::HTML::structured_deserialize(vm, ipc_round_trip(record), realm));
-    auto cloned_frame_value = MUST(clone.as_object().get(0));
+    auto cloned_frame_value = MUST(clone.as_object().get(0u));
     auto& cloned_frame = unwrap_wrappable<Web::WebRTC::RTCEncodedAudioFrame>(cloned_frame_value);
     EXPECT(&cloned_frame != frame.ptr());
     EXPECT(cloned_frame.data().ptr() != data.ptr());
     auto cloned_payload = MUST(cloned_frame.data()->copy_to_byte_buffer());
     EXPECT_EQ(cloned_payload.bytes(), payload.span());
-    EXPECT(cloned_frame.data().ptr() == &MUST(clone.as_object().get(1)).as_object());
-    EXPECT_EQ(cloned_frame_value, MUST(clone.as_object().get(2)));
+    EXPECT(cloned_frame.data().ptr() == &MUST(clone.as_object().get(1u)).as_object());
+    EXPECT_EQ(cloned_frame_value, MUST(clone.as_object().get(2u)));
     auto cloned_metadata = cloned_frame.get_metadata();
     EXPECT_EQ(cloned_metadata.synchronization_source, metadata.synchronization_source);
     EXPECT_EQ(cloned_metadata.payload_type, metadata.payload_type);

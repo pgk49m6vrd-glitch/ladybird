@@ -86,7 +86,7 @@ void Cache::match(JS::Realm& realm, Fetch::RequestInfo request, CacheQueryOption
                 // 2. Else:
                 else {
                     // 1. Resolve promise with the first element of responses.
-                    auto first_element = TRY(responses.get(0));
+                    auto first_element = TRY(responses.get(0u));
                     WebIDL::resolve_promise(promise, first_element);
                 }
 
