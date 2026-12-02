@@ -137,7 +137,8 @@ SandboxingFlagSet parse_a_sandboxing_directive(Utf16View input)
 
 SandboxingFlagSet parse_a_sandboxing_directive(ReadonlySpan<Utf16String const> pre_parsed_tokens)
 {
-    // FIXME: File spec issue that "parse a sandboxing directive" does not accept a set of tokens.
+    // NB: The HTML spec's "parse a sandboxing directive" takes an unparsed string; callers that already split
+    //     tokens (such as DOMTokenList) share the same token-parsing steps directly.
     return parse_sandboxing_directive_tokens(pre_parsed_tokens);
 }
 

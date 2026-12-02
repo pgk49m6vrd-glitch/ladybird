@@ -174,6 +174,17 @@ TEST_CASE(rounding)
     EXPECT_EQ(round(CSSPixels(-1.3)), CSSPixels(-1));
     EXPECT_EQ(round(CSSPixels(-1.5)), CSSPixels(-2));
     EXPECT_EQ(round(CSSPixels(-1.7)), CSSPixels(-2));
+
+    EXPECT_EQ(round(CSSPixels::from_raw(31)), CSSPixels(0));
+    EXPECT_EQ(round(CSSPixels::from_raw(32)), CSSPixels(1));
+    EXPECT_EQ(round(CSSPixels::from_raw(-1)), CSSPixels(0));
+    EXPECT_EQ(round(CSSPixels::from_raw(-31)), CSSPixels(0));
+    EXPECT_EQ(round(CSSPixels::from_raw(-32)), CSSPixels(-1));
+    EXPECT_EQ(round(CSSPixels::max()), floor(CSSPixels::max()));
+    EXPECT_EQ(round(CSSPixels::min()), CSSPixels::min());
+    EXPECT_EQ(round(CSSPixels::from_raw(CSSPixels::min().raw_value() + 1)), CSSPixels::min());
+    EXPECT_EQ(round(CSSPixels::from_raw(CSSPixels::min().raw_value() + 32)), CSSPixels::min());
+    EXPECT_EQ(round(CSSPixels::from_raw(CSSPixels::min().raw_value() + 33)), CSSPixels::from_raw(CSSPixels::min().raw_value() + 64));
 }
 
 }

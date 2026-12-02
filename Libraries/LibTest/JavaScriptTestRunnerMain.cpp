@@ -112,6 +112,7 @@ int main(int argc, char** argv)
         .help_string = "Show progress with OSC 9 (true, false)",
         .long_name = "show-progress",
         .short_name = 'p',
+        .value_name = "true|false",
         .accept_value = [&](StringView str) {
             if ("true"sv == str)
                 print_progress = true;

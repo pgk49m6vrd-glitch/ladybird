@@ -75,7 +75,8 @@ struct DeclaredPolicy {
     // https://w3c.github.io/webappsec-permissions-policy/#declared-policy-declarations
     OrderedHashMap<PolicyControlledFeature, Allowlist> declarations;
 
-    // FIXME: reporting configuration, an ordered map from features to strings.
+    // https://w3c.github.io/webappsec-permissions-policy/#declared-policy-reporting-configuration
+    OrderedHashMap<PolicyControlledFeature, String> reporting_configuration;
 };
 
 enum class FeatureValue : u8 {

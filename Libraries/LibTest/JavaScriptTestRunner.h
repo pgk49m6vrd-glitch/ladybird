@@ -30,6 +30,7 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Runtime/ValueInlines.h>
 #include <LibJS/Script.h>
+#include <LibJS/ScriptCompilation.h>
 #include <LibJS/SourceTextModule.h>
 #include <LibTest/JavaScriptTestHost.h>
 #include <LibTest/Results.h>
@@ -63,6 +64,8 @@ protected:
     void print_file_result(JSFileResult const& file_result) const;
 
     ByteString m_common_path;
+    RefPtr<JS::SourceCode const> m_cached_common_source_code;
+    JS::CompiledProgram m_cached_common_program;
 };
 
 inline ByteBuffer load_entire_file(StringView path)
@@ -247,16 +250,24 @@ inline JSFileResult TestRunner::run_file_test(ByteString const& test_path)
         }
     }
 
-    // FIXME: Since a new realm is created every time, we no longer cache the test-common.js file as scripts are parsed for the current realm only.
-    //        Find a way to cache this.
-    auto result = parse_script(m_common_path, *realm);
-    if (result.is_error()) {
-        warnln("Unable to parse test-common.js");
-        warnln("{}", result.error().error.to_utf16_string().to_byte_string());
-        warnln("{}", result.error().hint);
-        cleanup_and_exit();
+    if (!m_cached_common_program) {
+        auto contents = load_entire_file(m_common_path);
+        auto source_text = Utf16String::from_utf8(StringView { contents.bytes() });
+        auto display_filename = Utf16String::from_utf8(m_common_path);
+        auto source_code = JS::SourceCode::create(move(display_filename), source_text);
+        auto parsed = JS::ParsedProgram::parse(source_text, JS::ProgramType::Script, 1);
+        if (parsed.has_errors()) {
+            auto errors = JS::create_script(move(parsed), source_code, *realm, m_common_path, nullptr).release_error();
+            warnln("Unable to parse test-common.js");
+            warnln("{}", errors[0].to_utf16_string().to_byte_string());
+            warnln("{}", errors[0].source_location_hint(source_text));
+            cleanup_and_exit();
+        }
+        m_cached_common_source_code = move(source_code);
+        m_cached_common_program = JS::CompiledProgram::compile(move(parsed));
+        m_cached_common_program.set_retains_compiled_functions(true);
     }
-    auto test_script = result.release_value();
+    auto test_script = MUST(JS::create_script(m_cached_common_program.clone(), *m_cached_common_source_code, *realm, m_common_path, nullptr));
 
     g_vm->push_execution_context(global_execution_context);
     MUST(g_vm->run(*test_script));

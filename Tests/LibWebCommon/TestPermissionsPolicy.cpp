@@ -130,3 +130,63 @@ TEST_CASE(unknown_features_are_rejected_over_ipc)
     IPC::Decoder decoder { stream, attachments };
     EXPECT(decode_policy_directive(decoder).is_error());
 }
+
+TEST_CASE(wildcard_hosts_schemes_and_ports_match_per_csp_rules)
+{
+    auto origin = origin_of("https://top.example/"sv);
+    auto headers = HTTP::HeaderList::create();
+    headers->append(HTTP::Header::isomorphic_encode(
+        "Permissions-Policy"sv,
+        "camera=(\"https://*.partner.example\"), microphone=(\"https:\"), fullscreen=(\"https://port.example:8443\" \"https://anyport.example:*\"), gamepad=(\"not a valid expr\" \"https://bad.*.example\" \"https://ok.example\")"sv));
+
+    auto policy = create_a_permissions_policy_for_a_navigable_from_response({}, origin, headers);
+
+    // Wildcard subdomain matches subdomains, not bare domain or suffix-collision domain.
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Camera, origin_of("https://a.partner.example/"sv), origin) == FeatureValue::Enabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Camera, origin_of("https://a.b.partner.example/"sv), origin) == FeatureValue::Enabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Camera, origin_of("https://partner.example/"sv), origin) == FeatureValue::Disabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Camera, origin_of("https://evilpartner.example/"sv), origin) == FeatureValue::Disabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Camera, origin_of("http://a.partner.example/"sv), origin) == FeatureValue::Disabled);
+
+    // Scheme-source matches any origin with that scheme.
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Microphone, origin_of("https://anywhere.example/"sv), origin) == FeatureValue::Enabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Microphone, origin_of("http://anywhere.example/"sv), origin) == FeatureValue::Disabled);
+
+    // Port matching (exact and wildcard).
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Fullscreen, origin_of("https://port.example:8443/"sv), origin) == FeatureValue::Enabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Fullscreen, origin_of("https://port.example:9443/"sv), origin) == FeatureValue::Disabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Fullscreen, origin_of("https://anyport.example:1234/"sv), origin) == FeatureValue::Enabled);
+    EXPECT(check_permissions_policy(policy, PolicyControlledFeature::Fullscreen, origin_of("https://anyport.example/"sv), origin) == FeatureValue::Enabled);
+
+    // Invalid permissions-source-expressions are filtered out during construction.
+    auto gamepad_allowlist = policy.declared_policy.declarations.get(PolicyControlledFeature::Gamepad);
+    EXPECT(gamepad_allowlist.has_value());
+    EXPECT_EQ(gamepad_allowlist->expressions.size(), 1u);
+    EXPECT_EQ(gamepad_allowlist->expressions[0], "https://ok.example"_string);
+}
+
+TEST_CASE(reporting_configuration_is_parsed_and_survives_ipc)
+{
+    auto origin = origin_of("https://top.example/"sv);
+    auto headers = HTTP::HeaderList::create();
+    headers->append(HTTP::Header::isomorphic_encode(
+        "Permissions-Policy"sv,
+        "camera=(self);report-to=camera-endpoint, microphone=*;report-to=mic-endpoint, fullscreen=();report-to=\"not-a-token\""sv));
+
+    auto policy = create_a_permissions_policy_for_a_navigable_from_response({}, origin, headers);
+    EXPECT_EQ(policy.declared_policy.reporting_configuration.get(PolicyControlledFeature::Camera), Optional<String> { "camera-endpoint"_string });
+    EXPECT_EQ(policy.declared_policy.reporting_configuration.get(PolicyControlledFeature::Microphone), Optional<String> { "mic-endpoint"_string });
+    EXPECT(!policy.declared_policy.reporting_configuration.contains(PolicyControlledFeature::Fullscreen));
+
+    IPC::MessageBuffer message;
+    IPC::Encoder encoder { message };
+    MUST(encoder.encode(policy));
+    Queue<IPC::Attachment> attachments;
+    FixedMemoryStream stream { message.data().span() };
+    IPC::Decoder decoder { stream, attachments };
+    auto decoded = MUST(decoder.decode<PermissionsPolicy>());
+
+    EXPECT_EQ(decoded.declared_policy.reporting_configuration.get(PolicyControlledFeature::Camera), Optional<String> { "camera-endpoint"_string });
+    EXPECT_EQ(decoded.declared_policy.reporting_configuration.get(PolicyControlledFeature::Microphone), Optional<String> { "mic-endpoint"_string });
+    EXPECT(!decoded.declared_policy.reporting_configuration.contains(PolicyControlledFeature::Fullscreen));
+}

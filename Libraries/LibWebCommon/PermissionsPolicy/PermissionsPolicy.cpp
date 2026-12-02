@@ -5,10 +5,12 @@
  */
 
 #include <AK/CharacterTypes.h>
+#include <AK/GenericLexer.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibURL/Parser.h>
+#include <LibURL/URL.h>
 #include <LibWebCommon/PermissionsPolicy/PermissionsPolicy.h>
 
 namespace Web::PermissionsPolicy {
@@ -91,6 +93,257 @@ DefaultAllowlist default_allowlist(PolicyControlledFeature feature)
     VERIFY_NOT_REACHED();
 }
 
+namespace {
+
+struct ParsedSourceExpression {
+    bool is_scheme_source { false };
+    Optional<StringView> scheme_part;
+    Optional<StringView> host_part;
+    Optional<StringView> port_part;
+    Optional<StringView> path_part;
+};
+
+bool is_scheme_continuation_char(char ch)
+{
+    return is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == '+' || ch == '-' || ch == '.';
+}
+
+bool is_host_char(char ch)
+{
+    return is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == '-';
+}
+
+bool is_unreserved_char(char ch)
+{
+    return is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == '-' || ch == '.' || ch == '_' || ch == '~';
+}
+
+// RFC 3986 sub-delims excluding ';' and ',' per CSP3 path-part.
+bool is_path_sub_delim(char ch)
+{
+    return ch == '!' || ch == '$' || ch == '&' || ch == '\'' || ch == '(' || ch == ')'
+        || ch == '*' || ch == '+' || ch == '=';
+}
+
+bool consume_path_char(GenericLexer& lexer)
+{
+    if (lexer.is_eof())
+        return false;
+    char ch = lexer.peek();
+    if (is_unreserved_char(ch) || is_path_sub_delim(ch) || ch == ':' || ch == '@') {
+        lexer.ignore(1);
+        return true;
+    }
+    if (ch == '%' && lexer.tell_remaining() >= 3
+        && is_ascii_hex_digit(lexer.peek(1))
+        && is_ascii_hex_digit(lexer.peek(2))) {
+        lexer.ignore(3);
+        return true;
+    }
+    return false;
+}
+
+Optional<StringView> parse_scheme(GenericLexer& lexer)
+{
+    auto start = lexer.tell();
+    if (lexer.is_eof() || !is_ascii_alpha(lexer.peek()))
+        return {};
+    lexer.ignore(1);
+    lexer.ignore_while(is_scheme_continuation_char);
+    return lexer.input().substring_view(start, lexer.tell() - start);
+}
+
+// https://w3c.github.io/webappsec-permissions-policy/#permissions-source-expression
+// A permissions-source-expression is a CSP3 scheme-source or host-source.
+Optional<ParsedSourceExpression> parse_permissions_source_expression(StringView input)
+{
+    if (input.is_empty())
+        return {};
+
+    // Try scheme-source = scheme-part ":"
+    {
+        GenericLexer lexer { input };
+        if (auto scheme = parse_scheme(lexer); scheme.has_value() && lexer.consume_specific(':') && lexer.is_eof()) {
+            return ParsedSourceExpression {
+                .is_scheme_source = true,
+                .scheme_part = scheme,
+                .host_part = {},
+                .port_part = {},
+                .path_part = {},
+            };
+        }
+    }
+
+    // Try host-source = [ scheme-part "://" ] host-part [ ":" port-part ] [ path-part ]
+    GenericLexer lexer { input };
+    ParsedSourceExpression result;
+
+    // Optional scheme-part "://"
+    {
+        auto saved = lexer.tell();
+        if (auto scheme = parse_scheme(lexer); scheme.has_value() && lexer.consume_specific("://"sv)) {
+            result.scheme_part = scheme;
+        } else {
+            lexer.retreat(lexer.tell() - saved);
+        }
+    }
+
+    // Required host-part = "*" / [ "*." ] 1*host-char *( "." 1*host-char ) [ "." ]
+    {
+        auto host_start = lexer.tell();
+        if (lexer.consume_specific('*') && !lexer.consume_specific('.')) {
+            result.host_part = input.substring_view(host_start, lexer.tell() - host_start);
+        } else {
+            if (lexer.is_eof() || !is_host_char(lexer.peek()))
+                return {};
+            lexer.ignore_while(is_host_char);
+            while (lexer.consume_specific('.')) {
+                if (!lexer.is_eof() && is_host_char(lexer.peek())) {
+                    lexer.ignore_while(is_host_char);
+                } else {
+                    break;
+                }
+            }
+            result.host_part = input.substring_view(host_start, lexer.tell() - host_start);
+        }
+    }
+
+    // Optional ":" port-part (port-part = 1*DIGIT / "*")
+    if (lexer.consume_specific(':')) {
+        auto port_start = lexer.tell();
+        if (!lexer.consume_specific('*')) {
+            if (lexer.is_eof() || !is_ascii_digit(lexer.peek()))
+                return {};
+            lexer.ignore_while(is_ascii_digit);
+        }
+        result.port_part = input.substring_view(port_start, lexer.tell() - port_start);
+    }
+
+    // Optional path-part = "/" [ segment-nz *( "/" segment ) ] (without ';' or ',')
+    if (!lexer.is_eof() && lexer.peek() == '/') {
+        auto path_start = lexer.tell();
+        lexer.ignore(1);
+        if (consume_path_char(lexer)) {
+            while (consume_path_char(lexer))
+                ;
+            while (lexer.consume_specific('/')) {
+                while (consume_path_char(lexer))
+                    ;
+            }
+        }
+        result.path_part = input.substring_view(path_start, lexer.tell() - path_start);
+    }
+
+    if (!lexer.is_eof())
+        return {};
+
+    return result;
+}
+
+// https://w3c.github.io/webappsec-csp/#scheme-part-match
+bool scheme_part_matches(StringView a, StringView b)
+{
+    if (a.equals_ignoring_ascii_case(b))
+        return true;
+    if (a.equals_ignoring_ascii_case("http"sv) && b.equals_ignoring_ascii_case("https"sv))
+        return true;
+    if (a.equals_ignoring_ascii_case("ws"sv)
+        && (b.equals_ignoring_ascii_case("wss"sv)
+            || b.equals_ignoring_ascii_case("http"sv)
+            || b.equals_ignoring_ascii_case("https"sv))) {
+        return true;
+    }
+    if (a.equals_ignoring_ascii_case("wss"sv) && b.equals_ignoring_ascii_case("https"sv))
+        return true;
+    return false;
+}
+
+// https://w3c.github.io/webappsec-csp/#host-part-match
+bool host_part_matches(StringView pattern, URL::Host const& host)
+{
+    if (host.has<URL::OpaqueHost>() || host.is_empty_host())
+        return false;
+    if (pattern == "*"sv)
+        return true;
+    auto host_string = host.serialize();
+    if (pattern.starts_with("*."sv)) {
+        auto remaining = pattern.substring_view(1);
+        return host_string.bytes_as_string_view().ends_with(remaining, CaseSensitivity::CaseInsensitive);
+    }
+    return pattern.equals_ignoring_ascii_case(host_string.bytes_as_string_view());
+}
+
+// https://w3c.github.io/webappsec-csp/#port-part-matches
+bool port_part_matches(Optional<StringView> port_part, URL::URL const& url)
+{
+    if (port_part.has_value() && *port_part == "*"sv)
+        return true;
+
+    Optional<u16> normalized_input;
+    if (port_part.has_value()) {
+        u32 port = 0;
+        for (char ch : *port_part) {
+            port = port * 10 + (ch - '0');
+            if (port > NumericLimits<u16>::max())
+                return false;
+        }
+        normalized_input = static_cast<u16>(port);
+    }
+
+    if (normalized_input == url.port())
+        return true;
+    if (!url.port().has_value()) {
+        auto default_port = URL::default_port_for_scheme(url.scheme());
+        if (normalized_input == default_port)
+            return true;
+    }
+    return false;
+}
+
+// https://w3c.github.io/webappsec-csp/#match-url-to-source-expression
+bool does_url_match_permissions_source_expression(URL::URL const& url, StringView expression, URL::Origin const& origin)
+{
+    StringView origin_scheme {};
+    if (!origin.is_opaque() && origin.scheme().has_value())
+        origin_scheme = origin.scheme()->bytes_as_string_view();
+
+    if (expression == "*"sv)
+        return url.scheme().is_one_of("http"sv, "https"sv) || url.scheme() == origin_scheme;
+
+    if (auto parsed = parse_permissions_source_expression(expression); parsed.has_value()) {
+        if (parsed->scheme_part.has_value() && !scheme_part_matches(*parsed->scheme_part, url.scheme()))
+            return false;
+
+        if (parsed->is_scheme_source)
+            return true;
+
+        if (!url.host().has_value())
+            return false;
+
+        if (!parsed->scheme_part.has_value() && !scheme_part_matches(origin_scheme, url.scheme()))
+            return false;
+
+        if (!host_part_matches(*parsed->host_part, *url.host()))
+            return false;
+
+        if (!port_part_matches(parsed->port_part, url))
+            return false;
+
+        // `url` comes from serializing `origin`, so its path is always "/". Only an empty or "/" path-part matches.
+        if (parsed->path_part.has_value() && !parsed->path_part->is_empty() && *parsed->path_part != "/"sv)
+            return false;
+
+        return true;
+    }
+
+    // Serialized IPv6 origins from parse_policy_directive() (e.g. "http://[::1]:8080") are not matched by CSP's
+    // host-char grammar, so match them directly by origin equality.
+    auto expression_url = URL::Parser::basic_parse(expression);
+    return expression_url.has_value() && expression_url->origin().is_same_origin(origin);
+}
+
+}
+
 // https://w3c.github.io/webappsec-permissions-policy/#matches
 bool Allowlist::matches(URL::Origin const& origin) const
 {
@@ -111,14 +364,15 @@ bool Allowlist::matches(URL::Origin const& origin) const
         return false;
 
     // 5. Let url be the result of calling the url parser on the serialization of origin.
+    auto url = URL::Parser::basic_parse(origin.serialize());
+    if (!url.has_value())
+        return false;
+
     // 6. For each permissions-source-expression item in the allowlist's expressions:
-    //    1. If the result of running Does url match expression in origin with redirect count? on url, item, origin,
-    //       and 0 is true then return true.
-    // FIXME: Match expressions as Content Security Policy source expressions, including wildcard hosts. Only an
-    //        expression naming exactly this origin matches for now.
     for (auto const& expression : expressions) {
-        auto expression_url = URL::Parser::basic_parse(expression);
-        if (expression_url.has_value() && expression_url->origin().is_same_origin(origin))
+        // 1. If the result of running Does url match expression in origin with redirect count? on url, item, origin,
+        //    and 0 is true then return true.
+        if (does_url_match_permissions_source_expression(*url, expression, origin))
             return true;
     }
 
@@ -231,9 +485,8 @@ static bool is_the_token(HTTP::StructuredFields::BareItem const& item, StringVie
 static DeclaredPolicy construct_policy_from_dictionary_and_origin(HTTP::StructuredFields::Dictionary const& dictionary, URL::Origin const& origin)
 {
     // 1. Let declarations be an empty ordered map.
+    // 2. Let reporting-config be an empty ordered map.
     DeclaredPolicy policy;
-
-    // FIXME: 2. Let reporting-config be an empty ordered map.
 
     // 3. For each feature-name → (value, params) of dictionary:
     for (auto const& [feature_name, value] : dictionary) {
@@ -243,8 +496,17 @@ static DeclaredPolicy construct_policy_from_dictionary_and_origin(HTTP::Structur
         if (!feature.has_value())
             continue;
 
-        // FIXME: 3. If params["report-to"] exists, and is a token, then set reporting-config[feature] to
-        //           params["report-to"].
+        // 3. If params["report-to"] exists, and is a token, then set reporting-config[feature] to
+        //    params["report-to"].
+        auto const& params = value.visit([](auto const& item_or_list) -> HTTP::StructuredFields::Parameters const& {
+            return item_or_list.parameters;
+        });
+        if (auto report_to = params.get("report-to"sv); report_to.has_value()) {
+            if (auto const* token = report_to->get_pointer<HTTP::StructuredFields::Token>()) {
+                if (auto endpoint = String::from_byte_string(token->value); !endpoint.is_error())
+                    policy.reporting_configuration.set(*feature, endpoint.release_value());
+            }
+        }
 
         // 4. Let allowlist be a new allowlist.
         Allowlist allowlist;
@@ -276,11 +538,11 @@ static DeclaredPolicy construct_policy_from_dictionary_and_origin(HTTP::Structur
 
                         // 2. If element is a valid permissions-source-expression, append element to allowlist's
                         //    expressions.
-                        // FIXME: Check that the string is a valid permissions-source-expression. Allowlist::matches()
-                        //        only matches an expression that parses as a URL.
                         if (auto const* string = element.bare_item.get_pointer<ByteString>()) {
-                            if (auto expression = String::from_byte_string(*string); !expression.is_error())
-                                allowlist.expressions.append(expression.release_value());
+                            if (parse_permissions_source_expression(*string).has_value()) {
+                                if (auto expression = String::from_byte_string(*string); !expression.is_error())
+                                    allowlist.expressions.append(expression.release_value());
+                            }
                         }
                     }
                 });
@@ -424,7 +686,8 @@ PermissionsPolicy create_a_permissions_policy_for_a_navigable_from_response(Opti
             policy.declared_policy.declarations.set(feature, move(allowlist));
     }
 
-    // FIXME: 4. Set policy's declared policy[feature]'s reporting configuration to d's reporting configuration.
+    // 4. Set policy's declared policy's reporting configuration to d's reporting configuration.
+    policy.declared_policy.reporting_configuration = move(d.reporting_configuration);
 
     // 5. Return policy.
     return policy;
@@ -519,6 +782,11 @@ ErrorOr<void> encode(Encoder& encoder, Web::PermissionsPolicy::PermissionsPolicy
     for (auto value : policy.inherited_policy)
         TRY(encoder.encode(value == Web::PermissionsPolicy::FeatureValue::Enabled));
     TRY(Web::PermissionsPolicy::encode_policy_directive(encoder, policy.declared_policy.declarations));
+    TRY(encoder.encode_size(policy.declared_policy.reporting_configuration.size()));
+    for (auto const& [feature, endpoint] : policy.declared_policy.reporting_configuration) {
+        TRY(encoder.encode(to_underlying(feature)));
+        TRY(encoder.encode(endpoint));
+    }
     return {};
 }
 
@@ -529,6 +797,15 @@ ErrorOr<Web::PermissionsPolicy::PermissionsPolicy> decode(Decoder& decoder)
     for (auto& value : policy.inherited_policy)
         value = TRY(decoder.decode<bool>()) ? Web::PermissionsPolicy::FeatureValue::Enabled : Web::PermissionsPolicy::FeatureValue::Disabled;
     policy.declared_policy.declarations = TRY(Web::PermissionsPolicy::decode_policy_directive(decoder));
+    auto reporting_size = TRY(decoder.decode_size());
+    if (reporting_size > Web::PermissionsPolicy::supported_feature_count)
+        return Error::from_string_literal("IPC decode: Too many reporting configuration entries");
+    for (size_t i = 0; i < reporting_size; i++) {
+        auto feature = TRY(decoder.decode<u8>());
+        if (feature >= Web::PermissionsPolicy::supported_feature_count)
+            return Error::from_string_literal("IPC decode: Invalid policy-controlled feature");
+        policy.declared_policy.reporting_configuration.set(static_cast<Web::PermissionsPolicy::PolicyControlledFeature>(feature), TRY(decoder.decode<String>()));
+    }
     return policy;
 }
 

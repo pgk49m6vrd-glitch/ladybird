@@ -465,10 +465,11 @@ constexpr Web::CSSPixels ceil(Web::CSSPixels const& value)
 
 constexpr Web::CSSPixels round(Web::CSSPixels const& value)
 {
-    // FIXME: Maybe do this with bit-fiddling instead
-    if (value > 0)
-        return floor(value + Web::CSSPixels::from_raw(Web::CSSPixels::fixed_point_denominator >> 1 /* 0.5 */));
-    return ceil(value - Web::CSSPixels::from_raw(Web::CSSPixels::fixed_point_denominator >> 1 /* 0.5 */));
+    auto raw = value.raw_value();
+    // Round half away from zero: add 0.5 (half denominator) for non-negative values and 0.5 - 1ulp for negative values
+    // before masking off the fractional bits, matching floor(v + 0.5) for v >= 0 and ceil(v - 0.5) for v < 0.
+    auto bias = (Web::CSSPixels::fixed_point_denominator >> 1) + (raw >> (sizeof(raw) * 8 - 1));
+    return Web::CSSPixels::from_raw(saturating_add(raw, bias) & ~Web::CSSPixels::radix_mask);
 }
 
 inline Web::CSSPixels sqrt(Web::CSSPixels const& value)
