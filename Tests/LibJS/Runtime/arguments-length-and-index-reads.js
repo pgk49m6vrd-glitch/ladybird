@@ -859,3 +859,91 @@ describe("compiled functions", () => {
         expect(calls).toBe(20000);
     });
 });
+
+describe("custom %Object.prototype% accessors", () => {
+    test("accessor defined inside an active mapped GetArgument frame shares identity and aliases parameters", () => {
+        function activeMapped(a, b) {
+            a = 10;
+            let seenFirst;
+            Object.defineProperty(Object.prototype, "activeMappedAccessor", {
+                configurable: true,
+                get() {
+                    if (seenFirst === undefined) seenFirst = this[0];
+                    this[0] = 99;
+                    this.length = 5;
+                    return this;
+                },
+            });
+            try {
+                const r1 = arguments["activeMappedAccessor"];
+                const r2 = arguments["activeMappedAccessor"];
+                const afterGetter = [r1 === r2, seenFirst, arguments[0], a, arguments.length];
+                a = 77;
+                const afterParamWrite = arguments[0];
+                Object.defineProperty(r1, 1, { value: 200, writable: false });
+                void arguments["activeMappedAccessor"];
+                const bSynced = b;
+                b = 300;
+                const bUnmapped = arguments[1];
+                delete r1[0];
+                const afterDelete = [arguments[0], a];
+                return { afterGetter, afterParamWrite, bSynced, bUnmapped, afterDelete };
+            } finally {
+                delete Object.prototype.activeMappedAccessor;
+            }
+        }
+        const result = activeMapped(1, 2);
+        expect(result.afterGetter).toEqual([true, 10, 99, 99, 5]);
+        expect(result.afterParamWrite).toBe(77);
+        expect(result.bSynced).toBe(200);
+        expect(result.bUnmapped).toBe(200);
+        expect(result.afterDelete).toEqual([undefined, 99]);
+    });
+
+    test("accessor defined inside an active strict GetArgument frame does not alias parameters", () => {
+        function activeStrict(a) {
+            "use strict";
+            Object.defineProperty(Object.prototype, "activeStrictAccessor", {
+                configurable: true,
+                get() {
+                    this[0] = 99;
+                    this.length = 5;
+                    return this;
+                },
+            });
+            try {
+                const r1 = arguments["activeStrictAccessor"];
+                const r2 = arguments["activeStrictAccessor"];
+                return [r1 === r2, arguments[0], a, arguments.length];
+            } finally {
+                delete Object.prototype.activeStrictAccessor;
+            }
+        }
+        expect(activeStrict(1)).toEqual([true, 99, 1, 5]);
+    });
+
+    test("subsequent calls after custom accessor recompile with a real mapped arguments object", () => {
+        function f(a) {
+            const r1 = arguments["recompiledAccessor"];
+            const r2 = arguments["recompiledAccessor"];
+            const snapshot = [r1 === r2, arguments[0], a, arguments.length];
+            a = 50;
+            return { snapshot, escaped: r1 };
+        }
+        Object.defineProperty(Object.prototype, "recompiledAccessor", {
+            configurable: true,
+            get() {
+                this[0] = 99;
+                this.length = 5;
+                return this;
+            },
+        });
+        try {
+            const result = f(1);
+            expect(result.snapshot).toEqual([true, 99, 99, 5]);
+            expect(result.escaped[0]).toBe(50);
+        } finally {
+            delete Object.prototype.recompiledAccessor;
+        }
+    });
+});

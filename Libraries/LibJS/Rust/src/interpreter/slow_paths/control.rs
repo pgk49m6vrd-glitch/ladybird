@@ -855,7 +855,18 @@ pub fn throw_not_a_function(vm: &Vm, pc: u32, values: &op::ThrowNotAFunctionValu
 }
 
 pub fn get_argument_count(vm: &Vm, pc: u32, values: &mut op::GetArgumentCountValues) -> SlowPathControl {
-    let passed_argument_count = vm.running_execution_context_ref().passed_argument_count.get();
+    let context = vm.running_execution_context_ref();
+    if context.has_materialized_frame_arguments() {
+        let frame_id = context.frame_id.get();
+        debug_assert_ne!(frame_id, 0);
+        values.dst = asm_try!(
+            vm,
+            pc,
+            super::calls::read_from_cached_frame_arguments_object(vm, context, frame_id, &vm.names.length)
+        );
+        return SlowPathControl::continue_at(pc + op::GetArgumentCount::LENGTH);
+    }
+    let passed_argument_count = context.passed_argument_count();
     values.dst = Value::from_f64(f64::from(passed_argument_count));
     SlowPathControl::continue_at(pc + op::GetArgumentCount::LENGTH)
 }

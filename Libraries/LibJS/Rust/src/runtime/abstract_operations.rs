@@ -35,7 +35,7 @@ use crate::runtime::arguments_object::ArgumentsObject;
 use crate::runtime::big_int::SignedBigInteger;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
-use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr, r#await};
+use crate::runtime::completion::{Completion, Must, Throw, ThrowCompletionOr};
 use crate::runtime::cyclic_module::CyclicModule;
 use crate::runtime::declarative_environment::DeclarativeEnvironment;
 use crate::runtime::ecmascript_function_object::as_ecmascript_function_object;
@@ -2376,42 +2376,15 @@ pub fn get_dispose_method(
     value.get_method(vm, &PropertyKey::from(vm.well_known_symbols().dispose))
 }
 
-// 2.1.7 Dispose ( V, hint, method ), https://tc39.es/proposal-explicit-resource-management/#sec-dispose
-pub fn dispose(
-    vm: &Vm,
-    value: Value,
-    hint: InitializeBindingHint,
-    method: Option<Gc<FunctionObject>>,
-) -> ThrowCompletionOr<Value> {
-    // 1. If method is undefined, let result be undefined.
-    // 2. Else, let result be ? Call(method, V).
-    let result = match method {
-        None => Value::UNDEFINED,
-        Some(method) => call_function_object(vm, method, value, &[])?,
-    };
-
-    // 3. If hint is async-dispose, then
-    if hint == InitializeBindingHint::AsyncDispose {
-        // a. Perform ? Await(result).
-        r#await(vm, result)?;
-    }
-
-    // 4. Return undefined.
-    Ok(Value::UNDEFINED)
-}
-
-// 2.1.8 DisposeResources ( disposeCapability, completion ), https://tc39.es/proposal-explicit-resource-management/#sec-disposeresources
+// 2.1.8 DisposeResources ( disposeCapability, completion ), https://tc39.es/ecma262/#sec-disposeresources
+// NB: This synchronous entry point is only called for scopes and DisposableStacks containing sync-dispose
+//     resources; asynchronous disposal (`await using`, AsyncDisposableStack.prototype.disposeAsync) uses
+//     `DisposableResourceStack::async_dispose_resources_step` with real async suspension / Promise reactions.
 pub fn dispose_resources(
     vm: &Vm,
     dispose_capability: &GcRefCell<DisposeCapability>,
     mut completion: Completion,
 ) -> Completion {
-    // 1. Let needsAwait be false.
-    let mut needs_await = false;
-
-    // 2. Let hasAwaited be false.
-    let mut has_awaited = false;
-
     // 3. For each element resource of disposeCapability.[[DisposableResourceStack]], in reverse list order, do
     // NB: Disposing runs JavaScript, so each resource is copied out of the stack before it is disposed of. Nothing adds
     //     to or takes from the stack meanwhile: a DisposableStack is marked as disposed before its resources are
@@ -2433,37 +2406,18 @@ pub fn dispose_resources(
         let value = resource.resource_value;
 
         // b. Let hint be resource.[[Hint]].
-        let hint = resource.hint;
+        assert!(
+            resource.hint == InitializeBindingHint::SyncDispose,
+            "asynchronous resource disposal must use DisposableResourceStack::async_dispose_resources_step"
+        );
 
         // c. Let method be resource.[[DisposeMethod]].
         let method = resource.dispose_method;
-
-        // d. If hint is sync-dispose and needsAwait is true and hasAwaited is false, then
-        if hint == InitializeBindingHint::SyncDispose && needs_await && !has_awaited {
-            // i. Perform ! Await(undefined).
-            r#await(vm, Value::UNDEFINED).must();
-
-            // ii. Set needsAwait to false.
-            needs_await = false;
-        }
 
         // e. If method is not undefined, then
         if let Some(method) = method {
             // i. Let result be Completion(Call(method, value)).
             let result = call_function_object(vm, method, value, &[]);
-
-            let mut result = result;
-
-            // ii. If result is a normal completion and hint is async-dispose, then
-            if let Ok(result_value) = result
-                && hint == InitializeBindingHint::AsyncDispose
-            {
-                // 1. Set result to Completion(Await(result.[[Value]])).
-                result = r#await(vm, result_value);
-
-                // 2. Set hasAwaited to true.
-                has_awaited = true;
-            }
 
             // iii. If result is a throw completion, then
             if let Err(throw) = result {
@@ -2496,23 +2450,6 @@ pub fn dispose_resources(
                 }
             }
         }
-        // f. Else,
-        else {
-            // i. Assert: hint is async-dispose.
-            assert!(hint == InitializeBindingHint::AsyncDispose);
-
-            // ii. Set needsAwait to true.
-            needs_await = true;
-
-            // iii. NOTE: This can only indicate a case where either null or undefined was the initialized value of an
-            //      await using declaration.
-        }
-    }
-
-    // 4. If needsAwait is true and hasAwaited is false, then
-    if needs_await && !has_awaited {
-        // a. Perform ! Await(undefined).
-        r#await(vm, Value::UNDEFINED).must();
     }
 
     // 5. NOTE: After disposeCapability has been disposed, it will never be used again. The contents of

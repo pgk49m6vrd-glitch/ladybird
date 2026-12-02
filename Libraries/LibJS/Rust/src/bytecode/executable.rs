@@ -2056,7 +2056,7 @@ impl Executable {
         self.feedback().map_or(&[], ExecutableFeedback::call_caches)
     }
 
-    fn clear_call_caches(&self) {
+    pub(crate) fn clear_call_caches(&self) {
         for cache in self.call_caches() {
             cache.clear();
         }

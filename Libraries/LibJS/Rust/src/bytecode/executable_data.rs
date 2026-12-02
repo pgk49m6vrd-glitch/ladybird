@@ -80,6 +80,8 @@ pub struct FunctionSfdMetadata {
     pub var_environment_bindings_count: usize,
     pub might_need_arguments: bool,
     pub contains_eval: bool,
+    /// Whether this compiled function reads `arguments[key]` directly from the frame via `GetArgument`.
+    pub uses_frame_arguments_index: bool,
 }
 
 /// GC-free compiled bytecode for a function that top-level code will immediately invoke.

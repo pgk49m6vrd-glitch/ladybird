@@ -1495,38 +1495,11 @@ impl Generator<'_> {
     #[inline(always)]
     pub(super) fn pop_operand(&mut self) -> (Operand, u32) {
         let value = self.pop_value();
-        if value.kind == ValKind::FrameArguments {
-            let kind = if value.name == ArgumentsKind::Mapped as u32 {
-                ArgumentsKind::Mapped
-            } else {
-                ArgumentsKind::Unmapped
-            };
-            return (self.create_arguments_for_frame(kind), value.first_temporary);
-        }
-        debug_assert!(matches!(value.kind, ValKind::Value | ValKind::Callee));
+        debug_assert!(
+            matches!(value.kind, ValKind::Value | ValKind::Callee),
+            "the frame only answers for arguments.length and arguments[key]"
+        );
         (value.a, value.first_temporary)
-    }
-
-    /// An arguments object of `kind` for a use of `arguments` that the frame does not answer for, which the parser rules
-    /// out.
-    #[cold]
-    fn create_arguments_for_frame(&mut self, kind: ArgumentsKind) -> Operand {
-        debug_assert!(false, "the frame only answers for arguments.length and arguments[key]");
-        // FIXME: A mapped arguments object would alias parameters that are not in the environment here, so one is made
-        //        only without parameters, and an unmapped one, with a throwing `callee`, otherwise.
-        let kind = if kind == ArgumentsKind::Mapped && self.context.scope.has_no_simple_parameters() {
-            ArgumentsKind::Mapped
-        } else {
-            ArgumentsKind::Unmapped
-        };
-        let dst = self.temporary();
-        self.put(op::CreateArguments {
-            dst: Some(dst),
-            kind: kind as u8,
-            is_immutable: false,
-            creates_parameter_bindings: false,
-        });
-        dst
     }
 
     /// `arguments`, which the frame answers for as an arguments object of `kind` would.

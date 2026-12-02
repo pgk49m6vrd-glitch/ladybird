@@ -40,6 +40,9 @@ static TO_STRING_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototyp
 /// %Object.prototype.valueOf%, which is_value_of_function() looks for.
 static VALUE_OF_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::value_of);
 
+/// get %Object.prototype.__proto__%, which is_proto_getter_function() looks for.
+static PROTO_GETTER_FUNCTION: RawNativeFunctionPointer = raw_native!(ObjectPrototype::proto_getter);
+
 /// %Object.prototype%, an immutable prototype exotic object.
 #[repr(C)]
 #[derive(Trace)]
@@ -50,6 +53,7 @@ pub struct ObjectPrototype {
 define_object_class!(ObjectPrototype, extends: [Object], methods: {
     initialize: ObjectPrototype::initialize,
     internal_set_prototype_of: ObjectPrototype::internal_set_prototype_of,
+    internal_define_own_property: ObjectPrototype::internal_define_own_property,
     ..ORDINARY_OBJECT_METHODS
 });
 
@@ -165,7 +169,7 @@ impl ObjectPrototype {
             vm,
             realm,
             &names.__proto__,
-            raw_native!(ObjectPrototype::proto_getter),
+            PROTO_GETTER_FUNCTION,
             raw_native!(ObjectPrototype::proto_setter),
             PropertyAttributes::new(Attribute::CONFIGURABLE),
         );
@@ -175,6 +179,25 @@ impl ObjectPrototype {
     fn internal_set_prototype_of(object: &Object, vm: &Vm, prototype: Option<Gc<Object>>) -> ThrowCompletionOr<bool> {
         // 1. Return ? SetImmutablePrototype(O, V).
         object.set_immutable_prototype(vm, prototype)
+    }
+
+    fn internal_define_own_property(
+        object: &Object,
+        vm: &Vm,
+        property_key: &PropertyKey,
+        property_descriptor: &mut PropertyDescriptor,
+        precomputed_get_own_property: Option<&Option<PropertyDescriptor>>,
+    ) -> ThrowCompletionOr<bool> {
+        let defined = object.ordinary_define_own_property(
+            vm,
+            property_key,
+            property_descriptor,
+            precomputed_get_own_property,
+        )?;
+        if defined && property_descriptor.is_accessor_descriptor() {
+            vm.note_object_prototype_custom_accessor();
+        }
+        Ok(defined)
     }
 
     // 20.1.3.2 Object.prototype.hasOwnProperty ( V ), https://tc39.es/ecma262/#sec-object.prototype.hasownproperty
@@ -315,6 +338,11 @@ impl ObjectPrototype {
     /// Whether `function` is %Object.prototype.valueOf% of some realm.
     pub fn is_value_of_function(vm: &Vm, function: Gc<FunctionObject>) -> bool {
         is_raw_native_function_running(vm, function, VALUE_OF_FUNCTION)
+    }
+
+    /// Whether `function` is the intrinsic `get %Object.prototype.__proto__%` of some realm.
+    pub fn is_proto_getter_function(vm: &Vm, function: Gc<FunctionObject>) -> bool {
+        is_raw_native_function_running(vm, function, PROTO_GETTER_FUNCTION)
     }
 
     // 20.1.3.7 Object.prototype.valueOf ( ), https://tc39.es/ecma262/#sec-object.prototype.valueof

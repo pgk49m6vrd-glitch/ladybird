@@ -58,7 +58,8 @@ function IteratorComplete(iteratorResult) {
  * 7.4.13 AsyncIteratorClose ( iteratorRecord, completion ) - https://tc39.es/ecma262/#sec-asynciteratorclose
  */
 async function AsyncIteratorClose(iteratorRecord, completionValue, isThrowCompletion) {
-    // FIXME: 1. Assert: iteratorRecord.[[Iterator]] is an Object.
+    // 1. Assert: iteratorRecord.[[Iterator]] is an Object.
+    ThrowIfNotObject(iteratorRecord.iterator);
 
     // 2. Let iterator be iteratorRecord.[[Iterator]].
     const iterator = iteratorRecord.iterator;

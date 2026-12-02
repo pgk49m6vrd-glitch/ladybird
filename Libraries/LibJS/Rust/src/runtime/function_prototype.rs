@@ -45,7 +45,7 @@ use crate::layout::function_object::RawNativeFunction;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
-use crate::runtime::abstract_operations::{call_function_object, length_of_array_like, throw_if_too_many_arguments};
+use crate::runtime::abstract_operations::{length_of_array_like, throw_if_too_many_arguments};
 use crate::runtime::bound_function::{
     BOUND_FUNCTION_LENGTH_OFFSET, BOUND_FUNCTION_NAME_OFFSET, BoundFunction, LengthAndNameSlots,
 };
@@ -233,10 +233,9 @@ impl FunctionPrototype {
         if arg_array.is_nullish() {
             record_forwarded_call_from_native(vm, function_value.as_cell(), CallFeedbackForwarding::Apply, 0);
 
-            // FIXME: a. Perform PrepareForTailCall().
-
+            // a. Perform PrepareForTailCall().
             // b. Return ? Call(func, thisArg).
-            return call_function_object(vm, function, this_arg, &[]);
+            return vm.call_after_prepare_for_tail_call(function, this_arg, &[]);
         }
 
         // NOTE: Do the check performed by CreateListFromArrayLike here, so we could avoid branching in optimized code path.
@@ -269,10 +268,10 @@ impl FunctionPrototype {
                     let mut arguments = [Value::UNDEFINED; STACK_ARGUMENT_CAPACITY];
                     let arguments = &mut arguments[..length];
                     arg_array_object.copy_indexed_packed_elements(arguments);
-                    return call_function_object(vm, function, this_arg, arguments);
+                    return vm.call_after_prepare_for_tail_call(function, this_arg, arguments);
                 }
                 let elements = arg_array_object.indexed_packed_elements(vm);
-                return call_function_object(vm, function, this_arg, &elements.values()[..length]);
+                return vm.call_after_prepare_for_tail_call(function, this_arg, &elements.values()[..length]);
             }
         }
 
@@ -284,7 +283,7 @@ impl FunctionPrototype {
             for (index, argument) in arguments.iter_mut().enumerate() {
                 *argument = arg_array_object.get(vm, &PropertyKey::from_number(index as u64))?;
             }
-            return call_function_object(vm, function, this_arg, arguments);
+            return vm.call_after_prepare_for_tail_call(function, this_arg, arguments);
         }
 
         let arguments = MarkedVec::with_capacity(vm, length as usize);
@@ -292,10 +291,9 @@ impl FunctionPrototype {
             arguments.push(arg_array_object.get(vm, &PropertyKey::from_number(index))?);
         }
 
-        // FIXME: 5. Perform PrepareForTailCall().
-
+        // 5. Perform PrepareForTailCall().
         // 6. Return ? Call(func, thisArg, argList).
-        call_function_object(vm, function, this_arg, &arguments.values())
+        vm.call_after_prepare_for_tail_call(function, this_arg, &arguments.values())
     }
 
     // 20.2.3.2 Function.prototype.bind ( thisArg, ...args ), https://tc39.es/ecma262/#sec-function.prototype.bind
@@ -428,10 +426,9 @@ impl FunctionPrototype {
 
         let function = function_value.as_function();
 
-        // FIXME: 3. Perform PrepareForTailCall().
-
         let this_arg = vm.argument(0);
 
+        // 3. Perform PrepareForTailCall().
         // 4. Return ? Call(func, thisArg, args).
         // NB: This call's arguments are in the interpreter stack the call runs on, so they are copied first: few
         //     enough onto the stack, which the collector scans, and others into a rooted list.
@@ -448,10 +445,10 @@ impl FunctionPrototype {
             for (index, argument) in args.iter_mut().enumerate() {
                 *argument = vm.argument(index + 1);
             }
-            return call_function_object(vm, function, this_arg, args);
+            return vm.call_after_prepare_for_tail_call(function, this_arg, args);
         }
         let args = arguments_after_the_first(vm);
-        call_function_object(vm, function, this_arg, &args.values())
+        vm.call_after_prepare_for_tail_call(function, this_arg, &args.values())
     }
 
     // 20.2.3.5 Function.prototype.toString ( ), https://tc39.es/ecma262/#sec-function.prototype.tostring

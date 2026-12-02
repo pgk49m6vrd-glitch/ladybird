@@ -163,7 +163,8 @@ pub fn construct_class(
 
     let prototype = Object::create_prototype(vm, realm, proto_parent);
 
-    // FIXME: Step 14.a is done in the parser. By using a synthetic super(...args) which does not call @@iterator of %Array.prototype%
+    // NB: Step 14.a is compiled by `generate_default_constructor`, which uses `SuperCallWithForwardedArguments`
+    //     to forward arguments directly without invoking `%Array.prototype%[@@iterator]`.
     let constructor_shared_data = executable.shared_function_data(blueprint.constructor_shared_function_data_index);
     constructor_shared_data.set_is_class_constructor();
     let class_constructor = EcmascriptFunctionObject::create_from_function_data(

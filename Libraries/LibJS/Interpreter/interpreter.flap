@@ -2709,8 +2709,10 @@ handler GetArgument(
     guard extract_tag(key) == INT32_TAG else slow;
     let signed_index = unbox_i32(key);
     guard signed_index >= 0 else slow;
+    # NB: A frame that lazily materialized an arguments object sets bit 31 of `passed_argument_count`, making its
+    #     signed interpretation negative so both GetArgument and GetArgumentCount take their slow paths.
+    guard signed_index < assume_i32(exec_ctx.passed_argument_count) else slow;
     let argument_index = assume_u32(signed_index);
-    guard argument_index < exec_ctx.passed_argument_count else slow;
     let first_argument: u32 = exec_ctx.slot_count - exec_ctx.argument_count;
     store(dst, values[first_argument + argument_index]);
     dispatch_next;

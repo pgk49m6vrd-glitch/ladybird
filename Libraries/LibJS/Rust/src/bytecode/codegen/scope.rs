@@ -341,11 +341,6 @@ impl CodeScope {
         self.flags & function_flag::SIMPLE_PARAMETERS != 0
     }
 
-    /// Whether the function, of simple parameters, has none.
-    pub(super) fn has_no_simple_parameters(&self) -> bool {
-        self.simple_parameters.is_empty()
-    }
-
     #[inline(always)]
     pub(super) fn is_program(&self) -> bool {
         self.program.is_some()
@@ -502,6 +497,7 @@ impl Generator<'_> {
                     | STATIC_BLOCK
                     | DEFAULT_CONSTRUCTOR)
                 == 0
+            && (self.allow_arguments_index_from_frame || flags & READS_ARGUMENTS_INDEX == 0)
             && (is_mapped || flags & READS_ARGUMENTS_INDEX == 0 || (is_simple && flags & MAY_WRITE_PARAMETERS == 0));
         self.context.scope.may_read_arguments_from_frame = may_read_arguments_from_frame;
 
@@ -2207,6 +2203,8 @@ impl Generator<'_> {
                     as usize,
                 might_need_arguments: flags & function_flag::MIGHT_NEED_ARGUMENTS != 0,
                 contains_eval,
+                uses_frame_arguments_index: self.context.scope.arguments_from_frame.is_some()
+                    && flags & function_flag::READS_ARGUMENTS_INDEX != 0,
             },
         }
     }

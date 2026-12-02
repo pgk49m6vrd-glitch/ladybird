@@ -55,6 +55,7 @@ pub(crate) fn inline_argument_limit(builtin_abstract_operations_enabled: bool) -
 }
 
 /// Compiles the function at `row`, which gets parsed again for that, into a tree in `zone`.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_function(
     zone: &Zone,
     script: &Arc<crate::parser::ScriptData>,
@@ -62,6 +63,7 @@ pub fn compile_function(
     enclosing_environment_scope: Option<Arc<EnclosingEnvironmentScope>>,
     enclosing_code: &Arc<EnclosingCode>,
     builtin_abstract_operations_enabled: bool,
+    allow_arguments_index_from_frame: bool,
     stack_limit: usize,
 ) -> Result<PrecompiledFunction, OutOfStack> {
     let (tree, node) = script.reparse_for_sweep(
@@ -73,6 +75,7 @@ pub fn compile_function(
     let mut generator = Generator::new(&tree, enclosing_code.clone(), stack_limit);
     generator.enclosing_environment_scope = enclosing_environment_scope;
     generator.builtin_abstract_operations_enabled = builtin_abstract_operations_enabled;
+    generator.allow_arguments_index_from_frame = allow_arguments_index_from_frame;
     generator.begin_function_scope(row);
     let function = NodeId(node);
     let flags = script.index.flags[row.0 as usize];

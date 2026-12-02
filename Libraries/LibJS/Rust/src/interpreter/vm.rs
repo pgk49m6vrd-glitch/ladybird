@@ -577,6 +577,14 @@ macro_rules! define_well_known_symbols {
 
 enumerate_well_known_symbols!(define_well_known_symbols);
 
+/// A lazily materialized arguments object cached for an active `GetArgument` frame.
+pub(crate) struct FrameArgumentsObjectEntry {
+    pub(crate) frame_id: u64,
+    pub(crate) object: Gc<Object>,
+    /// Indices of formal parameters that are still mapped to `context.arguments()[index]`.
+    pub(crate) mapped_indices: Vec<u32>,
+}
+
 /// The virtual machine the interpreter runs on. The interpreter reads and writes the head directly.
 #[repr(C)]
 pub struct Vm {
@@ -648,6 +656,15 @@ pub struct Vm {
     /// The executables whose inline caches the sweep callback prunes. The list is weak: the callback drops the
     /// executables that die.
     executables: RefCell<Vec<Gc<Executable>>>,
+    /// Whether any custom accessor has been defined on `%Object.prototype%` in this VM. Once true, functions that
+    /// read `arguments[key]` compile with a real arguments object instead of frame-backed `GetArgument`.
+    object_prototype_has_custom_accessor: Cell<bool>,
+    /// Weak list of `SharedFunctionInstanceData` compiled with frame-backed `GetArgument`, invalidated if
+    /// `%Object.prototype%` ever acquires a custom accessor.
+    frame_arguments_index_functions: RefCell<Vec<Gc<crate::runtime::shared_function_instance_data::SharedFunctionInstanceData>>>,
+    /// Lazily materialized arguments objects for already-active `GetArgument` frames when `%Object.prototype%`
+    /// acquires a custom accessor while such a frame is on the stack.
+    frame_arguments_objects: RefCell<Vec<FrameArgumentsObjectEntry>>,
     static_property_lookup_caches: StaticPropertyLookupCaches,
     keyed_property_lookup_cache: KeyedPropertyLookupCache,
     prototype_transition_cache: Box<PrototypeTransitionCache>,
@@ -841,6 +858,9 @@ impl Vm {
             interrupt_exception: OnceCell::new(),
             global_symbol_registry: OnceCell::new(),
             executables: RefCell::new(Vec::new()),
+            object_prototype_has_custom_accessor: Cell::new(false),
+            frame_arguments_index_functions: RefCell::new(Vec::new()),
+            frame_arguments_objects: RefCell::new(Vec::new()),
             static_property_lookup_caches: StaticPropertyLookupCaches::new(),
             keyed_property_lookup_cache: KeyedPropertyLookupCache::new(),
             prototype_transition_cache: Box::new(PrototypeTransitionCache::new()),
@@ -1166,6 +1186,62 @@ impl Vm {
         NonNull::new(entry.execution_context.get()).expect("every entry on the stack has its context")
     }
 
+    // 15.10.3 PrepareForTailCall ( ), https://tc39.es/ecma262/#sec-preparefortailcall
+    /// Performs `PrepareForTailCall()` for built-ins (`Function.prototype.apply`, `Function.prototype.call`,
+    /// `Reflect.apply`) before invoking `Call(function, this_arg, arguments)`, temporarily detaching the built-in's
+    /// execution context so the callee observes the caller's execution context and realm while keeping the caller's
+    /// frame teardown balanced on return.
+    pub fn call_after_prepare_for_tail_call(
+        &self,
+        function: Gc<FunctionObject>,
+        this_arg: Value,
+        arguments: &[Value],
+    ) -> ThrowCompletionOr<Value> {
+        let leaf = self.head.running_execution_context.get();
+        if leaf.is_null() {
+            return crate::runtime::abstract_operations::call_function_object(self, function, this_arg, arguments);
+        }
+        // SAFETY: `leaf` is the live running execution context of this built-in call.
+        let leaf_ref = unsafe { &*leaf };
+        let leaf_realm = self.head.current_realm.get();
+        let leaf_function = leaf_ref.function.get();
+        let caller_frame = leaf_ref.caller_frame.get();
+        if !caller_frame.is_null() {
+            // Inline native frame (Flap or JIT): detach leaf from running_execution_context and restore the
+            // caller's realm during the call, then restore leaf so the inline epilogue unwinds it cleanly.
+            let caller_realm = leaf_ref.realm_without_function.get();
+            self.head.running_execution_context.set(caller_frame);
+            self.head.current_realm.set(caller_realm);
+            let _restore = ak::ScopeGuard::new(|| {
+                // Refresh `realm_without_function` from `current_realm` in case a moving GC ran.
+                leaf_ref.realm_without_function.set(self.head.current_realm.get());
+                leaf_ref.function.set(leaf_function);
+                self.head.running_execution_context.set(leaf);
+                self.head.current_realm.set(leaf_realm);
+            });
+            return crate::runtime::abstract_operations::call_function_object(self, function, this_arg, arguments);
+        }
+
+        let stack_length = self.head.execution_context_stack_length.get();
+        if stack_length > 0 {
+            // SAFETY: `stack_length - 1` is the top entry on the execution context stack.
+            let top_entry = unsafe { &*self.head.execution_context_stack_entries.get().add(stack_length - 1) };
+            let previous_context = top_entry.previous_running_execution_context.get();
+            let previous_realm = top_entry.previous_realm.get();
+            if top_entry.execution_context.get() == leaf && !previous_context.is_null() && previous_realm.is_some() {
+                let popped = self.pop_execution_context();
+                let _restore = ak::ScopeGuard::new(|| {
+                    // SAFETY: `popped` is still live on the Rust stack of `NativeFunction::internal_call`.
+                    unsafe { popped.as_ref() }.function.set(leaf_function);
+                    self.push_execution_context_in_realm(popped, leaf_realm);
+                });
+                return crate::runtime::abstract_operations::call_function_object(self, function, this_arg, arguments);
+            }
+        }
+
+        crate::runtime::abstract_operations::call_function_object(self, function, this_arg, arguments)
+    }
+
     #[cold]
     fn grow_execution_context_stack(&self) {
         let mut storage = self.execution_context_stack_storage.borrow_mut();
@@ -1418,6 +1494,23 @@ impl Vm {
         }
         if let Some(throw_site) = last_throw {
             throw_site.value.trace(visitor);
+        }
+        if !self.frame_arguments_objects.borrow().is_empty() {
+            let mut live_frame_ids = HashSet::new();
+            self.for_each_live_execution_context(|frame| {
+                let id = frame.frame_id.get();
+                if id != 0 {
+                    live_frame_ids.insert(id);
+                }
+                ControlFlow::Continue(())
+            });
+            self.frame_arguments_objects
+                .borrow_mut()
+                .retain(|entry| live_frame_ids.contains(&entry.frame_id));
+            // SAFETY: Nothing mutates `frame_arguments_objects` until the collection is over.
+            for entry in unsafe { ref_cell_for_trace(&self.frame_arguments_objects) } {
+                entry.object.trace(visitor);
+            }
         }
     }
 
@@ -1844,12 +1937,105 @@ impl Vm {
                 executable.record_jit_entry_slot_owner(self, sweep);
             }
         }
+        self.frame_arguments_index_functions
+            .borrow_mut()
+            .retain(|shared_data| !sweep.is_dead(*shared_data));
+        if sweep.moves_cells() {
+            for shared_data in self.frame_arguments_index_functions.borrow().iter() {
+                // SAFETY: Only compiling a function changes the list, which nothing does until the collection is over,
+                //         and the shared data survived.
+                unsafe { sweep.record_slot(shared_data) };
+            }
+        }
         self.static_property_lookup_caches.remove_dead_entries(sweep);
         self.keyed_property_lookup_cache.remove_dead_entries(sweep);
         self.prototype_transition_cache.remove_dead_entries(sweep);
         self.construct_shape_cache.remove_dead_entries(sweep);
         self.keyed_property_store_cache.remove_dead_entries(sweep);
         self.jit.dependents.remove_dead_entries(self, sweep);
+    }
+
+    #[inline]
+    pub fn object_prototype_has_custom_accessor(&self) -> bool {
+        self.object_prototype_has_custom_accessor.get()
+    }
+
+    pub fn record_frame_arguments_index_function(
+        &self,
+        shared_data: Gc<crate::runtime::shared_function_instance_data::SharedFunctionInstanceData>,
+    ) {
+        if !self.object_prototype_has_custom_accessor.get() {
+            self.frame_arguments_index_functions.borrow_mut().push(shared_data);
+        }
+    }
+
+    /// Called when a custom accessor property is defined on `%Object.prototype%`. Invalidates functions that were
+    /// compiled with frame-backed `GetArgument` so future calls materialize a real arguments object with proper
+    /// receiver identity and mapped parameter aliasing.
+    pub fn note_object_prototype_custom_accessor(&self) {
+        if self.object_prototype_has_custom_accessor.replace(true) {
+            return;
+        }
+        let shared_datas = core::mem::take(&mut *self.frame_arguments_index_functions.borrow_mut());
+        if shared_datas.is_empty() {
+            return;
+        }
+        let rooted_shared_datas = MarkedVec::new(self);
+        rooted_shared_datas.extend_from_slice(&shared_datas);
+        for shared_data in rooted_shared_datas.values().iter() {
+            shared_data.invalidate_executable_for_recompilation(self);
+        }
+        let executables = MarkedVec::new(self);
+        executables.extend_from_slice(&self.executables.borrow());
+        for executable in executables.values().iter() {
+            executable.clear_call_caches();
+            if executable.jit_compile_state() == crate::jit::code::CompileState::Installed {
+                executable.discard_jit_code(self);
+            }
+        }
+    }
+
+    pub(crate) fn frame_arguments_object(&self, frame_id: u64) -> Option<Gc<Object>> {
+        self.frame_arguments_objects
+            .borrow()
+            .iter()
+            .find(|entry| entry.frame_id == frame_id)
+            .map(|entry| entry.object)
+    }
+
+    pub(crate) fn with_frame_arguments_entry<R>(
+        &self,
+        frame_id: u64,
+        callback: impl FnOnce(&mut FrameArgumentsObjectEntry) -> R,
+    ) -> Option<R> {
+        let mut entries = self.frame_arguments_objects.borrow_mut();
+        entries
+            .iter_mut()
+            .find(|entry| entry.frame_id == frame_id)
+            .map(callback)
+    }
+
+    pub(crate) fn insert_frame_arguments_object(
+        &self,
+        frame_id: u64,
+        object: Gc<Object>,
+        mapped_indices: Vec<u32>,
+    ) {
+        let mut live_frame_ids = HashSet::new();
+        self.for_each_live_execution_context(|frame| {
+            let id = frame.frame_id.get();
+            if id != 0 {
+                live_frame_ids.insert(id);
+            }
+            ControlFlow::Continue(())
+        });
+        let mut entries = self.frame_arguments_objects.borrow_mut();
+        entries.retain(|entry| live_frame_ids.contains(&entry.frame_id) && entry.frame_id != frame_id);
+        entries.push(FrameArgumentsObjectEntry {
+            frame_id,
+            object,
+            mapped_indices,
+        });
     }
 
     /// Calls `f` with every executable of the VM, which must not make or drop any meanwhile.
@@ -2061,19 +2247,9 @@ impl Vm {
         {
             return;
         }
-        self.run_queued_promise_jobs_impl(|| false);
-    }
-
-    /// The native Await shim cannot suspend its Rust stack, so it must be able to drive an already-running queue
-    /// while waiting for its promise to settle. Leave later jobs queued once the await can resume.
-    pub(crate) fn run_queued_promise_jobs_for_await(&self, is_settled: impl Fn() -> bool) {
-        self.run_queued_promise_jobs_impl(is_settled);
-    }
-
-    fn run_queued_promise_jobs_impl(&self, should_stop: impl Fn() -> bool) {
         let was_running_promise_jobs = self.running_promise_jobs.replace(true);
         let job_queues = self.job_queues();
-        while !should_stop() && !self.interrupt_requested() {
+        while !self.interrupt_requested() {
             let Some(job) = job_queues.promise_jobs.borrow_mut(self).pop_front() else {
                 break;
             };

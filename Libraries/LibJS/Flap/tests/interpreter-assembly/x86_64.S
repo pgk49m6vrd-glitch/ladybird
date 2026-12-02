@@ -4484,8 +4484,8 @@ asm_handler_GetArgument:
     test eax, eax
     js .Lasm_GetArgument.ssa_block_1
     mov ecx, DWORD PTR [rbx - 32]
-    cmp rax, rcx
-    jae .Lasm_GetArgument.ssa_block_1
+    cmp eax, ecx
+    jge .Lasm_GetArgument.ssa_block_1
     mov ecx, DWORD PTR [rbx - 20]
     mov edx, DWORD PTR [rbx - 16]
     sub rcx, rdx

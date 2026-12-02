@@ -744,6 +744,32 @@ impl SharedFunctionInstanceData {
         }
     }
 
+    /// Drops the function's executable outside a GC cycle so the next call recompiles it (for instance when
+    /// `%Object.prototype%` acquires a custom accessor and frame-backed `arguments[key]` functions must materialize
+    /// an arguments object instead). Keeps nested shared function data and template caches intact across recompilation.
+    pub fn invalidate_executable_for_recompilation(&self, vm: &Vm) {
+        let Some(executable) = self.executable() else {
+            return;
+        };
+        if !self.can_flush_code() {
+            return;
+        }
+        let flushed_code = Box::new(FlushedCode {
+            shared_function_data: executable.shared_function_data_slice().to_vec(),
+            template_object_caches: executable.template_object_caches_slice().to_vec(),
+        });
+        if executable.jit_compile_state() == crate::jit::code::CompileState::Installed {
+            executable.discard_jit_code(vm);
+        }
+        let previous = self.rare_data().flushed_code.replace(Some(flushed_code));
+        debug_assert!(previous.is_none());
+        self.set_executable(None);
+        if let CompileInput::Unparsed(payload) = self.storage.compile_input.take() {
+            payload.forget_retained_code(executable.code());
+            self.storage.compile_input.set(CompileInput::Unparsed(payload));
+        }
+    }
+
     /// Whether the function's executable was flushed, and not compiled again yet.
     pub fn has_flushed_code(&self) -> bool {
         self.storage
@@ -990,34 +1016,52 @@ impl SharedFunctionInstanceData {
         builtin_abstract_operations_enabled: bool,
     ) -> ThrowCompletionOr<Gc<Executable>> {
         let source_code = shared_data.source_code();
+        let allow_arguments_index_from_frame = !vm.object_prototype_has_custom_accessor();
 
         let payload = match shared_data.storage.compile_input.take() {
             CompileInput::PrecompiledBytecode(input) => {
                 let PrecompiledInput { precompiled, payload } = *input;
-                if let Some(payload) = payload {
-                    shared_data.storage.compile_input.set(CompileInput::Unparsed(payload));
+                let can_use_precompiled = allow_arguments_index_from_frame
+                    || !precompiled.metadata.uses_frame_arguments_index
+                    || payload.is_none();
+                if can_use_precompiled {
+                    let uses_frame_arguments_index = precompiled.metadata.uses_frame_arguments_index;
+                    if let Some(payload) = payload {
+                        shared_data.storage.compile_input.set(CompileInput::Unparsed(payload));
+                    }
+                    if uses_frame_arguments_index {
+                        vm.record_frame_arguments_index_function(shared_data);
+                    }
+                    // NB: This stays the only reference to the code if nothing else holds the function.
+                    let executable = Arc::try_unwrap(precompiled)
+                        .map_or_else(|shared| shared.executable.clone(), |unique| unique.executable);
+                    return Ok(Executable::create_with_source_code(
+                        vm,
+                        executable,
+                        source_code.as_ref(),
+                    ));
                 }
-                // NB: This stays the only reference to the code if nothing else holds the function.
-                let executable = Arc::try_unwrap(precompiled)
-                    .map_or_else(|shared| shared.executable.clone(), |unique| unique.executable);
-                return Ok(Executable::create_with_source_code(
-                    vm,
-                    executable,
-                    source_code.as_ref(),
-                ));
+                payload.expect("can_use_precompiled is true when payload is None")
             }
             CompileInput::Unparsed(payload) => payload,
             CompileInput::None => panic!("a function that was not compiled yet knows how to compile"),
         };
         let started = shared_data.has_flushed_code().then(std::time::Instant::now);
-        let precompiled =
-            crate::compile::compile_function(&payload, builtin_abstract_operations_enabled, vm.native_stack_limit());
+        let precompiled = crate::compile::compile_function_with_options(
+            &payload,
+            builtin_abstract_operations_enabled,
+            allow_arguments_index_from_frame,
+            vm.native_stack_limit(),
+        );
         shared_data.storage.compile_input.set(CompileInput::Unparsed(payload));
         let Ok(precompiled) = precompiled else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::CallStackSizeExceeded, &[]);
         };
 
         shared_data.set_metadata(&precompiled.metadata);
+        if precompiled.metadata.uses_frame_arguments_index {
+            vm.record_frame_arguments_index_function(shared_data);
+        }
 
         let Some(started) = started else {
             return Ok(Executable::create_with_source_code(

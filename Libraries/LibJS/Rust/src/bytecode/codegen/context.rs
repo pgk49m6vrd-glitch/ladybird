@@ -107,6 +107,7 @@ pub struct Generator<'t> {
     pub(super) this_value_needs_resolution: bool,
     pub(super) enclosing_function_kind: FunctionKind,
     pub(super) builtin_abstract_operations_enabled: bool,
+    pub(super) allow_arguments_index_from_frame: bool,
     pub(super) eager_compile_direct_iifes: bool,
     pub(super) contains_direct_call_to_eval_in_non_strict_mode: bool,
     /// Whether the code makes private or variable environments, so that it starts with `EnterWithOwnEnvironments`.
@@ -194,6 +195,7 @@ impl<'t> Generator<'t> {
             this_value_needs_resolution: true,
             enclosing_function_kind: FunctionKind::Normal,
             builtin_abstract_operations_enabled: false,
+            allow_arguments_index_from_frame: true,
             eager_compile_direct_iifes: false,
             contains_direct_call_to_eval_in_non_strict_mode: false,
             keeps_own_environments: false,

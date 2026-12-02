@@ -4502,8 +4502,8 @@ asm_handler_GetArgument:
     b .Lasm_GetArgument.ssa_block_1
 1:
     ldr w1, [x28, #104]
-    cmp x0, x1
-    b.hs .Lasm_GetArgument.ssa_block_1
+    cmp w0, w1
+    b.ge .Lasm_GetArgument.ssa_block_1
     ldp w1, w2, [x28, #116]
     subs x1, x1, x2
     adds x1, x1, x0

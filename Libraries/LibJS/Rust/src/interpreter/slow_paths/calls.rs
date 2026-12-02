@@ -45,6 +45,7 @@ use crate::runtime::function_environment::FunctionEnvironment;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
 use crate::runtime::object::{Object, StackFrameInfo};
+use crate::runtime::object_prototype::ObjectPrototype;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -1151,17 +1152,39 @@ pub fn create_arguments(
 }
 
 /// `arguments[index]` of a function without an arguments object, for an index that is not one of a passed argument as
-/// an int32. The own properties of an arguments object and properties it would not find at all are read without one;
-/// anything else looks the property up on an arguments object made for this one read.
+/// an int32 (or after a cached arguments object was lazily materialized for this active frame). Own properties and
+/// non-observable `%Object.prototype%` properties are answered directly; hitting a custom `%Object.prototype%` accessor
+/// lazily materializes and caches a single arguments object for the frame, syncing mapped formal parameters across each
+/// access.
 pub fn get_argument(
     vm: &Vm,
     pc: u32,
     instruction: &op::GetArgument,
     values: &mut op::GetArgumentValues,
 ) -> SlowPathControl {
+    let context = running_execution_context(vm);
+    // If `%Object.prototype%` already has a custom accessor, or if `ToPropertyKey(values.index)` could run user code
+    // that defines one, leave JIT code before running `ToPropertyKey` so this frame finishes in the interpreter where
+    // `MATERIALIZED_FRAME_ARGUMENTS_BIT` redirects subsequent `GetArgument` / `GetArgumentCount` instructions.
+    if context.runs_jit_code.get() && (vm.object_prototype_has_custom_accessor() || values.index.is_object()) {
+        return SlowPathControl::continue_at(pc);
+    }
+
     let property_key = asm_try!(vm, pc, values.index.to_property_key(vm));
     let context = running_execution_context(vm);
-    let passed_arguments = &context.arguments()[..context.passed_argument_count.get() as usize];
+    if context.has_materialized_frame_arguments() {
+        let frame_id = context.frame_id.get();
+        debug_assert_ne!(frame_id, 0);
+        values.dst = asm_try!(
+            vm,
+            pc,
+            read_from_cached_frame_arguments_object(vm, context, frame_id, &property_key)
+        );
+        return SlowPathControl::continue_at(pc + op::GetArgument::LENGTH);
+    }
+
+    let passed_argument_count = context.passed_argument_count() as usize;
+    let passed_arguments = &context.arguments()[..passed_argument_count];
     let is_mapped = instruction.kind == ArgumentsKind::Mapped as u8;
     let function = || {
         context
@@ -1178,8 +1201,21 @@ pub fn get_argument(
     } else if property_key == vm.names.length {
         Some(Value::from_f64(passed_arguments.len() as f64))
     } else if property_key == vm.names.callee {
-        // NB: The callee of an unmapped arguments object is an accessor that throws, which the object made below runs.
-        is_mapped.then(|| Value::from_object(function()))
+        if is_mapped {
+            Some(Value::from_object(function()))
+        } else {
+            // Unmapped arguments' `callee` is `%ThrowTypeError%`, which always throws without inspecting `this`.
+            let throw_type_error = realm
+                .throw_type_error_accessor()
+                .getter()
+                .expect("%ThrowTypeError% accessor has a getter");
+            let value = asm_try!(
+                vm,
+                pc,
+                abstract_operations::call_function_object(vm, throw_type_error, Value::UNDEFINED, &[])
+            );
+            Some(value)
+        }
     } else if property_key == PropertyKey::from(vm.well_known_symbols().iterator) {
         Some(Value::from_object(realm.array_prototype_values_function()))
     } else {
@@ -1189,30 +1225,100 @@ pub fn get_argument(
         values.dst = value;
         return SlowPathControl::continue_at(pc + op::GetArgument::LENGTH);
     }
-    // FIXME: An accessor on %Object.prototype% gets a new unmapped arguments object as `this` at each read, not one
-    //        object for the whole call, and what it writes to that object (such as `this[0]` or `this.length`) does
-    //        not reach later reads of `arguments` or, in a function with mapped arguments, the parameters.
+
+    debug_assert!(!context.runs_jit_code.get());
+    let frame_id = vm.frame_id_of(context);
     let arguments_object = create_unmapped_arguments_object(vm, passed_arguments);
+    let mut mapped_indices = Vec::new();
     if is_mapped {
+        let callee = function();
         arguments_object.define_direct_property(
             vm,
             &vm.names.callee,
-            Value::from_object(function()),
+            Value::from_object(callee),
             PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE),
         );
+        if let Some(ecmascript_function) = as_ecmascript_function_object(callee) {
+            let mapped_count =
+                passed_argument_count.min(ecmascript_function.shared_data().formal_parameter_count() as usize);
+            mapped_indices.extend(0..mapped_count as u32);
+        }
     }
-    values.dst = asm_try!(vm, pc, arguments_object.get(vm, &property_key));
+    vm.insert_frame_arguments_object(frame_id, arguments_object, mapped_indices);
+    context.set_has_materialized_frame_arguments();
+
+    values.dst = asm_try!(
+        vm,
+        pc,
+        read_from_cached_frame_arguments_object(vm, context, frame_id, &property_key)
+    );
     SlowPathControl::continue_at(pc + op::GetArgument::LENGTH)
 }
 
+/// Syncs mapped formal parameters between `context.arguments()` and the lazily materialized arguments object cached for
+/// `frame_id`, reads `property_key`, and syncs any mutations (or unmappings) back into `context.arguments()`.
+pub(super) fn read_from_cached_frame_arguments_object(
+    vm: &Vm,
+    context: &ExecutionContext,
+    frame_id: u64,
+    property_key: &PropertyKey,
+) -> ThrowCompletionOr<Value> {
+    let arguments_object = vm
+        .frame_arguments_object(frame_id)
+        .expect("a frame with MATERIALIZED_FRAME_ARGUMENTS_BIT has a cached arguments object");
+    let mapped_indices = vm
+        .with_frame_arguments_entry(frame_id, |entry| entry.mapped_indices.clone())
+        .unwrap_or_default();
+    let arguments = context.arguments();
+    for index in mapped_indices {
+        if let Some(storage) = arguments_object.indexed_get(index)
+            && !storage.value.is_accessor()
+            && storage.attributes.is_writable()
+        {
+            arguments_object.indexed_put(index, arguments[index as usize].get(), storage.attributes);
+        }
+    }
+
+    let _sync_back = ScopeGuard::new(|| {
+        vm.with_frame_arguments_entry(frame_id, |entry| {
+            let arguments = context.arguments();
+            entry.mapped_indices.retain(|&index| {
+                let Some(storage) = entry.object.indexed_get(index) else {
+                    // Deleted from the arguments object -> unmapped per ES §10.4.4.5.
+                    return false;
+                };
+                if storage.value.is_accessor() {
+                    // Redefined as an accessor -> unmapped per ES §10.4.4.3.
+                    return false;
+                }
+                arguments[index as usize].set(storage.value);
+                // If redefined as non-writable data property, sync the new value once and unmap per ES §10.4.4.3.
+                storage.attributes.is_writable()
+            });
+        });
+    });
+
+    arguments_object.get(vm, property_key)
+}
+
 /// What a lookup of `property_key`, which is no own property, gets from %Object.prototype% of `realm`, the prototype of
-/// an arguments object, whose own prototype is null: undefined without the property, the value of a data property, and
-/// `None` for an accessor, which needs a receiver.
+/// an arguments object, whose own prototype is null: undefined without the property (or for a setter-only accessor),
+/// the value of a data property, `%Object.prototype%` for the intrinsic `__proto__` getter, and `None` for any other
+/// accessor, which needs a receiver.
 fn object_prototype_value(vm: &Vm, realm: Gc<Realm>, property_key: &PropertyKey) -> Option<Value> {
     match realm.object_prototype().storage_get(vm, property_key) {
         None => Some(Value::UNDEFINED),
         Some(entry) if !entry.value.is_accessor() => Some(entry.value),
-        Some(_) => None,
+        Some(entry) => {
+            let accessor = entry.value.as_accessor();
+            match accessor.getter() {
+                None => Some(Value::UNDEFINED),
+                Some(getter) if ObjectPrototype::is_proto_getter_function(vm, getter) => {
+                    Some(Value::from_object(realm.object_prototype()))
+                }
+                Some(_) => None,
+            }
+        }
     }
 }
 

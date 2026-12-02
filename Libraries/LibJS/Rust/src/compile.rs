@@ -1379,7 +1379,18 @@ pub fn compile_function(
     builtin_abstract_operations_enabled: bool,
     stack_limit: usize,
 ) -> Result<bytecode::executable_data::PrecompiledFunction, OutOfStack> {
-    if let Some(compiled) = payload.retained_code() {
+    compile_function_with_options(payload, builtin_abstract_operations_enabled, true, stack_limit)
+}
+
+pub fn compile_function_with_options(
+    payload: &FunctionPayload,
+    builtin_abstract_operations_enabled: bool,
+    allow_arguments_index_from_frame: bool,
+    stack_limit: usize,
+) -> Result<bytecode::executable_data::PrecompiledFunction, OutOfStack> {
+    if let Some(compiled) = payload.retained_code()
+        && (allow_arguments_index_from_frame || !compiled.metadata.uses_frame_arguments_index)
+    {
         return Ok(compiled.shared_copy());
     }
 
@@ -1392,12 +1403,16 @@ pub fn compile_function(
             payload.enclosing_environment_scope.clone(),
             &payload.enclosing_code,
             builtin_abstract_operations_enabled,
+            allow_arguments_index_from_frame,
             stack_limit,
         )
     })?;
 
-    // NB: Code with builtin abstract operations is only for the builtins of the engine, whatever asked for it.
-    if payload.script.retains_compiled_functions() && !builtin_abstract_operations_enabled {
+    // NB: Code with builtin abstract operations or VM-specific deoptimization is not cached on the shared script.
+    if payload.script.retains_compiled_functions()
+        && !builtin_abstract_operations_enabled
+        && allow_arguments_index_from_frame
+    {
         let mut retained = payload.compiled.lock().expect("nothing panics with the retained code");
         if retained.is_none() {
             *retained = Some(Arc::new(compiled.shared_copy()));

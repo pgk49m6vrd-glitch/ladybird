@@ -132,6 +132,24 @@ pub struct ExecutionContext {
 
 impl ExecutionContext {
     pub const NO_YIELD_CONTINUATION: u32 = u32::MAX;
+    /// Bit 31 of `passed_argument_count`, set on an active `GetArgument` frame once a cached
+    /// arguments object has been lazily materialized for it. Its signed `i32` view becomes
+    /// negative while its `u32` view exceeds `i32::MAX`, sending both `GetArgument` and
+    /// `GetArgumentCount` to their slow paths without adding checks to the fast paths.
+    pub const MATERIALIZED_FRAME_ARGUMENTS_BIT: u32 = 1 << 31;
+
+    pub fn passed_argument_count(&self) -> u32 {
+        self.passed_argument_count.get() & !Self::MATERIALIZED_FRAME_ARGUMENTS_BIT
+    }
+
+    pub fn has_materialized_frame_arguments(&self) -> bool {
+        self.passed_argument_count.get() & Self::MATERIALIZED_FRAME_ARGUMENTS_BIT != 0
+    }
+
+    pub fn set_has_materialized_frame_arguments(&self) {
+        self.passed_argument_count
+            .set(self.passed_argument_count.get() | Self::MATERIALIZED_FRAME_ARGUMENTS_BIT);
+    }
 }
 
 const _: () = assert!(align_of::<ExecutionContext>() == size_of::<Value>());
