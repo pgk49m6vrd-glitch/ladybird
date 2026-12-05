@@ -4,11 +4,24 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Atomic.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibWebCommon/StorageAPI/StorageKey.h>
 
 namespace Web::StorageAPI {
+
+static Atomic<bool> s_storage_disabled { false };
+
+bool storage_is_disabled()
+{
+    return s_storage_disabled.load(MemoryOrder::memory_order_relaxed);
+}
+
+void set_storage_disabled(bool disabled)
+{
+    s_storage_disabled.store(disabled, MemoryOrder::memory_order_relaxed);
+}
 
 StorageKey obtain_a_storage_key_for_non_storage_purposes(URL::Origin const& origin)
 {
@@ -31,7 +44,9 @@ Optional<StorageKey> obtain_a_storage_key(URL::Origin const& origin)
     if (key.origin.is_opaque())
         return {};
 
-    // FIXME: 3. If the user has disabled storage, then return failure.
+    // 3. If the user has disabled storage, then return failure.
+    if (storage_is_disabled())
+        return {};
 
     // 4. Return key.
     return key;

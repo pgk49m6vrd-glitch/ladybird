@@ -33,6 +33,35 @@ ErrorOr<Web::HTML::OpenerPolicy> decode(Decoder& decoder)
 }
 
 template<>
+ErrorOr<void> encode(Encoder& encoder, Web::HTML::COOPViolationReport const& report)
+{
+    TRY(encoder.encode(report.disposition));
+    TRY(encoder.encode(report.type));
+    TRY(encoder.encode(report.reporting_endpoint));
+    TRY(encoder.encode(report.effective_policy));
+    TRY(encoder.encode(report.report_url));
+    TRY(encoder.encode(report.previous_response_url));
+    TRY(encoder.encode(report.next_response_url));
+    TRY(encoder.encode(report.referrer));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::COOPViolationReport> decode(Decoder& decoder)
+{
+    return Web::HTML::COOPViolationReport {
+        .disposition = TRY(decoder.decode<Web::HTML::COOPViolationReportDisposition>()),
+        .type = TRY(decoder.decode<Web::HTML::COOPViolationReportType>()),
+        .reporting_endpoint = TRY(decoder.decode<Utf16String>()),
+        .effective_policy = TRY(decoder.decode<String>()),
+        .report_url = TRY(decoder.decode<URL::URL>()),
+        .previous_response_url = TRY(decoder.decode<Optional<String>>()),
+        .next_response_url = TRY(decoder.decode<Optional<String>>()),
+        .referrer = TRY(decoder.decode<Optional<String>>()),
+    };
+}
+
+template<>
 ErrorOr<void> encode(Encoder& encoder, Web::HTML::OpenerPolicyEnforcementResult const& result)
 {
     TRY(encoder.encode(result.needs_a_browsing_context_group_switch));
@@ -41,6 +70,7 @@ ErrorOr<void> encode(Encoder& encoder, Web::HTML::OpenerPolicyEnforcementResult 
     TRY(encoder.encode(result.origin));
     TRY(encoder.encode(result.opener_policy));
     TRY(encoder.encode(result.current_context_is_navigation_source));
+    TRY(encoder.encode(result.violation_reports));
     return {};
 }
 
@@ -54,6 +84,7 @@ ErrorOr<Web::HTML::OpenerPolicyEnforcementResult> decode(Decoder& decoder)
         .origin = TRY(decoder.decode<URL::Origin>()),
         .opener_policy = TRY(decoder.decode<Web::HTML::OpenerPolicy>()),
         .current_context_is_navigation_source = TRY(decoder.decode<bool>()),
+        .violation_reports = TRY(decoder.decode<Vector<Web::HTML::COOPViolationReport>>()),
     };
 }
 

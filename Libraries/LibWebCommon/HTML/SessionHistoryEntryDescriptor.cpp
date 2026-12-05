@@ -174,9 +174,32 @@ ErrorOr<Web::HTML::PendingSessionHistoryEntryDescriptor> IPC::decode(Decoder& de
 }
 
 template<>
+ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::RestorableScrollableRegion const& region)
+{
+    TRY(encoder.encode(region.tree_path));
+    TRY(encoder.encode(region.element_id));
+    TRY(encoder.encode(region.scroll_position));
+    return {};
+}
+
+template<>
+ErrorOr<Web::HTML::RestorableScrollableRegion> IPC::decode(Decoder& decoder)
+{
+    auto tree_path = TRY(decoder.decode<Vector<u32>>());
+    auto element_id = TRY(decoder.decode<Optional<Utf16String>>());
+    auto scroll_position = TRY(decoder.decode<Web::CSSPixelPoint>());
+    return Web::HTML::RestorableScrollableRegion {
+        .tree_path = move(tree_path),
+        .element_id = move(element_id),
+        .scroll_position = scroll_position,
+    };
+}
+
+template<>
 ErrorOr<void> IPC::encode(Encoder& encoder, Web::HTML::SessionHistoryEntryScrollPositionData const& scroll_position_data)
 {
     TRY(encoder.encode(scroll_position_data.viewport_scroll_position));
+    TRY(encoder.encode(scroll_position_data.scrollable_regions));
     return {};
 }
 
@@ -184,8 +207,10 @@ template<>
 ErrorOr<Web::HTML::SessionHistoryEntryScrollPositionData> IPC::decode(Decoder& decoder)
 {
     auto viewport_scroll_position = TRY(decoder.decode<Optional<Web::CSSPixelPoint>>());
+    auto scrollable_regions = TRY(decoder.decode<Vector<Web::HTML::RestorableScrollableRegion>>());
     return Web::HTML::SessionHistoryEntryScrollPositionData {
         .viewport_scroll_position = move(viewport_scroll_position),
+        .scrollable_regions = move(scrollable_regions),
     };
 }
 

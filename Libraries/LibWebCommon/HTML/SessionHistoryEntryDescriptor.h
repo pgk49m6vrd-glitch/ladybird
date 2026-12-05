@@ -68,9 +68,24 @@ struct SessionHistoryDocumentStateDescriptor {
 };
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#she-scroll-position
+struct RestorableScrollableRegion {
+    Vector<u32> tree_path;
+    Optional<Utf16String> element_id;
+    CSSPixelPoint scroll_position;
+
+    bool operator==(RestorableScrollableRegion const&) const = default;
+};
+
 struct SessionHistoryEntryScrollPositionData {
-    // FIXME: Track all restorable scrollable regions. Currently only the viewport is persisted.
     Optional<CSSPixelPoint> viewport_scroll_position;
+    Vector<RestorableScrollableRegion> scrollable_regions;
+
+    bool has_any_scroll_position() const
+    {
+        return viewport_scroll_position.has_value() || !scrollable_regions.is_empty();
+    }
+
+    bool operator==(SessionHistoryEntryScrollPositionData const&) const = default;
 };
 
 struct SessionHistoryEntryPersistedState {
@@ -139,6 +154,12 @@ WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::PendingSessionHistoryEnt
 
 template<>
 WEBCOMMON_API ErrorOr<Web::HTML::PendingSessionHistoryEntryDescriptor> decode(Decoder&);
+
+template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::RestorableScrollableRegion const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::RestorableScrollableRegion> decode(Decoder&);
 
 template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::SessionHistoryEntryScrollPositionData const&);

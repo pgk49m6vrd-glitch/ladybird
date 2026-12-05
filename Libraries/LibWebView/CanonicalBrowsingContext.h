@@ -72,6 +72,10 @@ public:
     // https://html.spec.whatwg.org/multipage/document-sequences.html#a-browsing-context-is-discarded
     bool has_been_discarded() const { return m_active_document.is_null(); }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-initial-url
+    Optional<URL::URL> const& initial_url() const { return m_initial_url; }
+    void set_initial_url(URL::URL url) { m_initial_url = move(url); }
+
     RefPtr<CanonicalBrowsingContextGroup> group() const;
     void set_group(Badge<CanonicalBrowsingContextGroup>, CanonicalBrowsingContextGroup*);
 
@@ -100,6 +104,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/document-sequences.html#tlbc-group
     RefPtr<CanonicalBrowsingContextGroup> m_group;
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-initial-url
+    Optional<URL::URL> m_initial_url;
 };
 
 WEBVIEW_API Web::HTML::SandboxingFlagSet determine_the_creation_sandboxing_flags(CanonicalBrowsingContext const&, Optional<Web::HTML::ReplicatedContainerState const&> embedder);

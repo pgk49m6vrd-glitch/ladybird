@@ -318,6 +318,13 @@ void NavigationLoader::obtain_the_response_policies(CanonicalNavigable const& na
         //     document, lets that process add a browsing context group switch but not withhold one. Only the switch
         //     flags are taken from this result.
         auto const& active_document = navigable.active_document();
+        auto const& active_browsing_context = navigable.active_browsing_context();
+        auto initial_url = active_browsing_context.initial_url();
+        auto group = active_browsing_context.group();
+        auto group_has_multiple_contexts = group && group->browsing_context_set().size() > 1;
+        Optional<URL::URL> referrer;
+        if (auto const* referrer_url = m_request.history_entry.document_state.request_referrer.get_pointer<URL::URL>())
+            referrer = *referrer_url;
         Web::HTML::OpenerPolicyEnforcementResult active_document_coop_enforcement_result {
             .needs_a_browsing_context_group_switch = false,
             .would_need_a_browsing_context_group_switch_due_to_report_only = false,
@@ -326,10 +333,20 @@ void NavigationLoader::obtain_the_response_policies(CanonicalNavigable const& na
             .opener_policy = active_document.opener_policy(),
             .current_context_is_navigation_source = false,
         };
-        auto coop_enforcement_result = Web::HTML::enforce_a_responses_opener_policy(active_document.is_initial_about_blank(), response_url, navigation_params->origin, response_coop, active_document_coop_enforcement_result);
+        auto coop_enforcement_result = Web::HTML::enforce_a_responses_opener_policy(
+            active_document.is_initial_about_blank(),
+            initial_url,
+            group_has_multiple_contexts,
+            response_url,
+            navigation_params->origin,
+            response_coop,
+            active_document_coop_enforcement_result,
+            referrer);
         navigation_params->coop_enforcement_result.opener_policy = response_coop;
         navigation_params->coop_enforcement_result.needs_a_browsing_context_group_switch |= coop_enforcement_result.needs_a_browsing_context_group_switch;
         navigation_params->coop_enforcement_result.would_need_a_browsing_context_group_switch_due_to_report_only |= coop_enforcement_result.would_need_a_browsing_context_group_switch_due_to_report_only;
+        for (auto& report : coop_enforcement_result.violation_reports)
+            navigation_params->coop_enforcement_result.violation_reports.append(move(report));
     }
 
     navigation_params->opener_policy = response_coop;

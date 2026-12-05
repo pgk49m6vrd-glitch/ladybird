@@ -95,9 +95,118 @@ bool check_if_enforcing_report_only_coop_would_require_a_browsing_context_group_
     return false;
 }
 
+// https://html.spec.whatwg.org/multipage/origin.html#coop-serialize-value
+static String serialize_opener_policy_value(OpenerPolicyValue value)
+{
+    switch (value) {
+    case OpenerPolicyValue::UnsafeNone:
+        return "unsafe-none"_string;
+    case OpenerPolicyValue::SameOriginAllowPopups:
+        return "same-origin-allow-popups"_string;
+    case OpenerPolicyValue::SameOrigin:
+        return "same-origin"_string;
+    case OpenerPolicyValue::SameOriginPlusCOEP:
+        return "same-origin-plus-coep"_string;
+    case OpenerPolicyValue::NoopenerAllowPopups:
+        return "noopener-allow-popups"_string;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+// https://html.spec.whatwg.org/multipage/origin.html#coop-sanitize-url-report
+static String sanitize_url_for_coop_report(URL::URL const& url)
+{
+    return url.serialize(URL::ExcludeFragment::Yes);
+}
+
+// https://html.spec.whatwg.org/multipage/origin.html#coop-violation-navigation-to
+static void queue_coop_violation_report_navigating_to_response(
+    Vector<COOPViolationReport>& reports,
+    OpenerPolicy const& coop,
+    COOPViolationReportDisposition disposition,
+    URL::URL const& coop_url,
+    URL::URL const& previous_response_url,
+    URL::Origin const& coop_origin,
+    URL::Origin const& previous_response_origin,
+    Optional<URL::URL> const& referrer)
+{
+    auto const& endpoint = disposition == COOPViolationReportDisposition::Enforce
+        ? coop.reporting_endpoint
+        : coop.report_only_reporting_endpoint;
+    if (!endpoint.has_value())
+        return;
+
+    auto policy_value = disposition == COOPViolationReportDisposition::Enforce
+        ? coop.value
+        : coop.report_only_value;
+
+    Optional<String> sanitized_previous_url;
+    if (coop_origin.is_same_origin(previous_response_origin))
+        sanitized_previous_url = sanitize_url_for_coop_report(previous_response_url);
+
+    Optional<String> sanitized_referrer;
+    if (referrer.has_value())
+        sanitized_referrer = sanitize_url_for_coop_report(*referrer);
+
+    reports.append(COOPViolationReport {
+        .disposition = disposition,
+        .type = COOPViolationReportType::NavigationToResponse,
+        .reporting_endpoint = *endpoint,
+        .effective_policy = serialize_opener_policy_value(policy_value),
+        .report_url = coop_url,
+        .previous_response_url = move(sanitized_previous_url),
+        .next_response_url = {},
+        .referrer = move(sanitized_referrer),
+    });
+}
+
+// https://html.spec.whatwg.org/multipage/origin.html#coop-violation-navigation-from
+static void queue_coop_violation_report_navigating_from_response(
+    Vector<COOPViolationReport>& reports,
+    OpenerPolicy const& coop,
+    COOPViolationReportDisposition disposition,
+    URL::URL const& coop_url,
+    URL::URL const& next_response_url,
+    URL::Origin const& coop_origin,
+    URL::Origin const& next_response_origin,
+    bool is_coop_response_navigation_source)
+{
+    auto const& endpoint = disposition == COOPViolationReportDisposition::Enforce
+        ? coop.reporting_endpoint
+        : coop.report_only_reporting_endpoint;
+    if (!endpoint.has_value())
+        return;
+
+    auto policy_value = disposition == COOPViolationReportDisposition::Enforce
+        ? coop.value
+        : coop.report_only_value;
+
+    Optional<String> sanitized_next_url;
+    if (coop_origin.is_same_origin(next_response_origin) || is_coop_response_navigation_source)
+        sanitized_next_url = sanitize_url_for_coop_report(next_response_url);
+
+    reports.append(COOPViolationReport {
+        .disposition = disposition,
+        .type = COOPViolationReportType::NavigationFromResponse,
+        .reporting_endpoint = *endpoint,
+        .effective_policy = serialize_opener_policy_value(policy_value),
+        .report_url = coop_url,
+        .previous_response_url = {},
+        .next_response_url = move(sanitized_next_url),
+        .referrer = {},
+    });
+}
+
 // https://html.spec.whatwg.org/multipage/origin.html#coop-enforce
-// NB: browsingContext is given as whether its active document is initial about:blank, which is all these steps read of it.
-OpenerPolicyEnforcementResult enforce_a_responses_opener_policy(bool is_initial_about_blank, URL::URL const& response_url, URL::Origin const& response_origin, OpenerPolicy const& response_coop, OpenerPolicyEnforcementResult const& current_coop_enforcement_result)
+OpenerPolicyEnforcementResult enforce_a_responses_opener_policy(
+    bool is_initial_about_blank,
+    Optional<URL::URL>& browsing_context_initial_url,
+    bool browsing_context_group_has_multiple_contexts,
+    URL::URL const& response_url,
+    URL::Origin const& response_origin,
+    OpenerPolicy const& response_coop,
+    OpenerPolicyEnforcementResult const& current_coop_enforcement_result,
+    Optional<URL::URL> const& referrer)
 {
     // 1. Let newCOOPEnforcementResult be a new opener policy enforcement result with
     //    - needs a browsing context group switch: currentCOOPEnforcementResult's needs a browsing context group switch
@@ -114,11 +223,14 @@ OpenerPolicyEnforcementResult enforce_a_responses_opener_policy(bool is_initial_
         .origin = response_origin,
         .opener_policy = response_coop,
         .current_context_is_navigation_source = true,
+        .violation_reports = current_coop_enforcement_result.violation_reports,
     };
 
     // 2. Let isInitialAboutBlank be browsingContext's active document's is initial about:blank.
-    // FIXME: 3. If isInitialAboutBlank is true and browsingContext's initial URL is null, set browsingContext's initial URL
-    //           to responseURL.
+    // 3. If isInitialAboutBlank is true and browsingContext's initial URL is null, set browsingContext's initial URL
+    //    to responseURL.
+    if (is_initial_about_blank && !browsing_context_initial_url.has_value())
+        browsing_context_initial_url = response_url;
 
     // 4. If the result of checking if COOP values require a browsing context group switch given isInitialAboutBlank,
     //    responseOrigin, currentCOOPEnforcementResult's origin, responseCOOP's value, and
@@ -127,14 +239,35 @@ OpenerPolicyEnforcementResult enforce_a_responses_opener_policy(bool is_initial_
         // 1. Set newCOOPEnforcementResult's needs a browsing context group switch to true.
         new_coop_enforcement_result.needs_a_browsing_context_group_switch = true;
 
-        // FIXME: 2. If browsingContext's group's browsing context set's size is greater than 1:
-        //           1. Queue a violation report for browsing context group switch when navigating to a COOP response
-        //              with responseCOOP, "enforce", responseURL, currentCOOPEnforcementResult's url,
-        //              currentCOOPEnforcementResult's origin, responseOrigin, and referrer.
-        //           2. Queue a violation report for browsing context group switch when navigating away from a COOP
-        //              response with currentCOOPEnforcementResult's opener policy, "enforce",
-        //              currentCOOPEnforcementResult's url, responseURL, currentCOOPEnforcementResult's origin,
-        //              responseOrigin, and currentCOOPEnforcementResult's current context is navigation source.
+        // 2. If browsingContext's group's browsing context set's size is greater than 1:
+        if (browsing_context_group_has_multiple_contexts) {
+            // 1. Queue a violation report for browsing context group switch when navigating to a COOP response
+            //    with responseCOOP, "enforce", responseURL, currentCOOPEnforcementResult's url,
+            //    currentCOOPEnforcementResult's origin, responseOrigin, and referrer.
+            queue_coop_violation_report_navigating_to_response(
+                new_coop_enforcement_result.violation_reports,
+                response_coop,
+                COOPViolationReportDisposition::Enforce,
+                response_url,
+                current_coop_enforcement_result.url,
+                response_origin,
+                current_coop_enforcement_result.origin,
+                referrer);
+
+            // 2. Queue a violation report for browsing context group switch when navigating away from a COOP
+            //    response with currentCOOPEnforcementResult's opener policy, "enforce",
+            //    currentCOOPEnforcementResult's url, responseURL, currentCOOPEnforcementResult's origin,
+            //    responseOrigin, and currentCOOPEnforcementResult's current context is navigation source.
+            queue_coop_violation_report_navigating_from_response(
+                new_coop_enforcement_result.violation_reports,
+                current_coop_enforcement_result.opener_policy,
+                COOPViolationReportDisposition::Enforce,
+                current_coop_enforcement_result.url,
+                response_url,
+                current_coop_enforcement_result.origin,
+                response_origin,
+                current_coop_enforcement_result.current_context_is_navigation_source);
+        }
     }
 
     // 5. If the result of checking if enforcing report-only COOP would require a browsing context group switch given
@@ -144,14 +277,35 @@ OpenerPolicyEnforcementResult enforce_a_responses_opener_policy(bool is_initial_
         // 1. Set newCOOPEnforcementResult's would need a browsing context group switch due to report-only to true.
         new_coop_enforcement_result.would_need_a_browsing_context_group_switch_due_to_report_only = true;
 
-        // FIXME: 2. If browsingContext's group's browsing context set's size is greater than 1:
-        //           1. Queue a violation report for browsing context group switch when navigating to a COOP response
-        //              with responseCOOP, "reporting", responseURL, currentCOOPEnforcementResult's url,
-        //              currentCOOPEnforcementResult's origin, responseOrigin, and referrer.
-        //           2. Queue a violation report for browsing context group switch when navigating away from a COOP
-        //              response with currentCOOPEnforcementResult's opener policy, "reporting",
-        //              currentCOOPEnforcementResult's url, responseURL, currentCOOPEnforcementResult's origin,
-        //              responseOrigin, and currentCOOPEnforcementResult's current context is navigation source.
+        // 2. If browsingContext's group's browsing context set's size is greater than 1:
+        if (browsing_context_group_has_multiple_contexts) {
+            // 1. Queue a violation report for browsing context group switch when navigating to a COOP response
+            //    with responseCOOP, "reporting", responseURL, currentCOOPEnforcementResult's url,
+            //    currentCOOPEnforcementResult's origin, responseOrigin, and referrer.
+            queue_coop_violation_report_navigating_to_response(
+                new_coop_enforcement_result.violation_reports,
+                response_coop,
+                COOPViolationReportDisposition::Reporting,
+                response_url,
+                current_coop_enforcement_result.url,
+                response_origin,
+                current_coop_enforcement_result.origin,
+                referrer);
+
+            // 2. Queue a violation report for browsing context group switch when navigating away from a COOP
+            //    response with currentCOOPEnforcementResult's opener policy, "reporting",
+            //    currentCOOPEnforcementResult's url, responseURL, currentCOOPEnforcementResult's origin,
+            //    responseOrigin, and currentCOOPEnforcementResult's current context is navigation source.
+            queue_coop_violation_report_navigating_from_response(
+                new_coop_enforcement_result.violation_reports,
+                current_coop_enforcement_result.opener_policy,
+                COOPViolationReportDisposition::Reporting,
+                current_coop_enforcement_result.url,
+                response_url,
+                current_coop_enforcement_result.origin,
+                response_origin,
+                current_coop_enforcement_result.current_context_is_navigation_source);
+        }
     }
 
     // 6. Return newCOOPEnforcementResult.

@@ -83,6 +83,10 @@ public:
     SandboxingFlagSet popup_sandboxing_flag_set() const { return m_popup_sandboxing_flag_set; }
     void set_popup_sandboxing_flag_set(SandboxingFlagSet value) { m_popup_sandboxing_flag_set = value; }
 
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-initial-url
+    Optional<URL::URL> const& initial_url() const { return m_initial_url; }
+    void set_initial_url(URL::URL url) { m_initial_url = move(url); }
+
 private:
     explicit BrowsingContext(GC::Ref<Page>);
 
@@ -118,6 +122,9 @@ private:
 
     // https://html.spec.whatwg.org/multipage/browsers.html#tlbc-group
     Optional<u64> m_browsing_context_group_id;
+
+    // https://html.spec.whatwg.org/multipage/document-sequences.html#browsing-context-initial-url
+    Optional<URL::URL> m_initial_url;
 };
 
 SandboxingFlagSet determine_the_creation_sandboxing_flags(BrowsingContext const&, GC::Ptr<DOM::Element> embedder);

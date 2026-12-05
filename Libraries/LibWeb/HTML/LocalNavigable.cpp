@@ -1372,6 +1372,61 @@ void LocalNavigable::notify_navigation_observers_navigation_complete()
     }
 }
 
+static void collect_restorable_scrollable_regions_in_subtree(DOM::Node const& parent, Vector<u32>& current_path, Vector<RestorableScrollableRegion>& regions)
+{
+    u32 child_index = 0;
+    for (auto const* child = parent.first_child(); child; child = child->next_sibling(), ++child_index) {
+        current_path.append(child_index);
+        if (auto const* element = as_if<DOM::Element>(*child)) {
+            auto offset = element->scroll_offset({});
+            if (offset != CSSPixelPoint { 0, 0 }) {
+                auto element_id = element->attribute(HTML::AttributeNames::id);
+                if (element_id.has_value() && element_id->is_empty())
+                    element_id.clear();
+                regions.append(RestorableScrollableRegion {
+                    .tree_path = current_path,
+                    .element_id = move(element_id),
+                    .scroll_position = offset,
+                });
+            }
+        }
+        collect_restorable_scrollable_regions_in_subtree(*child, current_path, regions);
+        current_path.take_last();
+    }
+}
+
+static Vector<RestorableScrollableRegion> collect_restorable_scrollable_regions(DOM::Document const& document)
+{
+    Vector<RestorableScrollableRegion> regions;
+    Vector<u32> current_path;
+    collect_restorable_scrollable_regions_in_subtree(document, current_path, regions);
+    return regions;
+}
+
+static GC::Ptr<DOM::Element> find_restorable_scrollable_element(DOM::Document& document, RestorableScrollableRegion const& region)
+{
+    if (region.element_id.has_value() && !region.element_id->is_empty()) {
+        if (auto element = document.get_element_by_id(*region.element_id))
+            return element;
+    }
+
+    DOM::Node* node = &document;
+    for (auto target_index : region.tree_path) {
+        u32 current_index = 0;
+        DOM::Node* matched_child = nullptr;
+        for (auto* child = node->first_child(); child; child = child->next_sibling(), ++current_index) {
+            if (current_index == target_index) {
+                matched_child = child;
+                break;
+            }
+        }
+        if (!matched_child)
+            return nullptr;
+        node = matched_child;
+    }
+    return as_if<DOM::Element>(node);
+}
+
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#save-persisted-state
 void LocalNavigable::save_persisted_state_to_active_session_history_entry()
 {
@@ -1383,6 +1438,10 @@ void LocalNavigable::save_persisted_state_to_active_session_history_entry()
     //    restorable scrollable regions.
     auto scroll_position_data = entry->scroll_position_data();
     scroll_position_data.viewport_scroll_position = viewport_scroll_offset();
+    if (auto document = active_document())
+        scroll_position_data.scrollable_regions = collect_restorable_scrollable_regions(*document);
+    else
+        scroll_position_data.scrollable_regions.clear();
     entry->set_scroll_position_data(move(scroll_position_data));
 
     // FIXME: 2. Optionally, update entry's persisted user state.
@@ -1416,7 +1475,7 @@ void LocalNavigable::schedule_persisted_state_restoration_retry(SessionHistoryEn
     if (!document || !document_state || document->readiness() == DocumentReadyState::Complete)
         return;
     if (entry.scroll_restoration_mode() != ScrollRestorationMode::Auto
-        || !entry.scroll_position_data().viewport_scroll_position.has_value()) {
+        || !entry.scroll_position_data().has_any_scroll_position()) {
         return;
     }
     m_pending_persisted_state_restoration = PendingPersistedStateRestoration {
@@ -1458,17 +1517,27 @@ static CSSPixelPoint viewport_scroll_offset_in_scroll_range(DOM::Document& docum
 void LocalNavigable::restore_scroll_position_data(SessionHistoryEntry const& entry)
 {
     auto const& scroll_position_data = entry.scroll_position_data();
-    if (!scroll_position_data.viewport_scroll_position.has_value())
+    if (!scroll_position_data.has_any_scroll_position())
         return;
     auto document = active_document();
     if (!document)
         return;
 
     // FIXME: If the document has been scrolled by the user, return.
-    auto scroll_offset = viewport_scroll_offset_in_scroll_range(*document, *scroll_position_data.viewport_scroll_position);
-    Web::AsyncScrollNodeStableID viewport_stable_node_id { .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::Viewport };
-    if (!store_scroll_offset(viewport_stable_node_id, scroll_offset, Painting::CompositorScrollRequest::ProgrammaticJump) && has_compositor_context())
-        request_scroll_jump(viewport_stable_node_id, ScrollTrigger::Programmatic);
+    if (scroll_position_data.viewport_scroll_position.has_value()) {
+        auto scroll_offset = viewport_scroll_offset_in_scroll_range(*document, *scroll_position_data.viewport_scroll_position);
+        Web::AsyncScrollNodeStableID viewport_stable_node_id { .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::Viewport };
+        if (!store_scroll_offset(viewport_stable_node_id, scroll_offset, Painting::CompositorScrollRequest::ProgrammaticJump) && has_compositor_context())
+            request_scroll_jump(viewport_stable_node_id, ScrollTrigger::Programmatic);
+    }
+
+    for (auto const& region : scroll_position_data.scrollable_regions) {
+        auto element = find_restorable_scrollable_element(*document, region);
+        if (!element)
+            continue;
+        Web::AsyncScrollNodeStableID element_stable_node_id { .node_id = element->unique_id(), .kind = Web::AsyncScrollNodeKind::Element };
+        store_scroll_offset_in_scroll_range(element_stable_node_id, region.scroll_position, Painting::CompositorScrollRequest::ProgrammaticJump);
+    }
 }
 
 void LocalNavigable::clamp_viewport_scroll_offset()
@@ -2506,7 +2575,22 @@ static void perform_navigation_params_fetch(JS::Realm& realm, GC::Ref<Navigation
             // 2. Set coopEnforcementResult to the result of enforcing the response's opener policy given navigable's active browsing context,
             //    response's URL, responseOrigin, responseCOOP, coopEnforcementResult, and request's referrer.
             auto const& active_document = *state_holder->navigable->active_document();
-            state_holder->coop_enforcement_result = enforce_a_responses_opener_policy(active_document.is_initial_about_blank(), state_holder->response->url().value(), *state_holder->response_origin, state_holder->response_coop, state_holder->coop_enforcement_result);
+            auto active_browsing_context = state_holder->navigable->active_browsing_context();
+            auto initial_url = active_browsing_context ? active_browsing_context->initial_url() : Optional<URL::URL> {};
+            Optional<URL::URL> referrer;
+            if (auto const* referrer_url = state_holder->request->referrer().template get_pointer<URL::URL>())
+                referrer = *referrer_url;
+            state_holder->coop_enforcement_result = enforce_a_responses_opener_policy(
+                active_document.is_initial_about_blank(),
+                initial_url,
+                state_holder->request->browsing_context_group_has_multiple_contexts(),
+                state_holder->response->url().value(),
+                *state_holder->response_origin,
+                state_holder->response_coop,
+                state_holder->coop_enforcement_result,
+                referrer);
+            if (active_browsing_context && initial_url.has_value())
+                active_browsing_context->set_initial_url(*initial_url);
 
             // 3. If finalSandboxFlags is not empty and responseCOOP's value is not "unsafe-none", then set response to an appropriate network error and break.
             // NOTE: This results in a network error as one cannot simultaneously provide a clean slate to a response
@@ -2719,7 +2803,14 @@ static void create_navigation_params_by_fetching(
         request->set_method("POST"sv);
 
         // 2. Set request's body to documentResource's request body.
-        request->set_body(document_resource.get<POSTResource>().request_body.value());
+        // If documentResource's request body is failure, fail the navigation rather than sending a partial POST.
+        if (post_resource->request_body.has<POSTResource::Failure>()) {
+            auto result = realm.heap().allocate<InternalNavigationResult>();
+            result->navigation_params = LocalNavigable::NullOrError { "POST request body failed to serialize"_utf16 };
+            completion_steps->function()(*result);
+            return;
+        }
+        request->set_body(post_resource->request_body.get<ByteBuffer>());
 
         // 3. Set `Content-Type` to documentResource's request content-type in request's header list.
         auto request_content_type = [&]() {

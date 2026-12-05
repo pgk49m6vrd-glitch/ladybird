@@ -19,10 +19,13 @@ namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#post-resource
 struct POSTResource {
+    struct Failure {
+        bool operator==(Failure const&) const = default;
+    };
+
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#post-resource-request-body
     // A request body, a byte sequence or failure.
-    // FIXME: Change type to hold failure state.
-    Optional<ByteBuffer> request_body;
+    Variant<ByteBuffer, Failure> request_body { Failure {} };
 
     enum class RequestContentType {
         ApplicationXWWWFormUrlencoded,

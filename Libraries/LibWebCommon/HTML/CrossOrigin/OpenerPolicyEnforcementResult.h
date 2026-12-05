@@ -6,11 +6,39 @@
 
 #pragma once
 
+#include <AK/Optional.h>
+#include <AK/String.h>
+#include <AK/Utf16String.h>
+#include <AK/Vector.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 
 namespace Web::HTML {
+
+enum class COOPViolationReportDisposition : u8 {
+    Enforce,
+    Reporting,
+};
+
+enum class COOPViolationReportType : u8 {
+    NavigationToResponse,
+    NavigationFromResponse,
+};
+
+// https://html.spec.whatwg.org/multipage/origin.html#coop-violation-reporting
+struct COOPViolationReport {
+    COOPViolationReportDisposition disposition { COOPViolationReportDisposition::Enforce };
+    COOPViolationReportType type { COOPViolationReportType::NavigationToResponse };
+    Utf16String reporting_endpoint;
+    String effective_policy;
+    URL::URL report_url;
+    Optional<String> previous_response_url;
+    Optional<String> next_response_url;
+    Optional<String> referrer;
+
+    bool operator==(COOPViolationReport const&) const = default;
+};
 
 // https://html.spec.whatwg.org/multipage/origin.html#coop-enforcement-result
 struct OpenerPolicyEnforcementResult {
@@ -31,6 +59,9 @@ struct OpenerPolicyEnforcementResult {
 
     // A boolean current context is navigation source.
     bool current_context_is_navigation_source { false };
+
+    // Violation reports generated while enforcing opener policy across this navigation.
+    Vector<COOPViolationReport> violation_reports {};
 };
 
 }

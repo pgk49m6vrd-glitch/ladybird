@@ -171,6 +171,12 @@ template<>
 WEBCOMMON_API ErrorOr<Web::HTML::OpenerPolicy> decode(Decoder&);
 
 template<>
+WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::COOPViolationReport const&);
+
+template<>
+WEBCOMMON_API ErrorOr<Web::HTML::COOPViolationReport> decode(Decoder&);
+
+template<>
 WEBCOMMON_API ErrorOr<void> encode(Encoder&, Web::HTML::OpenerPolicyEnforcementResult const&);
 
 template<>

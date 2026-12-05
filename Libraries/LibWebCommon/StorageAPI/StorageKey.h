@@ -37,6 +37,9 @@ struct StorageKey {
     }
 };
 
+WEBCOMMON_API bool storage_is_disabled();
+WEBCOMMON_API void set_storage_disabled(bool);
+
 WEBCOMMON_API StorageKey obtain_a_storage_key_for_non_storage_purposes(URL::Origin const&);
 
 // Steps 2 to 4 of "obtain a storage key", for a caller that has the environment's origin in hand. Every process
