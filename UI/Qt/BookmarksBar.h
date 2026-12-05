@@ -94,6 +94,7 @@ private:
 
     bool m_has_been_built { false };
     QPointer<QMenu> m_context_menu;
+    QPointer<QMenu> m_context_menu_dropdown;
 
     void report_context_menu_item() const;
 

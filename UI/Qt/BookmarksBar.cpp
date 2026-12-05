@@ -635,6 +635,13 @@ bool BookmarksBar::eventFilter(QObject* object, QEvent* event)
         }
     }
 
+    if (m_context_menu_dropdown && event->type() == QEvent::Close) {
+        if (auto* menu = as_if<QMenu>(object); menu && is_menu_or_parent_of(*menu, m_context_menu_dropdown)) {
+            event->ignore();
+            return true;
+        }
+    }
+
     if (auto* menu = m_pressed_menu ? as_if<QMenu>(object) : nullptr) {
         if (event->type() == QEvent::Hide && menu == m_pressed_menu)
             cancel_press();
@@ -1367,9 +1374,6 @@ bool BookmarksBar::handle_middle_mouse_click(QMouseEvent* event, QObject* item)
 
 bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
 {
-    // FIXME: The menus below should use execute_context_menu_later() instead to use native context menus on macOS.
-    //        However, more work is needed to ensure that opened bookmark folders do not disappear when the native menu
-    //        is shown.
     if (!current_view())
         return true;
 
@@ -1388,7 +1392,7 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
         m_selected_bookmark_menu_parent_folder_id = {};
         report_context_menu_item();
 
-        replace_context_menu(m_context_menu, *this, Application::bookmarks().bookmarks_bar_context_menu()).popup(position);
+        execute_context_menu_later(m_context_menu, *this, Application::bookmarks().bookmarks_bar_context_menu(), position);
     } else if (auto* button = as_if<QToolButton>(item)) {
         extract_item_properties(button->defaultAction());
         auto* menu = context_menu_for_selected_item();
@@ -1396,14 +1400,14 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
             return true;
         report_context_menu_item();
 
-        auto& context_menu = replace_context_menu(m_context_menu, *this, *menu);
         button->setProperty(BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY, true);
         button->update();
-        QObject::connect(&context_menu, &QMenu::aboutToHide, button, [button] {
+        execute_context_menu_later(m_context_menu, *this, *menu, position, [button = QPointer(button)] {
+            if (!button)
+                return;
             button->setProperty(BOOKMARK_CONTEXT_MENU_OPEN_PROPERTY, false);
             button->update();
         });
-        context_menu.popup(position);
     } else if (auto* dropdown = as_if<QMenu>(item)) {
         if (!dropdown->rect().contains(event->pos()))
             return false;
@@ -1421,13 +1425,19 @@ bool BookmarksBar::handle_right_mouse_click(QMouseEvent* event, QObject* item)
             return true;
         report_context_menu_item();
 
-        // NB: The context menu is parented to the dropdown. Otherwise, Qt complains that the context menu's parent does
-        //     not match the current topmost popup.
-        auto& context_menu = replace_context_menu(m_context_menu, *dropdown, *menu);
-        QObject::connect(&context_menu, &QMenu::triggered, dropdown, [dropdown] {
-            dropdown->close();
+        // NB: The context menu is parented to the dropdown so Qt keeps the popup hierarchy intact, and
+        //     m_context_menu_dropdown keeps the open folder chain from closing while the native menu tracks on macOS.
+        m_context_menu_dropdown = dropdown;
+        auto& context_menu = execute_context_menu_later(m_context_menu, *dropdown, *menu, position, [this, dropdown = QPointer(dropdown)] {
+            if (m_context_menu_dropdown == dropdown)
+                m_context_menu_dropdown = nullptr;
         });
-        context_menu.popup(position);
+        QObject::connect(&context_menu, &QMenu::triggered, dropdown, [this, dropdown = QPointer(dropdown)] {
+            if (m_context_menu_dropdown == dropdown)
+                m_context_menu_dropdown = nullptr;
+            if (dropdown)
+                close_menu_chain(*dropdown);
+        });
     }
 
     return true;

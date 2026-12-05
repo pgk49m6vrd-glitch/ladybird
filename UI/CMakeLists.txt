@@ -220,10 +220,7 @@ else()
 endif()
 
 add_dependencies(ladybird ${ladybird_helper_processes})
-# FIXME: Increase support for building targets on Windows
-if (NOT WIN32)
-    add_dependencies(WebDriver ladybird)
-endif()
+add_dependencies(WebDriver ladybird)
 
 set_helper_process_properties(${ladybird_helper_processes})
 if (APPLE)

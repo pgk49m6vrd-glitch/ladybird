@@ -34,6 +34,7 @@ set(ABOUT_PAGES
     history.html
     licenses.html
     newtab.html
+    private.html
     settings.html
     support.html
     version.html

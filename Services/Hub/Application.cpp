@@ -374,6 +374,11 @@ Core::EventLoop& Application::create_platform_event_loop()
     return event_loop;
 }
 
+bool Application::ask_user_to_replace_unresponsive_browser() const
+{
+    return m_host && m_host->ask_user_to_replace_unresponsive_browser();
+}
+
 NonnullOwnPtr<WebView::DefaultBrowser> Application::create_default_browser()
 {
     if (ui_info())

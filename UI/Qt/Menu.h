@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/Function.h>
 #include <AK/Platform.h>
 #include <AK/kmalloc.h>
 #include <LibURL/URL.h>
@@ -88,6 +89,6 @@ void enable_menu_icons(QMenu&);
 void execute_context_menu(QMenu&, QPoint const& global_position);
 void delete_menu_later(QMenu&);
 QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QWidget& parent, Menu&);
-void execute_context_menu_later(QPointer<QMenu>& shown_menu, QWidget& parent, Menu&, QPoint const& global_position);
+QMenu& execute_context_menu_later(QPointer<QMenu>& shown_menu, QWidget& parent, Menu&, QPoint const& global_position, Function<void()> on_closed = {});
 
 }

@@ -719,8 +719,15 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     m_browser_process = make<BrowserProcess>();
     if (coordinate_browser_process) {
         auto replace_from_before = replace_browser_from_before.map([](auto milliseconds) { return UnixDateTime::from_milliseconds_since_epoch(milliseconds); });
-        auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before));
-        if (disposition != BrowserProcess::ProcessDisposition::ContinueMainProcess) {
+        for (;;) {
+            auto time_before_round = UnixDateTime::now();
+            auto disposition = TRY(m_browser_process->connect(m_browser_options.raw_urls, m_browser_options.new_window, profile().paths().runtime, profile_identity, ui_process_id(), replace_from_before));
+            if (disposition == BrowserProcess::ProcessDisposition::ContinueMainProcess)
+                break;
+            if (disposition == BrowserProcess::ProcessDisposition::BrowserIsUnresponsive && ask_user_to_replace_unresponsive_browser()) {
+                replace_from_before = time_before_round;
+                continue;
+            }
             m_should_exit_after_profile_coordination = true;
             m_browser_is_unresponsive = disposition == BrowserProcess::ProcessDisposition::BrowserIsUnresponsive;
             return {};

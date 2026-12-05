@@ -24,6 +24,7 @@ public:
 
     virtual void will_create_event_loop(Main::Arguments&) = 0;
     virtual void did_create_event_loop(Core::EventLoop&) = 0;
+    virtual bool ask_user_to_replace_unresponsive_browser() const = 0;
 
     virtual void create_platform_actions() = 0;
     virtual Optional<String> ui_font_family() const = 0;
@@ -80,6 +81,7 @@ private:
 
     // ^WebView::Application
     virtual Core::EventLoop& create_platform_event_loop() override;
+    virtual bool ask_user_to_replace_unresponsive_browser() const override;
     virtual void create_platform_arguments(Core::ArgsParser&) override;
     virtual Optional<pid_t> ui_process_id() const override;
     virtual Optional<WebView::ViewImplementation&> active_web_view() const override;

@@ -797,6 +797,37 @@ ErrorOr<NonnullOwnPtr<Application>> Application::create(Main::Arguments const& a
     return application;
 }
 
+static bool user_wants_to_replace_unresponsive_browser()
+{
+    QMessageBox dialog;
+    dialog.setIcon(QMessageBox::Warning);
+    dialog.setText(QObject::tr("Ladybird is already running, but it is not responding."));
+    dialog.setInformativeText(QObject::tr("To open Ladybird with this profile, the Ladybird that is running must be closed first. What its pages have not saved will be lost."));
+    auto* close_button = dialog.addButton(QObject::tr("Close Ladybird"), QMessageBox::DestructiveRole);
+    dialog.setDefaultButton(dialog.addButton(QMessageBox::Cancel));
+    // NB: Nothing else of this launch is on the screen yet, so the question has to be where the user sees it.
+    dialog.setWindowFlag(Qt::WindowStaysOnTopHint);
+    QTimer::singleShot(0, &dialog, [&dialog] {
+        dialog.raise();
+        dialog.activateWindow();
+        QApplication::alert(&dialog);
+    });
+    dialog.exec();
+    return dialog.clickedButton() == close_button;
+}
+
+bool Application::ask_user_to_replace_unresponsive_browser() const
+{
+    return user_wants_to_replace_unresponsive_browser();
+}
+
+URL::URL const& Application::new_tab_page_url(WebView::IsPrivate is_private)
+{
+    if (is_private == WebView::IsPrivate::Yes)
+        return URL::about_private();
+    return Application::settings().new_tab_page_url();
+}
+
 #ifdef LADYBIRD_HUB_IN_OWN_PROCESS
 #    if defined(AK_OS_MACOS)
 // What the Hub gets its end of the connection from. The thread that answers the Hub can outlive connecting.
@@ -848,25 +879,6 @@ Hub::UIInfo Application::current_ui_info() const
     info.presentation_gpu_device = platform_presentation_gpu_device();
     info.presentation_drm_format_modifiers = platform_presentation_drm_format_modifiers();
     return info;
-}
-
-[[maybe_unused]] static bool user_wants_to_replace_unresponsive_browser()
-{
-    QMessageBox dialog;
-    dialog.setIcon(QMessageBox::Warning);
-    dialog.setText(QObject::tr("Ladybird is already running, but it is not responding."));
-    dialog.setInformativeText(QObject::tr("To open Ladybird with this profile, the Ladybird that is running must be closed first. What its pages have not saved will be lost."));
-    auto* close_button = dialog.addButton(QObject::tr("Close Ladybird"), QMessageBox::DestructiveRole);
-    dialog.setDefaultButton(dialog.addButton(QMessageBox::Cancel));
-    // NB: Nothing else of this launch is on the screen yet, so the question has to be where the user sees it.
-    dialog.setWindowFlag(Qt::WindowStaysOnTopHint);
-    QTimer::singleShot(0, &dialog, [&dialog] {
-        dialog.raise();
-        dialog.activateWindow();
-        QApplication::alert(&dialog);
-    });
-    dialog.exec();
-    return dialog.clickedButton() == close_button;
 }
 
 ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
@@ -1137,7 +1149,6 @@ Optional<int> Application::exit_status_if_done() const
     if (!hub().should_exit_after_profile_coordination())
         return {};
     if (hub().browser_is_unresponsive()) {
-        // FIXME: Offer to end the unresponsive browser, as is done when the Hub is in its own process.
         warnln("Ladybird is already running with this profile, but it is not responding");
         return WebView::BrowserProcess::unresponsive_browser_exit_status;
     }
@@ -1542,7 +1553,7 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
 {
     auto* window = new BrowserWindow(initial_urls, is_popup_window, is_private, hub_view_id);
 
-    auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == Application::settings().new_tab_page_url();
+    auto should_focus_location_editor = initial_urls.size() == 1 && initial_urls.first() == Application::new_tab_page_url(is_private);
     if (should_focus_location_editor) {
         if (auto* tab = window->current_tab())
             tab->set_url_is_hidden(true);
@@ -1906,8 +1917,7 @@ void Application::open_new_tab()
 
 void Application::open_new_window(WebView::IsPrivate is_private)
 {
-    // FIXME: Create a new tab page specific to private windows.
-    new_window({ Application::settings().new_tab_page_url() }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private);
+    new_window({ Application::new_tab_page_url(is_private) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private);
 }
 
 void Application::restart_private_browsing_session()

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="color-scheme" content="light dark" />
+        <title>Private Browsing</title>
+        <link rel="icon" type="image/png" href="resource://icons/48x48/app-browser.png" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/ladybird.css" />
+        <link rel="stylesheet" type="text/css" href="resource://ladybird/about-pages/webui.css" />
+        <style>
+            body {
+                max-width: 680px;
+                margin: 0 auto;
+                padding: 48px 24px;
+            }
+
+            .private-header {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                margin-bottom: 24px;
+            }
+
+            .private-header h1 {
+                margin: 0;
+                font-size: 24px;
+                font-weight: 600;
+            }
+
+            .private-header p {
+                margin: 0;
+                color: var(--secondary-text-color);
+                line-height: 1.5;
+            }
+
+            .columns {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+                gap: 16px;
+            }
+
+            .card-body h2 {
+                margin: 0 0 12px 0;
+                font-size: 15px;
+                font-weight: 600;
+            }
+
+            .card-body ul {
+                margin: 0;
+                padding-left: 18px;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                color: var(--secondary-text-color);
+                line-height: 1.45;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="private-header">
+            <h1>You are browsing privately</h1>
+            <p>
+                Activity in private windows stays separate from your regular browsing and is cleared when all private
+                windows are closed.
+            </p>
+        </div>
+
+        <div class="columns">
+            <section class="card">
+                <div class="card-body">
+                    <h2>Ladybird will not save</h2>
+                    <ul>
+                        <li>Your browsing history</li>
+                        <li>Cookies, cache, and site data</li>
+                        <li>Information entered in forms</li>
+                    </ul>
+                </div>
+            </section>
+
+            <section class="card">
+                <div class="card-body">
+                    <h2>Still visible or kept</h2>
+                    <ul>
+                        <li>Bookmarks you add and files you download</li>
+                        <li>Websites you visit and services you sign in to</li>
+                        <li>Your employer, school, or internet service provider</li>
+                    </ul>
+                </div>
+            </section>
+        </div>
+    </body>
+</html>

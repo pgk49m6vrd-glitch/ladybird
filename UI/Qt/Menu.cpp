@@ -493,15 +493,33 @@ QMenu& replace_context_menu(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& 
     return *shown_menu;
 }
 
-void execute_context_menu_later(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& menu, QPoint const& global_position)
+QMenu& execute_context_menu_later(QPointer<QMenu>& shown_menu, QWidget& parent, Menu& menu, QPoint const& global_position, Function<void()> on_closed)
 {
     auto& context_menu = replace_context_menu(shown_menu, parent, menu);
 
+    struct CloseGuard final : public RefCounted<CloseGuard> {
+        Function<void()> callback;
+        void run()
+        {
+            if (auto callback_to_run = AK::move(callback))
+                callback_to_run();
+        }
+        ~CloseGuard() { run(); }
+    };
+    RefPtr<CloseGuard> close_guard;
+    if (on_closed) {
+        close_guard = adopt_ref(*new CloseGuard);
+        close_guard->callback = AK::move(on_closed);
+    }
+
     // NB: Showing a menu runs a nested event loop, which may destroy whatever asked for the menu. So it runs with
     //     nothing of the caller's on the stack.
-    QTimer::singleShot(0, &context_menu, [&context_menu, global_position] {
+    QTimer::singleShot(0, &context_menu, [&context_menu, global_position, close_guard = AK::move(close_guard)] {
         execute_context_menu(context_menu, global_position);
+        if (close_guard)
+            close_guard->run();
     });
+    return context_menu;
 }
 
 void repopulate_application_menu(QMenu& menu, Menu& source)

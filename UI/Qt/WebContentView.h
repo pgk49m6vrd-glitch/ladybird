@@ -432,7 +432,8 @@ private:
         QRhiTexture* qrhi_texture { nullptr };
     };
 
-    QRhiTexture* imported_d3d_texture_for(Gfx::SharedImageBuffer const&, Gfx::WindowsD3DHandle const&);
+    ImportedD3DTexture const* imported_d3d_texture_for(Gfx::SharedImageBuffer const&, Gfx::WindowsD3DHandle const&);
+    bool blit_scaled_d3d_texture(ID3D11Texture2D& source_texture, Gfx::IntSize source_size, Gfx::IntRect destination_rect);
     void release_imported_d3d_textures();
 
     Vector<ImportedD3DTexture> m_imported_d3d_textures;

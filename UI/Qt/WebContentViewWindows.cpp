@@ -41,11 +41,11 @@ void WebContentView::release_imported_d3d_textures()
     m_imported_d3d_textures.clear();
 }
 
-QRhiTexture* WebContentView::imported_d3d_texture_for(Gfx::SharedImageBuffer const& shared_image_buffer, Gfx::WindowsD3DHandle const& d3d_handle)
+WebContentView::ImportedD3DTexture const* WebContentView::imported_d3d_texture_for(Gfx::SharedImageBuffer const& shared_image_buffer, Gfx::WindowsD3DHandle const& d3d_handle)
 {
-    for (auto& texture : m_imported_d3d_textures) {
+    for (auto const& texture : m_imported_d3d_textures) {
         if (texture.shared_image_buffer == &shared_image_buffer && texture.handle_value == d3d_handle.file.fd())
-            return texture.qrhi_texture;
+            return &texture;
     }
 
     if (!rhi() || rhi()->backend() != QRhi::D3D11)
@@ -82,7 +82,84 @@ QRhiTexture* WebContentView::imported_d3d_texture_for(Gfx::SharedImageBuffer con
     // Failed imports are cached as well (with a null texture) so they are not retried every frame
     // while the Compositor downgrades to CPU-shared backing stores.
     m_imported_d3d_textures.append({ &shared_image_buffer, d3d_handle.file.fd(), texture, qrhi_texture });
-    return qrhi_texture;
+    return &m_imported_d3d_textures.last();
+}
+
+bool WebContentView::blit_scaled_d3d_texture(ID3D11Texture2D& source_texture, Gfx::IntSize source_size, Gfx::IntRect destination_rect)
+{
+    if (!rhi() || rhi()->backend() != QRhi::D3D11 || !colorTexture())
+        return false;
+
+    auto const* rhi_native_handles = static_cast<QRhiD3D11NativeHandles const*>(rhi()->nativeHandles());
+    if (!rhi_native_handles || !rhi_native_handles->dev || !rhi_native_handles->context)
+        return false;
+
+    auto* destination_texture = reinterpret_cast<ID3D11Texture2D*>(static_cast<uintptr_t>(colorTexture()->nativeTexture().object));
+    if (!destination_texture)
+        return false;
+
+    ComPtr<ID3D11VideoDevice> video_device;
+    if (FAILED(static_cast<ID3D11Device*>(rhi_native_handles->dev)->QueryInterface(IID_PPV_ARGS(&video_device))))
+        return false;
+
+    ComPtr<ID3D11VideoContext> video_context;
+    if (FAILED(static_cast<ID3D11DeviceContext*>(rhi_native_handles->context)->QueryInterface(IID_PPV_ARGS(&video_context))))
+        return false;
+
+    auto target_size = colorTexture()->pixelSize();
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc {};
+    content_desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    content_desc.InputWidth = static_cast<UINT>(source_size.width());
+    content_desc.InputHeight = static_cast<UINT>(source_size.height());
+    content_desc.OutputWidth = static_cast<UINT>(target_size.width());
+    content_desc.OutputHeight = static_cast<UINT>(target_size.height());
+    content_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
+    if (FAILED(video_device->CreateVideoProcessorEnumerator(&content_desc, &enumerator)))
+        return false;
+
+    ComPtr<ID3D11VideoProcessor> processor;
+    if (FAILED(video_device->CreateVideoProcessor(enumerator.Get(), 0, &processor)))
+        return false;
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc {};
+    input_view_desc.FourCC = 0;
+    input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    input_view_desc.Texture2D.MipSlice = 0;
+    input_view_desc.Texture2D.ArraySlice = 0;
+
+    ComPtr<ID3D11VideoProcessorInputView> input_view;
+    if (FAILED(video_device->CreateVideoProcessorInputView(&source_texture, enumerator.Get(), &input_view_desc, &input_view)))
+        return false;
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_view_desc {};
+    output_view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    output_view_desc.Texture2D.MipSlice = 0;
+
+    ComPtr<ID3D11VideoProcessorOutputView> output_view;
+    if (FAILED(video_device->CreateVideoProcessorOutputView(destination_texture, enumerator.Get(), &output_view_desc, &output_view)))
+        return false;
+
+    RECT source_rect { 0, 0, source_size.width(), source_size.height() };
+    RECT target_rect { destination_rect.x(), destination_rect.y(), destination_rect.right(), destination_rect.bottom() };
+    RECT output_rect { 0, 0, target_size.width(), target_size.height() };
+    video_context->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &source_rect);
+    video_context->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &target_rect);
+    video_context->VideoProcessorSetOutputTargetRect(processor.Get(), TRUE, &output_rect);
+
+    auto background_color = page_background_color();
+    D3D11_VIDEO_COLOR video_background {};
+    video_background.RGBA.R = static_cast<float>(background_color.red()) / 255.0f;
+    video_background.RGBA.G = static_cast<float>(background_color.green()) / 255.0f;
+    video_background.RGBA.B = static_cast<float>(background_color.blue()) / 255.0f;
+    video_background.RGBA.A = 1.0f;
+    video_context->VideoProcessorSetOutputBackgroundColor(processor.Get(), FALSE, &video_background);
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream {};
+    stream.Enable = TRUE;
+    stream.pInputSurface = input_view.Get();
+    return SUCCEEDED(video_context->VideoProcessorBlt(processor.Get(), output_view.Get(), 0, 1, &stream));
 }
 
 bool WebContentView::has_visible_child_over_page() const
@@ -170,22 +247,39 @@ void WebContentView::render(QRhiCommandBuffer* command_buffer)
     if (content_width <= 0 || content_height <= 0)
         return;
 
-    // FIXME: Scale the backing store to fit when the view scales frames to fit, which needs a draw rather than a copy.
+    auto should_scale_to_fit = scales_frames_to_fit();
+    auto fitted_rect = should_scale_to_fit
+        ? rect_fitting_frame(paintable->bitmap_size, { target_size.width(), target_size.height() })
+        : Gfx::IntRect { 0, 0, content_width, content_height };
+
     if (auto const* d3d_handle = paintable->shared_image_buffer->windows_d3d_handle()) {
-        auto* imported_texture = imported_d3d_texture_for(*paintable->shared_image_buffer, *d3d_handle);
-        if (!imported_texture) {
+        auto const* imported = imported_d3d_texture_for(*paintable->shared_image_buffer, *d3d_handle);
+        if (!imported || !imported->qrhi_texture || !imported->d3d11_texture) {
             HubConnection::the().async_notify_compositor_gpu_presentation_unavailable();
             return;
         }
 
-        QRhiTextureCopyDescription copy_description;
-        copy_description.setPixelSize(QSize(
-            min(content_width, d3d_handle->size.width()),
-            min(content_height, d3d_handle->size.height())));
+        auto source_size = Gfx::IntSize {
+            min(paintable->bitmap_size.width(), d3d_handle->size.width()),
+            min(paintable->bitmap_size.height(), d3d_handle->size.height()),
+        };
+        if (source_size.is_empty())
+            return;
 
-        auto* batch = rhi()->nextResourceUpdateBatch();
-        batch->copyTexture(colorTexture(), imported_texture, copy_description);
-        command_buffer->resourceUpdate(batch);
+        bool presented = false;
+        if (should_scale_to_fit && (fitted_rect.size() != source_size || fitted_rect.location() != Gfx::IntPoint { 0, 0 }))
+            presented = blit_scaled_d3d_texture(*imported->d3d11_texture, source_size, fitted_rect);
+
+        if (!presented) {
+            QRhiTextureCopyDescription copy_description;
+            copy_description.setPixelSize(QSize(
+                min(content_width, source_size.width()),
+                min(content_height, source_size.height())));
+
+            auto* batch = rhi()->nextResourceUpdateBatch();
+            batch->copyTexture(colorTexture(), imported->qrhi_texture, copy_description);
+            command_buffer->resourceUpdate(batch);
+        }
         m_force_full_repaint = false;
         m_has_pending_frame_damage = false;
         m_pending_frame_damage = {};
@@ -198,13 +292,26 @@ void WebContentView::render(QRhiCommandBuffer* command_buffer)
     if (!bitmap)
         return;
 
-    auto image = QImage(bitmap->scanline_u8(0), min(content_width, bitmap->width()), min(content_height, bitmap->height()), bitmap->pitch(), QImage::Format_RGB32)
+    auto upload_source_width = should_scale_to_fit ? min(paintable->bitmap_size.width(), bitmap->width()) : min(content_width, bitmap->width());
+    auto upload_source_height = should_scale_to_fit ? min(paintable->bitmap_size.height(), bitmap->height()) : min(content_height, bitmap->height());
+    if (upload_source_width <= 0 || upload_source_height <= 0)
+        return;
+
+    auto image = QImage(bitmap->scanline_u8(0), upload_source_width, upload_source_height, bitmap->pitch(), QImage::Format_RGB32)
                      .convertToFormat(QImage::Format_RGBA8888);
     if (image.isNull())
         return;
 
+    QPoint destination_top_left { 0, 0 };
+    if (should_scale_to_fit && !fitted_rect.is_empty()) {
+        if (fitted_rect.width() != image.width() || fitted_rect.height() != image.height())
+            image = image.scaled(fitted_rect.width(), fitted_rect.height(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        destination_top_left = QPoint(fitted_rect.x(), fitted_rect.y());
+    }
+
     QRhiTextureSubresourceUploadDescription subresource_description(image);
     subresource_description.setSourceSize(image.size());
+    subresource_description.setDestinationTopLeft(destination_top_left);
 
     auto* batch = rhi()->nextResourceUpdateBatch();
     batch->uploadTexture(colorTexture(), QRhiTextureUploadDescription({ 0, 0, subresource_description }));

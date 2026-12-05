@@ -726,7 +726,7 @@ void BrowserWindow::open_new_tab()
     // NB: With the focus already in the selected tab's address field, its focus ring moves to the new tab's field as it
     //     is, rather than fading in again.
     auto focus_ring_transition = focus_is_in_location_edit_of(*this) ? Tab::FocusRingTransition::Immediate : Tab::FocusRingTransition::FadeIn;
-    auto& tab = new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, TabLocation::end());
+    auto& tab = new_tab_from_url(Application::new_tab_page_url(is_private()), Web::HTML::ActivateTab::Yes, TabLocation::end());
     tab.set_url_is_hidden(true);
     tab.focus_location_editor(focus_ring_transition);
 }
@@ -913,7 +913,10 @@ void BrowserWindow::initialize_tab(Tab* tab)
     QObject::connect(tab, &Tab::favicon_changed, this, &BrowserWindow::tab_favicon_changed);
     QObject::connect(tab, &Tab::audio_state_changed, this, &BrowserWindow::tab_audio_state_changed);
     QObject::connect(tab, &Tab::microphone_in_use_changed, this, [this] {
-        m_tabs_container->tab_bar()->update_microphone_indicators();
+        m_tabs_container->tab_bar()->update_capture_indicators();
+    });
+    QObject::connect(tab, &Tab::camera_in_use_changed, this, [this] {
+        m_tabs_container->tab_bar()->update_capture_indicators();
     });
     QObject::connect(tab, &Tab::loading_changed, this, [this] {
         m_tabs_container->tab_bar()->update_loading_ring_animation();

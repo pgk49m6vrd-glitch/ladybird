@@ -38,6 +38,7 @@
 #include <UI/Qt/WindowControlButton.h>
 #include <UI/Qt/WindowToolbar.h>
 
+#include <QActionEvent>
 #include <QApplication>
 #include <QDynamicPropertyChangeEvent>
 #include <QFont>
@@ -186,6 +187,13 @@ protected:
         ChromeStyle::paint_control_frame(painter, *this);
 
         painter.drawComplexControl(QStyle::CC_ToolButton, option);
+    }
+
+    virtual void actionEvent(QActionEvent* event) override
+    {
+        QToolButton::actionEvent(event);
+        if (event->action() == defaultAction() && (event->type() == QEvent::ActionAdded || event->type() == QEvent::ActionChanged))
+            setVisible(event->action()->isVisible());
     }
 
     virtual void mousePressEvent(QMouseEvent* event) override
@@ -696,10 +704,6 @@ static ButtonType* create_toolbar_button(QWidget& parent, QAction& action)
     button->setFixedSize(TOOLBAR_BUTTON_SIZE);
     // NB: The platform style pads tool buttons for its own frame, which would space them further apart than the design.
     button->setAttribute(Qt::WA_LayoutUsesWidgetRect);
-
-    // FIXME: In Menu.cpp, we set the initial visibility of the action before we've associated it with this QToolButton.
-    //        It would be nicer if we didn't have to do this here.
-    button->setVisible(action.isVisible());
 
     return button;
 }

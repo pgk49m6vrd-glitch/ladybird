@@ -17,15 +17,16 @@ namespace URL {
     __URL_ENUMERATE(downloads)  \
     __URL_ENUMERATE(history)    \
     __URL_ENUMERATE(newtab)     \
+    __URL_ENUMERATE(private)    \
     __URL_ENUMERATE(settings)   \
     __URL_ENUMERATE(version)    \
     __URL_ENUMERATE(welcome)
 
-#define __URL_ENUMERATE(url)                                        \
-    inline URL const& about_##url()                                 \
-    {                                                               \
-        static NeverDestroyed<URL> url = URL::about(#url##_string); \
-        return *url;                                                \
+#define __URL_ENUMERATE(url)                                               \
+    inline URL const& about_##url()                                        \
+    {                                                                      \
+        static NeverDestroyed<URL> cached_url = URL::about(#url##_string); \
+        return *cached_url;                                                \
     }
 ENUMERATE_INTERNAL_URLS
 #undef __URL_ENUMERATE

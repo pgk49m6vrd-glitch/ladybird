@@ -460,6 +460,7 @@ protected:
     virtual NonnullOwnPtr<DefaultBrowser> create_default_browser();
 
     virtual bool should_coordinate_browser_process() const { return true; }
+    virtual bool ask_user_to_replace_unresponsive_browser() const { return false; }
     // The process that shows this browser to the user, if that is not this process.
     virtual Optional<pid_t> ui_process_id() const { return {}; }
     virtual bool captures_browser_crashes() const { return false; }

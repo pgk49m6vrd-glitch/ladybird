@@ -103,6 +103,7 @@ public:
     Function<void(Vector<URL::URL> const&)> on_new_tab;
     Function<void(Vector<URL::URL> const&)> on_new_window;
     static WebView::Settings& settings() { return *s_the->m_settings; }
+    static URL::URL const& new_tab_page_url(WebView::IsPrivate = WebView::IsPrivate::No);
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
 
@@ -243,6 +244,7 @@ private:
 
     virtual void will_create_event_loop(Main::Arguments&) override;
     virtual void did_create_event_loop(Core::EventLoop&) override;
+    virtual bool ask_user_to_replace_unresponsive_browser() const override;
     virtual void create_platform_actions() override;
 
     virtual Optional<String> ui_font_family() const override;

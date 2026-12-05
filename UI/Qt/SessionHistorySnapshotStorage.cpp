@@ -306,8 +306,8 @@ static Optional<ResourceKind> resource_kind_from_tag(i64 tag)
 
 PersistedResource encode_resource(Web::HTML::DocumentResource const& resource)
 {
-    // FIXME: POST bodies can contain sensitive data such as login credentials, and we cannot yet ask the user
-    // to confirm resubmission when restoring an entry. Do not persist them until both are addressed.
+    // NB: POST bodies can contain sensitive data such as login credentials and must not be silently resubmitted on
+    //     session restore. In v1, persisted POST entries intentionally omit their bodies and restore as GET requests.
     return resource.visit(
         [](Empty) -> PersistedResource { return { .kind = to_underlying(ResourceKind::Empty) }; },
         [](Utf16String const& srcdoc) -> PersistedResource { return { .kind = to_underlying(ResourceKind::Srcdoc), .string = srcdoc }; },

@@ -643,13 +643,15 @@ void Tab::initialize(Optional<u64> hub_view_id)
             emit microphone_in_use_changed();
             break;
         case WebView::TabIndicator::UsingCamera:
-            // FIXME: Show the camera on the tab as well, as the microphone is.
             m_location_edit->set_camera_in_use(visible);
+            emit camera_in_use_changed();
             break;
         }
     };
     // The view may be capturing already, which is only told of again when that changes.
     m_location_edit->set_camera_in_use(view().tab_indicator_visible(WebView::TabIndicator::UsingCamera));
+    if (view().tab_indicator_visible(WebView::TabIndicator::UsingCamera))
+        emit camera_in_use_changed();
 
     view().on_request_accept_dialog = [this]() {
         m_javascript_dialog->accept();
@@ -937,7 +939,7 @@ void Tab::create_tab_context_menu()
 
     auto* new_tab_action = new QAction(this);
     QObject::connect(new_tab_action, &QAction::triggered, this, [this]() {
-        m_window->new_tab_from_url(Application::settings().new_tab_page_url(), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
+        m_window->new_tab_from_url(Application::new_tab_page_url(m_window->is_private()), Web::HTML::ActivateTab::Yes, BrowserWindow::TabLocation::after_tab(*this));
     });
 
     auto* mute_tab_action = new QAction("&Mute Tab", this);
