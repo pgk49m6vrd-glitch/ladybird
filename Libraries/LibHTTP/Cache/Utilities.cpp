@@ -172,12 +172,168 @@ Optional<Vector<ByteString>> vary_field_names(HeaderList const& response_headers
     return field_names;
 }
 
-Optional<CacheDigest> create_vary_key(HeaderList const& request_headers, HeaderList const& response_headers)
+static Optional<u64> parse_unsigned_decimal(StringView value)
+{
+    if (value.is_empty() || !all_of(value, is_ascii_digit))
+        return {};
+    return value.to_number<u64>();
+}
+
+// https://httpwg.org/specs/rfc9110.html#range.specifiers
+Optional<ByteRangeSpec> parse_single_byte_range(StringView range_header)
+{
+    range_header = range_header.trim(HTTP_WHITESPACE);
+    if (range_header.length() <= 6 || !range_header.substring_view(0, 6).equals_ignoring_ascii_case("bytes="sv))
+        return {};
+
+    auto range_set = range_header.substring_view(6).trim(HTTP_WHITESPACE);
+    if (range_set.is_empty() || range_set.contains(','))
+        return {};
+
+    auto dash = range_set.find('-');
+    if (!dash.has_value())
+        return {};
+
+    auto first_part = range_set.substring_view(0, *dash);
+    auto last_part = range_set.substring_view(*dash + 1);
+    if (last_part.contains('-'))
+        return {};
+
+    // suffix-range = "-" suffix-length
+    if (first_part.is_empty()) {
+        auto suffix_length = parse_unsigned_decimal(last_part);
+        if (!suffix_length.has_value() || *suffix_length == 0)
+            return {};
+        return ByteRangeSpec { .first = {}, .last = *suffix_length };
+    }
+
+    // int-range = first-pos "-" [ last-pos ]
+    auto first = parse_unsigned_decimal(first_part);
+    if (!first.has_value())
+        return {};
+
+    if (last_part.is_empty())
+        return ByteRangeSpec { .first = *first, .last = {} };
+
+    auto last = parse_unsigned_decimal(last_part);
+    if (!last.has_value() || *first > *last)
+        return {};
+
+    return ByteRangeSpec { .first = *first, .last = *last };
+}
+
+// https://httpwg.org/specs/rfc9110.html#field.content-range
+Optional<ContentRange> parse_content_range(StringView content_range_header)
+{
+    content_range_header = content_range_header.trim(HTTP_WHITESPACE);
+    if (content_range_header.length() <= 6
+        || !content_range_header.substring_view(0, 5).equals_ignoring_ascii_case("bytes"sv)
+        || content_range_header[5] != ' ')
+        return {};
+
+    auto range_resp = content_range_header.substring_view(6);
+    auto slash = range_resp.find('/');
+    if (!slash.has_value())
+        return {};
+
+    auto range_part = range_resp.substring_view(0, *slash);
+    auto length_part = range_resp.substring_view(*slash + 1);
+    if (range_part.is_empty() || length_part.is_empty() || length_part.contains('/'))
+        return {};
+
+    // Unsatisfied ranges ("bytes */complete-length") carry no partial representation.
+    if (range_part == "*"sv)
+        return {};
+
+    auto dash = range_part.find('-');
+    if (!dash.has_value())
+        return {};
+
+    auto first = parse_unsigned_decimal(range_part.substring_view(0, *dash));
+    auto last = parse_unsigned_decimal(range_part.substring_view(*dash + 1));
+    if (!first.has_value() || !last.has_value() || *first > *last)
+        return {};
+
+    // Guard against length() overflow on 0..UINT64_MAX.
+    if (*last - *first == NumericLimits<u64>::max())
+        return {};
+
+    Optional<u64> complete_length;
+    if (length_part != "*"sv) {
+        complete_length = parse_unsigned_decimal(length_part);
+        if (!complete_length.has_value() || *last >= *complete_length)
+            return {};
+    }
+
+    return ContentRange {
+        .first = *first,
+        .last = *last,
+        .complete_length = complete_length,
+    };
+}
+
+Optional<ResolvedByteRange> resolve_byte_range(ByteRangeSpec const& spec, u64 complete_length)
+{
+    if (complete_length == 0)
+        return {};
+
+    if (spec.first.has_value()) {
+        if (*spec.first >= complete_length)
+            return {};
+        auto last = spec.last.has_value() ? min(*spec.last, complete_length - 1) : (complete_length - 1);
+        if (*spec.first > last)
+            return {};
+        return ResolvedByteRange { .first = *spec.first, .last = last };
+    }
+
+    if (!spec.last.has_value() || *spec.last == 0)
+        return {};
+
+    auto first = *spec.last >= complete_length ? 0 : complete_length - *spec.last;
+    return ResolvedByteRange { .first = first, .last = complete_length - 1 };
+}
+
+bool request_range_matches_content_range(ByteRangeSpec const& spec, ContentRange const& content_range)
+{
+    if (content_range.complete_length.has_value()) {
+        auto resolved = resolve_byte_range(spec, *content_range.complete_length);
+        return resolved.has_value() && resolved->first == content_range.first && resolved->last == content_range.last;
+    }
+
+    return spec.first.has_value()
+        && spec.last.has_value()
+        && *spec.first == content_range.first
+        && *spec.last == content_range.last;
+}
+
+static Optional<CacheDigest> create_vary_key_impl(HeaderList const& request_headers, HeaderList const& response_headers, bool include_range)
 {
     auto field_names = vary_field_names(response_headers);
     if (!field_names.has_value())
         return {};
-    if (field_names->is_empty())
+
+    Optional<ContentRange> content_range;
+    if (include_range) {
+        auto content_range_header = response_headers.get("Content-Range"sv);
+        auto range_header = request_headers.get("Range"sv);
+
+        if (content_range_header.has_value()) {
+            content_range = parse_content_range(*content_range_header);
+            if (!content_range.has_value())
+                return {};
+            if (!range_header.has_value())
+                return {};
+            auto request_range = parse_single_byte_range(*range_header);
+            if (!request_range.has_value() || !request_range_matches_content_range(*request_range, *content_range))
+                return {};
+        } else if (range_header.has_value()) {
+            // Range requests do not match complete entries verbatim; callers that can slice a stored 200
+            // look them up explicitly via create_vary_key_for_complete_response().
+            return {};
+        }
+    }
+
+    if (field_names->is_empty() && !content_range.has_value())
         return CacheDigest {};
 
     Crypto::Hash::Hasher hasher { Crypto::Hash::HashKind::SHA256 };
@@ -199,7 +355,30 @@ Optional<CacheDigest> create_vary_key(HeaderList const& request_headers, HeaderL
         }
     }
 
+    if (content_range.has_value()) {
+        // NUL is invalid in HTTP field names, so this domain tag cannot collide with any Vary field.
+        update_with_length(hasher, "\0Content-Range"sv);
+        hasher.update(ReadonlyBytes { &content_range->first, sizeof(content_range->first) });
+        hasher.update(ReadonlyBytes { &content_range->last, sizeof(content_range->last) });
+        u8 has_complete_length = content_range->complete_length.has_value() ? 1 : 0;
+        hasher.update(ReadonlyBytes { &has_complete_length, sizeof(has_complete_length) });
+        u64 complete_length = content_range->complete_length.value_or(0);
+        hasher.update(ReadonlyBytes { &complete_length, sizeof(complete_length) });
+    }
+
     return serialize_hash(hasher);
+}
+
+Optional<CacheDigest> create_vary_key(HeaderList const& request_headers, HeaderList const& response_headers)
+{
+    return create_vary_key_impl(request_headers, response_headers, true);
+}
+
+Optional<CacheDigest> create_vary_key_for_complete_response(HeaderList const& request_headers, HeaderList const& response_headers)
+{
+    if (response_headers.contains("Content-Range"sv))
+        return {};
+    return create_vary_key_impl(request_headers, response_headers, false);
 }
 
 LexicalPath path_for_cache_entry(LexicalPath const& cache_directory, CacheDigest const& cache_key, CacheDigest const& vary_key)
@@ -229,8 +408,12 @@ bool is_cacheable(StringView method, HTTP::HeaderList const& request_headers)
     if (cache_control.has_value() && cache_control->contains("no-store"sv, CaseSensitivity::CaseInsensitive))
         return false;
 
-    // FIXME: Neither the disk cache nor the memory cache handle partial responses yet. So we don't cache them for now.
-    return !request_headers.contains("Range"sv);
+    // Single byte-range requests are cacheable; multi-range or non-byte ranges (which may produce multipart/byteranges)
+    // are left uncached.
+    if (auto range = request_headers.get("Range"sv); range.has_value())
+        return parse_single_byte_range(*range).has_value();
+
+    return true;
 }
 
 // https://httpwg.org/specs/rfc9110.html#preconditions
@@ -311,17 +494,19 @@ bool is_cacheable(u32 status_code, HeaderList const& headers)
     if (status_code < 200)
         return false;
 
-    // FIXME: Neither the disk cache nor the memory cache handle partial responses yet. So we don't cache them for now.
-    if (status_code == 206)
+    if (status_code == 206) {
+        // Only single-range 206 responses carrying a valid Content-Range (not multipart/byteranges) are cacheable.
+        auto content_range = headers.get("Content-Range"sv);
+        if (!content_range.has_value() || !parse_content_range(*content_range).has_value())
+            return false;
+        if (auto content_type = headers.get("Content-Type"sv); content_type.has_value() && content_type->contains("multipart/byteranges"sv, CaseSensitivity::CaseInsensitive))
+            return false;
+    } else if (status_code != 416 && headers.contains("Content-Range"sv)) {
         return false;
+    }
 
-    // FIXME: If the response contains `Vary: *`, we don't cache it for now, as it "signals that other aspects of the
-    //        request might have played a role in selecting the response representation, possibly including aspects
-    //        outside the message syntax". Rather than guessing which cached response might be a fit for a new request,
-    //        we will issue an unconditional request for now.
-    //        https://httpwg.org/specs/rfc9110.html#field.vary
-    //
-    // NB: This also rejects responses that nominate more request fields than we are willing to match on.
+    // Per RFC 9111 §4.1, a stored response with `Vary: *` always fails to match any future request, so storing it is
+    // pointless. This also rejects responses that nominate Cookie or more fields than we are willing to match on.
     if (!vary_field_names(headers).has_value())
         return false;
 
@@ -334,7 +519,7 @@ bool is_cacheable(u32 status_code, HeaderList const& headers)
     // * if the response status code is 206 or 304, or the must-understand cache directive (see Section 5.2.2.3) is
     //   present: the cache understands the response status code;
     //
-    // NB: This cache implements the semantics of 304 for revalidation. 206 is excluded above.
+    // NB: This cache implements the semantics of 206 (single-range partial content) and 304 (revalidation).
     bool has_must_understand = cache_control.has_value() && extract_cache_control_directive(*cache_control, "must-understand"sv, false).has_value();
 
     if (has_must_understand) {
@@ -383,7 +568,8 @@ bool is_cacheable(u32 status_code, HeaderList const& headers)
         has_private = contains_cache_control_directive(*cache_control, "private"sv);
         has_max_age = extract_cache_control_duration_directive(*cache_control, "max-age"sv).has_value();
 
-        // FIXME: cache extensions that explicitly allow caching are not interpreted.
+        // Per RFC 9111 §5.2.3, unrecognized cache extensions MUST be ignored, and the extension recognized by this
+        // private cache (stale-while-revalidate, RFC 5861) does not independently grant storage permission.
     }
 
     if (!has_public
@@ -869,9 +1055,14 @@ bool can_freshen_stored_response(HeaderList const& stored_headers, HeaderList co
     // those that meet the requirements in Section 4, except the last requirement to be fresh, able to be served stale,
     // or just validated.
     //
-    // NB: A changed Vary would prevent the validating request from selecting this entry.
+    // NB: A changed Vary or Content-Range would prevent the validating request from selecting this entry.
     if (not_modified_headers.contains("Vary"sv) && vary_field_names(not_modified_headers) != vary_field_names(stored_headers))
         return false;
+    if (auto not_modified_content_range = not_modified_headers.get("Content-Range"sv); not_modified_content_range.has_value()) {
+        auto stored_content_range = stored_headers.get("Content-Range"sv);
+        if (!stored_content_range.has_value() || parse_content_range(*not_modified_content_range) != parse_content_range(*stored_content_range))
+            return false;
+    }
 
     // Then, that initial set of stored responses is further filtered by the first match of:
     auto entity_tag = not_modified_headers.get("ETag"sv);
@@ -923,8 +1114,9 @@ void update_header_fields(HeaderList& stored_headers, HeaderList const& received
 
         // * Header fields that the cache's stored response depends upon, as described below,
         //
-        // NB: The stored response is indexed by the request fields its Vary header nominates.
-        if (name.equals_ignoring_ascii_case("Vary"sv))
+        // NB: The stored response is indexed by the request fields its Vary header nominates and, for 206 entries,
+        //     its Content-Range.
+        if (name.is_one_of_ignoring_ascii_case("Vary"sv, "Content-Range"sv))
             return true;
 
         // * Header fields that are automatically processed and removed by the recipient, as described below, and
@@ -976,8 +1168,8 @@ static Optional<StringView> extract_cache_control_directive(StringView cache_con
             auto quoted_string_start = lexer.tell();
             lexer.consume_quoted_string('\\');
 
-            // FIXME: We currently bail if we come across an unterminated quoted string. Do other engines behave this
-            //        way, or do they try to move on by finding the next comma?
+            // An unterminated quoted-string is malformed per RFC 9110 §5.6.4, so stop parsing further directives;
+            // response cacheability and no-cache checks independently fail closed on unterminated quotes.
             if (quoted_string_start == lexer.tell())
                 return {};
 

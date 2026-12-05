@@ -567,3 +567,178 @@ TEST_CASE(cache_file_for_another_key_is_not_served)
     EXPECT(!open_cache_entry(disk_cache, request, url, *headers).has_value());
     EXPECT(!FileSystem::exists(path.string()));
 }
+
+TEST_CASE(partial_responses_and_range_slicing_in_disk_cache)
+{
+    auto disk_cache = TRY_OR_FAIL(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, test_cache_root())).release_value();
+    TestCacheRequest request;
+
+    auto url = parse_url("https://example.com/media.bin"sv);
+    auto range_0_4 = HTTP::HeaderList::create({ { HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv }, { "Range"sv, "bytes=0-4"sv } });
+    auto range_5_9 = HTTP::HeaderList::create({ { HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv }, { "Range"sv, "bytes=5-9"sv } });
+    auto full_request = create_cacheable_request_headers();
+
+    {
+        auto& writer = create_cache_entry(disk_cache, request, url, *range_0_4);
+        auto response_headers = HTTP::HeaderList::create({ { "Cache-Control"sv, "max-age=60"sv }, { "Content-Range"sv, "bytes 0-4/10"sv } });
+        TRY_OR_FAIL(writer.write_status_and_reason(206, "Partial Content"_string, *range_0_4, *response_headers));
+        TRY_OR_FAIL(writer.write_data("01234"sv.bytes()));
+        TRY_OR_FAIL(writer.flush(HTTP::HeaderList::create(range_0_4->headers())));
+    }
+
+    // Full requests and non-matching ranges do not hit the stored 206 entry.
+    EXPECT(!open_cache_entry(disk_cache, request, url, *full_request).has_value());
+    EXPECT(!open_cache_entry(disk_cache, request, url, *range_5_9).has_value());
+
+    // Matching range reads the 206 entry cleanly.
+    {
+        auto reader = open_cache_entry(disk_cache, request, url, *range_0_4);
+        VERIFY(reader.has_value());
+        EXPECT_EQ(reader->status_code(), 206u);
+        auto body_file = TRY_OR_FAIL(reader->take_body_file());
+        auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(body_file.fd, "206 body"sv, body_file.offset, body_file.size));
+        EXPECT_EQ(body.bytes(), "01234"sv.bytes());
+    }
+
+    // Storing a truncated 206 body fails flush.
+    {
+        auto& writer = create_cache_entry(disk_cache, request, url, *range_5_9);
+        auto response_headers = HTTP::HeaderList::create({ { "Cache-Control"sv, "max-age=60"sv }, { "Content-Range"sv, "bytes 5-9/10"sv } });
+        TRY_OR_FAIL(writer.write_status_and_reason(206, "Partial Content"_string, *range_5_9, *response_headers));
+        TRY_OR_FAIL(writer.write_data("56"sv.bytes()));
+        EXPECT(writer.flush(HTTP::HeaderList::create(range_5_9->headers())).is_error());
+    }
+    EXPECT(!open_cache_entry(disk_cache, request, url, *range_5_9).has_value());
+
+    // A stored complete 200 entry satisfies single byte-range requests as a sliced 206.
+    auto complete_url = parse_url("https://example.com/full.bin"sv);
+    store_cache_entry(disk_cache, request, complete_url, *full_request, create_cacheable_response_headers(), "abcdefghij"sv);
+    {
+        auto slice_request = HTTP::HeaderList::create({ { HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv }, { "Range"sv, "bytes=3-6"sv } });
+        auto reader = open_cache_entry(disk_cache, request, complete_url, *slice_request);
+        VERIFY(reader.has_value());
+        EXPECT_EQ(reader->status_code(), 206u);
+        EXPECT_EQ(reader->body_size(), 4u);
+        EXPECT_EQ(reader->response_headers().get("Content-Range"sv), Optional<ByteString> { "bytes 3-6/10"sv });
+        EXPECT_EQ(reader->response_headers().get("Content-Length"sv), Optional<ByteString> { "4"sv });
+        auto body_file = TRY_OR_FAIL(reader->take_body_file());
+        auto body = TRY_OR_FAIL(Core::ImmutableBytes::map_from_fd_range_and_close(body_file.fd, "sliced body"sv, body_file.offset, body_file.size));
+        EXPECT_EQ(body.bytes(), "defg"sv.bytes());
+    }
+}
+
+TEST_CASE(concurrent_writers_for_different_vary_keys_proceed_once_vary_is_known)
+{
+    Core::EventLoop event_loop;
+    auto disk_cache = TRY_OR_FAIL(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, test_cache_root())).release_value();
+    auto url = parse_url("https://example.com/localized"sv);
+
+    auto en_headers = HTTP::HeaderList::create({ { HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv }, { "Accept-Language"sv, "en"sv } });
+    auto fr_headers = HTTP::HeaderList::create({ { HTTP::TEST_CACHE_ENABLED_HEADER, "1"sv }, { "Accept-Language"sv, "fr"sv } });
+    auto vary_response = HTTP::HeaderList::create({ { "Cache-Control"sv, "max-age=60"sv }, { "Vary"sv, "Accept-Language"sv } });
+
+    TestCacheRequest holder_en;
+    TestCacheRequest waiter_en;
+    TestCacheRequest waiter_fr;
+
+    auto& writer_en = create_cache_entry(disk_cache, holder_en, url, *en_headers);
+
+    // Before response headers arrive, both en and fr requests must wait.
+    EXPECT(disk_cache.create_entry(waiter_en, test_partition(), url, "GET"sv, *en_headers, UnixDateTime::now()).has<HTTP::DiskCache::CacheHasOpenEntry>());
+    EXPECT(disk_cache.create_entry(waiter_fr, test_partition(), url, "GET"sv, *fr_headers, UnixDateTime::now()).has<HTTP::DiskCache::CacheHasOpenEntry>());
+
+    // Once writer_en establishes Vary: Accept-Language, waiter_fr can start writing concurrently while writer_en is still open.
+    TRY_OR_FAIL(writer_en.write_status_and_reason(200, "OK"_string, *en_headers, *vary_response));
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(waiter_fr.unblocked_count, 1u);
+
+    auto& writer_fr = create_cache_entry(disk_cache, waiter_fr, url, *fr_headers);
+    TRY_OR_FAIL(writer_fr.write_status_and_reason(200, "OK"_string, *fr_headers, *vary_response));
+    TRY_OR_FAIL(writer_en.write_data("hello"sv.bytes()));
+    TRY_OR_FAIL(writer_fr.write_data("bonjour"sv.bytes()));
+    TRY_OR_FAIL(writer_en.flush(HTTP::HeaderList::create(en_headers->headers())));
+    TRY_OR_FAIL(writer_fr.flush(HTTP::HeaderList::create(fr_headers->headers())));
+
+    auto read_body = [&](HTTP::HeaderList const& headers) -> ByteString {
+        auto reader = open_cache_entry(disk_cache, holder_en, url, headers);
+        VERIFY(reader.has_value());
+        auto body_file = MUST(reader->take_body_file());
+        auto body = MUST(Core::ImmutableBytes::map_from_fd_range_and_close(body_file.fd, "vary body"sv, body_file.offset, body_file.size));
+        return ByteString::copy(body.bytes());
+    };
+
+    EXPECT_EQ(read_body(*en_headers), "hello"sv);
+    EXPECT_EQ(read_body(*fr_headers), "bonjour"sv);
+}
+
+TEST_CASE(waiters_resume_in_strict_fifo_order_without_queue_jumping)
+{
+    struct OrderedWaiter final : public HTTP::CacheRequest {
+        OrderedWaiter(HTTP::DiskCache& cache, URL::URL url, NonnullRefPtr<HTTP::HeaderList> headers, Vector<int>& order, int id)
+            : cache(cache)
+            , url(move(url))
+            , headers(move(headers))
+            , order(order)
+            , id(id)
+        {
+        }
+
+        virtual bool is_revalidation_request() const override { return false; }
+        virtual void notify_request_unblocked(Badge<HTTP::DiskCache>) override
+        {
+            order.append(id);
+            auto result = cache.create_entry(*this, test_partition(), url, "GET"sv, *headers, UnixDateTime::now());
+            if (result.has<Optional<HTTP::CacheEntryWriter&>>())
+                acquired_writer = result.get<Optional<HTTP::CacheEntryWriter&>>();
+        }
+
+        HTTP::DiskCache& cache;
+        URL::URL url;
+        NonnullRefPtr<HTTP::HeaderList> headers;
+        Vector<int>& order;
+        int id;
+        Optional<HTTP::CacheEntryWriter&> acquired_writer;
+    };
+
+    Core::EventLoop event_loop;
+    auto disk_cache = TRY_OR_FAIL(HTTP::DiskCache::create(HTTP::DiskCache::Mode::Testing, test_cache_root())).release_value();
+    auto url = parse_url("https://example.com/fifo"sv);
+    auto headers = create_cacheable_request_headers();
+
+    TestCacheRequest holder;
+    auto& initial_writer = create_cache_entry(disk_cache, holder, url, *headers);
+
+    Vector<int> wake_order;
+    OrderedWaiter first { disk_cache, url, headers, wake_order, 1 };
+    OrderedWaiter second { disk_cache, url, headers, wake_order, 2 };
+    OrderedWaiter latecomer { disk_cache, url, headers, wake_order, 3 };
+
+    EXPECT(disk_cache.create_entry(first, test_partition(), url, "GET"sv, *headers, UnixDateTime::now()).has<HTTP::DiskCache::CacheHasOpenEntry>());
+    EXPECT(disk_cache.create_entry(second, test_partition(), url, "GET"sv, *headers, UnixDateTime::now()).has<HTTP::DiskCache::CacheHasOpenEntry>());
+
+    // Release initial writer, scheduling deferred FIFO resumption.
+    initial_writer.remove_incomplete_entry();
+
+    // A newcomer arriving before the deferred callback fires must queue behind existing waiters instead of stealing the lock.
+    EXPECT(disk_cache.create_entry(latecomer, test_partition(), url, "GET"sv, *headers, UnixDateTime::now()).has<HTTP::DiskCache::CacheHasOpenEntry>());
+
+    // First pump: waiter 1 acquires the writer; waiters 2 and 3 are NOT spuriously woken.
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(wake_order, (Vector<int> { 1 }));
+    VERIFY(first.acquired_writer.has_value());
+
+    // Releasing waiter 1 wakes waiter 2 next (and not latecomer 3).
+    first.acquired_writer->remove_incomplete_entry();
+    first.acquired_writer.clear();
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(wake_order, (Vector<int> { 1, 2 }));
+    VERIFY(second.acquired_writer.has_value());
+
+    // Releasing waiter 2 wakes latecomer 3 last.
+    second.acquired_writer->remove_incomplete_entry();
+    second.acquired_writer.clear();
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT_EQ(wake_order, (Vector<int> { 1, 2, 3 }));
+    VERIFY(latecomer.acquired_writer.has_value());
+    latecomer.acquired_writer->remove_incomplete_entry();
+}

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/MemoryStream.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibTest/TestCase.h>
@@ -920,4 +921,52 @@ TEST_CASE(client_empty_close_preserves_status_and_masks_its_reply)
     EXPECT_EQ(reply[1], 0x82);
     EXPECT_EQ(reply[6] ^ reply[2], 0x03);
     EXPECT_EQ(reply[7] ^ reply[3], 0xe8);
+}
+
+TEST_CASE(send_stream_fragments_payload_into_rfc6455_continuation_frames)
+{
+    Core::EventLoop event_loop;
+    ServerConnection server;
+    server.handshake();
+
+    auto const& frames = server.transport->sent_frames();
+    auto handshake_frame_count = frames.size();
+
+    auto payload = "Hello fragmented WebSocket stream!"sv;
+    FixedMemoryStream stream { payload.bytes() };
+    TRY_OR_FAIL(server.socket->send_stream(stream, true, 10));
+
+    // 34 bytes split into 10-byte frames -> 4 frames: Text(FIN=0), Cont(FIN=0), Cont(FIN=0), Cont(FIN=1).
+    EXPECT_EQ(frames.size() - handshake_frame_count, 4u);
+    EXPECT_EQ(frames[handshake_frame_count + 0][0], 0x01); // FIN=0, Text
+    EXPECT_EQ(frames[handshake_frame_count + 1][0], 0x00); // FIN=0, Continuation
+    EXPECT_EQ(frames[handshake_frame_count + 2][0], 0x00); // FIN=0, Continuation
+    EXPECT_EQ(frames[handshake_frame_count + 3][0], 0x80); // FIN=1, Continuation
+
+    // Feed the serialized frames into a client WebSocket to verify wire-level reassembly.
+    auto client_transport = adopt_ref(*new TestWebSocketImpl);
+    auto client = WebSocket::WebSocket::create(WebSocket::ConnectionInfo(URL::Parser::basic_parse("ws://localhost/"sv).release_value()), client_transport);
+    Vector<ByteString> received;
+    bool received_is_text = false;
+    client->on_message = [&](auto message) {
+        received_is_text = message.is_text();
+        received.append(ByteString::copy(message.data()));
+    };
+    client->start();
+
+    ByteBuffer wire;
+    for (size_t i = handshake_frame_count; i < frames.size(); ++i)
+        wire.append(frames[i]);
+    client_transport->receive(move(wire));
+
+    EXPECT_EQ(received.size(), 1u);
+    EXPECT(received_is_text);
+    EXPECT_EQ(received[0], payload);
+
+    // Empty stream sends a single empty final binary frame.
+    FixedMemoryStream empty_stream { ReadonlyBytes {} };
+    TRY_OR_FAIL(server.socket->send_stream(empty_stream, false, 10));
+    EXPECT_EQ(frames.size() - handshake_frame_count, 5u);
+    EXPECT_EQ(frames[handshake_frame_count + 4][0], 0x82); // FIN=1, Binary
+    EXPECT_EQ(frames[handshake_frame_count + 4][1], 0x00); // length 0
 }

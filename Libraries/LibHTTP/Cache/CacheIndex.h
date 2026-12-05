@@ -57,6 +57,7 @@ public:
     void remove_entries_for_cache_key(CacheDigest const& cache_key, OnEntryRemoved on_entry_removed);
 
     Optional<Entry const&> find_entry(CacheDigest const& cache_key, HeaderList const& request_headers);
+    Optional<Entry const&> find_complete_entry(CacheDigest const& cache_key, HeaderList const& request_headers);
     bool has_entry(CacheDigest const& cache_key, CacheDigest const& vary_key);
 
     ErrorOr<void> update_response_headers(CacheDigest const& cache_key, CacheDigest const& vary_key, NonnullRefPtr<HeaderList>, UnixDateTime request_time, UnixDateTime response_time);

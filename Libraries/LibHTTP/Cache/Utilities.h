@@ -31,11 +31,42 @@ constexpr inline size_t MAXIMUM_CACHE_ENTRY_VARIANT_COUNT = 16;
 i64 compute_maximum_disk_cache_size(u64 free_bytes, u64 limit_maximum_disk_cache_size = DEFAULT_MAXIMUM_DISK_CACHE_SIZE);
 i64 compute_maximum_disk_cache_entry_size(i64 maximum_disk_cache_size);
 
+struct ByteRangeSpec {
+    // When first is empty and last is set, this represents a suffix-byte-range-spec (-<last>).
+    Optional<u64> first;
+    Optional<u64> last;
+
+    bool operator==(ByteRangeSpec const&) const = default;
+};
+
+struct ResolvedByteRange {
+    u64 first { 0 };
+    u64 last { 0 };
+
+    u64 length() const { return last - first + 1; }
+    bool operator==(ResolvedByteRange const&) const = default;
+};
+
+struct ContentRange {
+    u64 first { 0 };
+    u64 last { 0 };
+    Optional<u64> complete_length;
+
+    u64 length() const { return last - first + 1; }
+    bool operator==(ContentRange const&) const = default;
+};
+
+Optional<ByteRangeSpec> parse_single_byte_range(StringView range_header);
+Optional<ContentRange> parse_content_range(StringView content_range_header);
+Optional<ResolvedByteRange> resolve_byte_range(ByteRangeSpec const&, u64 complete_length);
+bool request_range_matches_content_range(ByteRangeSpec const&, ContentRange const&);
+
 String serialize_url_for_cache_storage(URL::URL const&);
 CacheDigest create_cache_key(Utf16View const& partition, StringView url, StringView method);
 CacheKey create_cache_key(StringView url, StringView method);
 Optional<Vector<ByteString>> vary_field_names(HeaderList const& response_headers);
 Optional<CacheDigest> create_vary_key(HeaderList const& request_headers, HeaderList const& response_headers);
+Optional<CacheDigest> create_vary_key_for_complete_response(HeaderList const& request_headers, HeaderList const& response_headers);
 LexicalPath path_for_cache_entry(LexicalPath const& cache_directory, CacheDigest const& cache_key, CacheDigest const& vary_key);
 
 bool is_cacheable(StringView method, HeaderList const&);

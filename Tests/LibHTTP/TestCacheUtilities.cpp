@@ -324,3 +324,44 @@ TEST_CASE(vary_key_normalizes_accept_charset)
     auto second = HTTP::create_vary_key(*HTTP::HeaderList::create({ { "Accept-Charset", "ISO-8859-1;q=0.5, UTF-8" } }), *response_headers);
     EXPECT(first == second);
 }
+
+TEST_CASE(partial_response_range_parsing_and_cacheability)
+{
+    EXPECT(HTTP::parse_single_byte_range("bytes=0-99"sv) == HTTP::ByteRangeSpec { 0u, 99u });
+    EXPECT(HTTP::parse_single_byte_range("BYTES=50-"sv) == HTTP::ByteRangeSpec { 50u, {} });
+    EXPECT(HTTP::parse_single_byte_range("bytes=-25"sv) == HTTP::ByteRangeSpec { {}, 25u });
+    EXPECT(!HTTP::parse_single_byte_range("bytes=0-10, 20-30"sv).has_value());
+    EXPECT(!HTTP::parse_single_byte_range("items=0-5"sv).has_value());
+    EXPECT(!HTTP::parse_single_byte_range("bytes=10-5"sv).has_value());
+    EXPECT(!HTTP::parse_single_byte_range("bytes=-0"sv).has_value());
+
+    EXPECT(HTTP::parse_content_range("bytes 0-99/500"sv) == HTTP::ContentRange { 0u, 99u, 500u });
+    EXPECT(HTTP::parse_content_range("bytes 0-99/*"sv) == HTTP::ContentRange { 0u, 99u, {} });
+    EXPECT(!HTTP::parse_content_range("bytes */500"sv).has_value());
+    EXPECT(!HTTP::parse_content_range("bytes 100-50/500"sv).has_value());
+    EXPECT(!HTTP::parse_content_range("bytes 0-500/500"sv).has_value());
+
+    EXPECT(HTTP::is_cacheable("GET"sv, *HTTP::HeaderList::create({ { "Range"sv, "bytes=0-99"sv } })));
+    EXPECT(!HTTP::is_cacheable("GET"sv, *HTTP::HeaderList::create({ { "Range"sv, "bytes=0-9, 10-19"sv } })));
+
+    EXPECT(HTTP::is_cacheable(206, *HTTP::HeaderList::create({ { "Content-Range"sv, "bytes 0-9/100"sv } })));
+    EXPECT(!HTTP::is_cacheable(206, *HTTP::HeaderList::create()));
+    EXPECT(!HTTP::is_cacheable(206, *HTTP::HeaderList::create({ { "Content-Range"sv, "bytes */100"sv } })));
+    EXPECT(!HTTP::is_cacheable(206, *HTTP::HeaderList::create({ { "Content-Range"sv, "bytes 0-9/100"sv }, { "Content-Type"sv, "multipart/byteranges; boundary=abc"sv } })));
+
+    auto partial_response = HTTP::HeaderList::create({ { "Content-Range"sv, "bytes 0-9/100"sv } });
+    auto matching_request = HTTP::HeaderList::create({ { "Range"sv, "bytes=0-9"sv } });
+    auto mismatching_request = HTTP::HeaderList::create({ { "Range"sv, "bytes=10-19"sv } });
+    auto full_request = HTTP::HeaderList::create();
+
+    EXPECT(HTTP::create_vary_key(*matching_request, *partial_response).has_value());
+    EXPECT(!HTTP::create_vary_key(*mismatching_request, *partial_response).has_value());
+    EXPECT(!HTTP::create_vary_key(*full_request, *partial_response).has_value());
+}
+
+TEST_CASE(extract_cache_control_directive_rejects_unterminated_quoted_string)
+{
+    EXPECT(!HTTP::extract_cache_control_directive("no-store=\"unterminated"sv, "no-store"sv).has_value());
+    EXPECT_EQ(HTTP::extract_cache_control_directive("max-age=60, x-ext=\"unterminated"sv, "max-age"sv), Optional<StringView> { "60"sv });
+    EXPECT(!HTTP::extract_cache_control_directive("x-ext=\"unterminated, max-age=60"sv, "max-age"sv).has_value());
+}

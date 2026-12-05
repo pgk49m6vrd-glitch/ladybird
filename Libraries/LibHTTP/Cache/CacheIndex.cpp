@@ -560,6 +560,24 @@ Optional<CacheIndex::Entry const&> CacheIndex::find_entry(CacheDigest const& cac
     return selected_entry;
 }
 
+Optional<CacheIndex::Entry const&> CacheIndex::find_complete_entry(CacheDigest const& cache_key, HeaderList const& request_headers)
+{
+    auto& entries = entries_for_cache_key(cache_key);
+    Optional<Entry const&> selected_entry;
+
+    for (auto const& entry : entries) {
+        if (entry.response_headers->contains("Content-Encoding"sv))
+            continue;
+        if (create_vary_key_for_complete_response(request_headers, entry.response_headers) != entry.vary_key)
+            continue;
+
+        if (!selected_entry.has_value() || entry.response_time > selected_entry->response_time)
+            selected_entry = entry;
+    }
+
+    return selected_entry;
+}
+
 Vector<CacheIndex::Entry>& CacheIndex::entries_for_cache_key(CacheDigest const& cache_key)
 {
     return m_entries.ensure(cache_key, [&]() {

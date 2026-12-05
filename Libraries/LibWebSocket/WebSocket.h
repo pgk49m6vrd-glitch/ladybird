@@ -75,6 +75,9 @@ public:
     // This can only be used if the `ready_state` is `ReadyState::Open`
     void send(Message const&);
 
+    // Streams an arbitrarily large payload as one or more RFC 6455 §5.4 frames without buffering the full message.
+    ErrorOr<void> send_stream(Stream&, bool is_text, size_t max_frame_payload_size = 64 * KiB);
+
     // This can only be used if the `ready_state` is `ReadyState::Open`
     void close(u16 code = to_underlying(CloseStatusCode::NoStatusReceived), ByteString const& reason = {});
 

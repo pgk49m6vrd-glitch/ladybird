@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/AnyOf.h>
 #include <AK/Debug.h>
 #include <AK/Utf16String.h>
 #include <LibCore/Directory.h>
@@ -63,15 +64,52 @@ void DiskCache::remove(Mode mode, LexicalPath const& cache_root)
 DiskCache::DiskCache(Mode mode, NonnullRefPtr<Database::Database> database, LexicalPath cache_directory, CacheIndex index)
     : m_mode(mode)
     , m_database(move(database))
+    , m_callback_state(adopt_ref(*new CallbackState(this)))
     , m_cache_directory(move(cache_directory))
     , m_index(move(index))
 {
 }
 
-DiskCache::DiskCache(DiskCache&&) = default;
-DiskCache& DiskCache::operator=(DiskCache&&) = default;
+DiskCache::DiskCache(DiskCache&& other)
+    : m_mode(other.m_mode)
+    , m_database(move(other.m_database))
+    , m_callback_state(move(other.m_callback_state))
+    , m_open_cache_entries(move(other.m_open_cache_entries))
+    , m_requests_waiting_completion(move(other.m_requests_waiting_completion))
+    , m_cache_directory(move(other.m_cache_directory))
+    , m_index(move(other.m_index))
+{
+    if (m_callback_state)
+        m_callback_state->disk_cache = this;
+}
 
-DiskCache::~DiskCache() = default;
+DiskCache& DiskCache::operator=(DiskCache&& other)
+{
+    if (this == &other)
+        return *this;
+
+    if (m_callback_state)
+        m_callback_state->disk_cache = nullptr;
+
+    m_mode = other.m_mode;
+    m_database = move(other.m_database);
+    m_callback_state = move(other.m_callback_state);
+    m_open_cache_entries = move(other.m_open_cache_entries);
+    m_requests_waiting_completion = move(other.m_requests_waiting_completion);
+    m_cache_directory = move(other.m_cache_directory);
+    m_index = move(other.m_index);
+
+    if (m_callback_state)
+        m_callback_state->disk_cache = this;
+
+    return *this;
+}
+
+DiskCache::~DiskCache()
+{
+    if (m_callback_state)
+        m_callback_state->disk_cache = nullptr;
+}
 
 Variant<Optional<CacheEntryWriter&>, DiskCache::CacheHasOpenEntry> DiskCache::create_entry(CacheRequest& request, Utf16String const& partition, URL::URL const& url, StringView method, HeaderList const& request_headers, UnixDateTime request_start_time)
 {
@@ -86,7 +124,7 @@ Variant<Optional<CacheEntryWriter&>, DiskCache::CacheHasOpenEntry> DiskCache::cr
     auto serialized_url = serialize_url_for_cache_storage(url);
     auto cache_key = create_cache_key(partition, serialized_url, method);
 
-    if (check_if_cache_has_open_entry(request, cache_key, url, CheckReaderEntries::Yes))
+    if (check_if_cache_has_open_entry(request, cache_key, request_headers, url, CheckReaderEntries::Yes))
         return CacheHasOpenEntry {};
 
     auto current_time_offset_for_testing = compute_current_time_offset_for_testing(*this, request_headers);
@@ -120,10 +158,22 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
     auto serialized_url = serialize_url_for_cache_storage(url);
     auto cache_key = create_cache_key(partition, serialized_url, method);
 
-    if (check_if_cache_has_open_entry(request, cache_key, url, open_mode == OpenMode::Read ? CheckReaderEntries::No : CheckReaderEntries::Yes))
+    if (check_if_cache_has_open_entry(request, cache_key, request_headers, url, open_mode == OpenMode::Read ? CheckReaderEntries::No : CheckReaderEntries::Yes))
         return CacheHasOpenEntry {};
 
     auto index_entry = m_index.find_entry(cache_key, request_headers);
+    Optional<ByteRangeSpec> synthesize_range;
+
+    if (!index_entry.has_value() && open_mode == OpenMode::Read && method == "GET"sv) {
+        if (auto range_header = request_headers.get("Range"sv); range_header.has_value()) {
+            if (auto parsed_range = parse_single_byte_range(*range_header); parsed_range.has_value()) {
+                index_entry = m_index.find_complete_entry(cache_key, request_headers);
+                if (index_entry.has_value())
+                    synthesize_range = parsed_range;
+            }
+        }
+    }
+
     if (!index_entry.has_value()) {
         dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[35;1mNo cache entry for\033[0m {}", url);
         return Optional<CacheEntryReader&> {};
@@ -140,6 +190,15 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
         return Optional<CacheEntryReader&> {};
     }
 
+    Optional<ResolvedByteRange> resolved_range;
+    if (synthesize_range.has_value()) {
+        if (cache_entry.value()->status_code() != 200)
+            return Optional<CacheEntryReader&> {};
+        resolved_range = resolve_byte_range(*synthesize_range, index_entry->data_size);
+        if (!resolved_range.has_value())
+            return Optional<CacheEntryReader&> {};
+    }
+
     auto current_time_offset_for_testing = compute_current_time_offset_for_testing(*this, request_headers);
 
     auto const& response_headers = cache_entry.value()->response_headers();
@@ -148,7 +207,7 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
 
     auto revalidate_cache_entry = [&]() -> ErrorOr<void, CacheHasOpenEntry> {
         // We will hold an exclusive lock on the cache entry for revalidation requests.
-        if (check_if_cache_has_open_entry(request, cache_key, url, CheckReaderEntries::Yes))
+        if (check_if_cache_has_open_entry(request, cache_key, request_headers, url, CheckReaderEntries::Yes))
             return CacheHasOpenEntry {};
 
         dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[36;1mMust revalidate cache entry for\033[0m {} (lifetime={}s age={}s)", url, freshness_lifetime.to_seconds(), current_age.to_seconds());
@@ -159,6 +218,8 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
     switch (cache_lifetime_status(request_headers, response_headers, freshness_lifetime, current_age)) {
     case CacheLifetimeStatus::Fresh:
         if (cache_mode == CacheMode::NoCache) {
+            if (resolved_range.has_value())
+                return Optional<CacheEntryReader&> {};
             if (!response_headers.contains("ETag"sv) && !response_headers.contains("Last-Modified"sv)) {
                 dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[33;1mCache entry cannot be revalidated for\033[0m {}", url);
                 return Optional<CacheEntryReader&> {};
@@ -193,6 +254,8 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
         //     staleness", which includes responses that must be revalidated. Other engines behave the same way.
         if (request_permits_stale_responses(cache_mode, request_headers)) {
             dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[32;1mOpened expired cache entry for\033[0m {} (lifetime={}s age={}s) ({} bytes)", url, freshness_lifetime.to_seconds(), current_age.to_seconds(), index_entry->data_size);
+        } else if (resolved_range.has_value()) {
+            return Optional<CacheEntryReader&> {};
         } else if (open_mode == OpenMode::Read) {
             TRY(revalidate_cache_entry());
         } else {
@@ -204,6 +267,8 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
     case CacheLifetimeStatus::StaleWhileRevalidate:
         if (request_permits_stale_responses(cache_mode, request_headers)) {
             dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[32;1mOpened expired cache entry for\033[0m {} (lifetime={}s age={}s) ({} bytes)", url, freshness_lifetime.to_seconds(), current_age.to_seconds(), index_entry->data_size);
+        } else if (resolved_range.has_value()) {
+            return Optional<CacheEntryReader&> {};
         } else if (open_mode == OpenMode::Read) {
             dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[36;1mMust revalidate, but may use, cache entry for\033[0m {} (lifetime={}s age={}s)", url, freshness_lifetime.to_seconds(), current_age.to_seconds());
             cache_entry.value()->set_revalidation_type(CacheEntryReader::RevalidationType::StaleWhileRevalidate);
@@ -214,39 +279,210 @@ Variant<Optional<CacheEntryReader&>, DiskCache::CacheHasOpenEntry> DiskCache::op
         break;
     }
 
+    if (resolved_range.has_value())
+        cache_entry.value()->apply_byte_range(*resolved_range);
+
     auto* cache_entry_pointer = cache_entry.value().ptr();
     m_open_cache_entries.ensure(cache_key).append({ cache_entry.release_value(), request });
 
     return Optional<CacheEntryReader&> { *cache_entry_pointer };
 }
 
-bool DiskCache::check_if_cache_has_open_entry(CacheRequest& request, CacheDigest const& cache_key, URL::URL const& url, CheckReaderEntries check_reader_entries)
+bool DiskCache::open_entry_conflicts_with_request(OpenCacheEntry const& open_entry, HeaderList const& request_headers, CheckReaderEntries check_reader_entries) const
 {
-    // FIXME: We purposefully do not use the vary key here, as we do not yet have it when creating a CacheEntryWriter
-    //        (we can only compute it once we receive the response headers). We could come up with a more sophisticated
-    //        cache entry lock that allows concurrent writes to cache entries with different vary keys. But for now, we
-    //        lock based on the cache key alone (i.e. URL and method).
-    auto open_entries = m_open_cache_entries.get(cache_key);
-    if (!open_entries.has_value())
-        return false;
+    auto const& entry = *open_entry.entry;
+    bool is_writer = is<CacheEntryWriter>(entry);
 
-    for (auto const& [open_entry, open_request] : *open_entries) {
-        if (is<CacheEntryWriter>(*open_entry)) {
-            dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[36;1mDeferring cache entry for\033[0m {} (waiting for existing writer)", url);
-            m_requests_waiting_completion.ensure(cache_key).append(request);
+    if (!is_writer) {
+        // We allow concurrent readers unless another reader is open for revalidation or the caller requires exclusive
+        // access (e.g. creating a writer or starting revalidation).
+        bool is_revalidating_reader = open_entry.request && open_entry.request->is_revalidation_request();
+        if (check_reader_entries == CheckReaderEntries::No && !is_revalidating_reader)
+            return false;
+    }
+
+    // Writers do not know their Vary / Content-Range headers until response headers arrive; until then they lock the
+    // entire cache key. Once the vary key is known, requests targeting a different variant may proceed concurrently.
+    if (!entry.has_vary_key())
+        return true;
+
+    auto const* response_headers = entry.stored_response_headers();
+    if (!response_headers)
+        return true;
+
+    if (entry.stored_status_code() == 206) {
+        auto candidate_vary_key = create_vary_key(request_headers, *response_headers);
+        return candidate_vary_key.has_value() && *candidate_vary_key == entry.vary_key();
+    }
+
+    auto candidate_vary_key = create_vary_key_for_complete_response(request_headers, *response_headers);
+    return !candidate_vary_key.has_value() || *candidate_vary_key == entry.vary_key();
+}
+
+bool DiskCache::check_if_cache_has_open_entry(CacheRequest& request, CacheDigest const& cache_key, HeaderList const& request_headers, URL::URL const& url, CheckReaderEntries check_reader_entries)
+{
+    if (auto open_entries = m_open_cache_entries.get(cache_key); open_entries.has_value()) {
+        for (auto const& open_entry : *open_entries) {
+            if (!open_entry_conflicts_with_request(open_entry, request_headers, check_reader_entries))
+                continue;
+
+            dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[36;1mDeferring cache entry for\033[0m {} (waiting for existing {})", url, is<CacheEntryWriter>(*open_entry.entry) ? "writer"sv : "reader"sv);
+            enqueue_waiting_request(cache_key, request);
             return true;
         }
+    }
 
-        // We allow concurrent readers unless another reader is open for revalidation. That reader will issue the network
-        // request, which may then result in the cache entry being updated or deleted.
-        if (check_reader_entries == CheckReaderEntries::Yes || (open_request && open_request->is_revalidation_request())) {
-            dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[36;1mDeferring cache entry for\033[0m {} (waiting for existing reader)", url);
-            m_requests_waiting_completion.ensure(cache_key).append(request);
+    // Preserve FIFO ordering when a deferred resumption is pending: new requests join the back of the queue instead
+    // of jumping ahead of waiters that were already queued for this cache key.
+    if (auto queue = m_requests_waiting_completion.get(cache_key); queue.has_value()) {
+        bool is_active_resumed = queue->is_resuming && queue->active_resumed_request.ptr() == &request;
+        if (!is_active_resumed && queue->resumption_scheduled && any_of(queue->waiters, [](auto const& waiter) { return static_cast<bool>(waiter); })) {
+            dbgln_if(HTTP_DISK_CACHE_DEBUG, "\033[36m[disk]\033[0m \033[36;1mDeferring cache entry for\033[0m {} (waiting behind queued requests)", url);
+            enqueue_waiting_request(cache_key, request);
             return true;
         }
     }
 
     return false;
+}
+
+void DiskCache::enqueue_waiting_request(CacheDigest const& cache_key, CacheRequest& request)
+{
+    auto& queue = m_requests_waiting_completion.ensure(cache_key);
+    if (queue.is_resuming) {
+        if (queue.active_resumed_request.ptr() == &request)
+            queue.reblocked_waiters.append(request);
+        else
+            queue.newly_queued_waiters.append(request);
+        return;
+    }
+
+    queue.waiters.append(request);
+}
+
+void DiskCache::schedule_resumption_for_waiting_requests(CacheDigest const& cache_key)
+{
+    auto queue = m_requests_waiting_completion.get(cache_key);
+    if (!queue.has_value())
+        return;
+
+    if (queue->is_resuming) {
+        queue->needs_resumption_after_round = true;
+        return;
+    }
+
+    if (queue->waiters.is_empty() || queue->resumption_scheduled)
+        return;
+
+    queue->resumption_scheduled = true;
+
+    // We defer resuming requests to ensure we are outside of any internal curl callbacks. For example, when curl
+    // invokes the CURLOPT_WRITEFUNCTION callback, we will flush pending HTTP headers to the disk cache. If that
+    // does not succeed, we delete the cache entry, and end up here. We must queue the new request outside of that
+    // callback, otherwise curl will return CURLM_RECURSIVE_API_CALL error codes.
+    Core::deferred_invoke([state = m_callback_state, cache_key]() {
+        if (state && state->disk_cache)
+            state->disk_cache->resume_waiting_requests(cache_key);
+    });
+}
+
+void DiskCache::resume_waiting_requests(CacheDigest const& cache_key)
+{
+    auto queue = m_requests_waiting_completion.get(cache_key);
+    if (!queue.has_value())
+        return;
+
+    queue->resumption_scheduled = false;
+    if (queue->waiters.is_empty()) {
+        m_requests_waiting_completion.remove(cache_key);
+        return;
+    }
+
+    auto has_unkeyed_writer = [&]() {
+        auto open_entries = m_open_cache_entries.get(cache_key);
+        if (!open_entries.has_value())
+            return false;
+        return any_of(*open_entries, [](auto const& open_entry) {
+            return is<CacheEntryWriter>(*open_entry.entry) && !open_entry.entry->has_vary_key();
+        });
+    };
+
+    auto round = move(queue->waiters);
+    queue->is_resuming = true;
+    queue->needs_resumption_after_round = false;
+
+    size_t index = 0;
+    while (index < round.size()) {
+        // If an earlier waiter in FIFO order opened a new unkeyed writer, no subsequent waiter can make progress until
+        // its headers arrive or it closes; leave remaining waiters undisturbed in their original FIFO order.
+        if (has_unkeyed_writer())
+            break;
+
+        auto request = round[index++];
+        if (!request)
+            continue;
+
+        queue = m_requests_waiting_completion.get(cache_key);
+        if (!queue.has_value())
+            return;
+
+        queue->active_resumed_request = request;
+        request->notify_request_unblocked({});
+
+        queue = m_requests_waiting_completion.get(cache_key);
+        if (!queue.has_value())
+            return;
+
+        queue->active_resumed_request = nullptr;
+    }
+
+    queue = m_requests_waiting_completion.get(cache_key);
+    if (!queue.has_value())
+        return;
+
+    Vector<WeakPtr<CacheRequest>, 1> remaining_waiters;
+    for (auto& waiter : queue->reblocked_waiters) {
+        if (waiter)
+            remaining_waiters.append(move(waiter));
+    }
+    for (; index < round.size(); ++index) {
+        if (round[index])
+            remaining_waiters.append(move(round[index]));
+    }
+    for (auto& waiter : queue->newly_queued_waiters) {
+        if (waiter)
+            remaining_waiters.append(move(waiter));
+    }
+
+    queue->reblocked_waiters.clear();
+    queue->newly_queued_waiters.clear();
+    queue->waiters = move(remaining_waiters);
+    queue->is_resuming = false;
+
+    bool should_reschedule = exchange(queue->needs_resumption_after_round, false);
+
+    if (queue->waiters.is_empty()) {
+        m_requests_waiting_completion.remove(cache_key);
+    } else if (should_reschedule) {
+        schedule_resumption_for_waiting_requests(cache_key);
+    }
+}
+
+bool DiskCache::has_conflicting_open_entry(Badge<CacheEntryWriter>, CacheEntryWriter const& writer, CacheDigest const& vary_key) const
+{
+    auto open_entries = m_open_cache_entries.get(writer.cache_key());
+    if (!open_entries.has_value())
+        return false;
+
+    return any_of(*open_entries, [&](auto const& open_entry) {
+        return open_entry.entry.ptr() != &writer && open_entry.entry->has_vary_key() && open_entry.entry->vary_key() == vary_key;
+    });
+}
+
+void DiskCache::writer_vary_key_became_available(Badge<CacheEntryWriter>, CacheEntryWriter const& writer)
+{
+    // Waiters targeting other Vary or Content-Range variants can now proceed concurrently.
+    schedule_resumption_for_waiting_requests(writer.cache_key());
 }
 
 Optional<MonotonicTime> DiskCache::last_activity_time_of_open_entries(Utf16String const& partition, URL::URL const& url, StringView method) const
@@ -371,32 +607,20 @@ void DiskCache::close_entry(CacheEntry const& cache_entry)
         return;
 
     open_entries->remove_first_matching([&](auto const& open_entry) { return open_entry.entry.ptr() == &cache_entry; });
-    if (open_entries->size() > 0)
-        return;
+    if (open_entries->is_empty())
+        m_open_cache_entries.remove(cache_key);
 
-    m_open_cache_entries.remove(cache_key);
-
-    // FIXME: This creates a bit of a first-past-the-post situation if a resumed request causes other pending requests
-    //        to become delayed again. We may want to come up with some method to control the order of resumed requests.
-    if (auto pending_requests = m_requests_waiting_completion.take(cache_key); pending_requests.has_value()) {
-        // We defer resuming requests to ensure we are outside of any internal curl callbacks. For example, when curl
-        // invokes the CURLOPT_WRITEFUNCTION callback, we will flush pending HTTP headers to the disk cache. If that
-        // does not succeed, we delete the cache entry, and end up here. We must queue the new request outside of that
-        // callback, otherwise curl will return CURLM_RECURSIVE_API_CALL error codes.
-        Core::deferred_invoke([pending_requests = pending_requests.release_value()]() {
-            for (auto const& request : pending_requests) {
-                if (request)
-                    request->notify_request_unblocked({});
-            }
-        });
-    }
+    // Even if another variant remains open for this cache key, closing this entry may unblock waiters for its variant.
+    schedule_resumption_for_waiting_requests(cache_key);
 }
 
 void DiskCache::delete_entry(CacheDigest const& cache_key, CacheDigest const& vary_key)
 {
     if (auto open_entries = m_open_cache_entries.get(cache_key); open_entries.has_value()) {
-        for (auto const& [open_entry, _] : *open_entries)
-            open_entry->mark_for_deletion({});
+        for (auto const& [open_entry, _] : *open_entries) {
+            if (!open_entry->has_vary_key() || open_entry->vary_key() == vary_key)
+                open_entry->mark_for_deletion({});
+        }
     }
 
     remove_entry_files(cache_key, vary_key);

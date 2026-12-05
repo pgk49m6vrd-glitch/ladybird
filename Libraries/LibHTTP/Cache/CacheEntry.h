@@ -69,6 +69,11 @@ public:
     virtual ~CacheEntry() = default;
 
     CacheDigest const& cache_key() const { return m_cache_key; }
+    CacheDigest const& vary_key() const { return m_vary_key; }
+    bool has_vary_key() const { return m_has_vary_key; }
+    u32 stored_status_code() const { return m_cache_header.status_code; }
+    virtual HeaderList const* stored_response_headers() const = 0;
+
     u64 body_size() const { return m_cache_footer.data_size; }
 
     void remove();
@@ -76,7 +81,7 @@ public:
     void mark_for_deletion(Badge<DiskCache>) { m_marked_for_deletion = true; }
 
 protected:
-    CacheEntry(DiskCache&, CacheIndex&, CacheDigest const& cache_key, CacheDigest const& vary_key, String url, Optional<LexicalPath>, CacheHeader);
+    CacheEntry(DiskCache&, CacheIndex&, CacheDigest const& cache_key, CacheDigest const& vary_key, bool has_vary_key, String url, Optional<LexicalPath>, CacheHeader);
 
     void close_and_destroy_cache_entry();
 
@@ -85,6 +90,7 @@ protected:
 
     CacheDigest m_cache_key;
     CacheDigest m_vary_key;
+    bool m_has_vary_key { false };
 
     String m_url;
     Optional<LexicalPath> m_path;
@@ -99,6 +105,8 @@ class CacheEntryWriter final : public CacheEntry {
 public:
     static ErrorOr<NonnullOwnPtr<CacheEntryWriter>> create(DiskCache&, CacheIndex&, CacheDigest const& cache_key, String url, UnixDateTime request_time, AK::Duration current_time_offset_for_testing);
     virtual ~CacheEntryWriter() override = default;
+
+    virtual HeaderList const* stored_response_headers() const override { return m_response_headers.ptr(); }
 
     ErrorOr<void> write_status_and_reason(u32 status_code, Optional<String> reason_phrase, HeaderList const& request_headers, HeaderList const& response_headers);
     ErrorOr<void> write_data(ReadonlyBytes);
@@ -123,10 +131,14 @@ private:
     AK::Duration m_current_time_offset_for_testing;
 };
 
+struct ResolvedByteRange;
+
 class CacheEntryReader final : public CacheEntry {
 public:
     static ErrorOr<NonnullOwnPtr<CacheEntryReader>> create(DiskCache&, CacheIndex&, CacheDigest const& cache_key, CacheDigest const& vary_key, String const& url, NonnullRefPtr<HeaderList>, u64 data_size);
     virtual ~CacheEntryReader() override = default;
+
+    virtual HeaderList const* stored_response_headers() const override { return m_response_headers.ptr(); }
 
     enum class RevalidationType {
         None,
@@ -136,6 +148,8 @@ public:
     RevalidationType revalidation_type() const { return m_revalidation_type; }
     void set_revalidation_type(RevalidationType revalidation_type) { m_revalidation_type = revalidation_type; }
 
+    void apply_byte_range(ResolvedByteRange const&);
+
     void revalidation_succeeded(HeaderList const&, UnixDateTime request_time, UnixDateTime response_time);
     void revalidation_failed();
 
@@ -143,9 +157,9 @@ public:
 
     ErrorOr<CacheEntryBodyFile> take_body_file();
 
-    u64 body_size() const { return m_data_size; }
+    u64 body_size() const { return m_response_size; }
 
-    u32 status_code() const { return m_cache_header.status_code; }
+    u32 status_code() const { return m_response_status_code; }
     Optional<String> const& reason_phrase() const { return m_reason_phrase; }
     HeaderList& response_headers() { return m_response_headers; }
     HeaderList const& response_headers() const { return m_response_headers; }
@@ -169,6 +183,7 @@ private:
     Function<void(u64)> m_on_send_error;
     u64 m_bytes_sent { 0 };
 
+    u32 m_response_status_code { 0 };
     Optional<String> m_reason_phrase;
     NonnullRefPtr<HeaderList> m_response_headers;
 
@@ -176,6 +191,8 @@ private:
 
     u64 const m_data_offset { 0 };
     u64 const m_data_size { 0 };
+    u64 m_response_offset { 0 };
+    u64 m_response_size { 0 };
 };
 
 }

@@ -27,6 +27,10 @@
 #include <RequestServer/Resolver.h>
 #include <RequestServer/ResourceSubstitutionMap.h>
 #include <RequestServer/Sandbox.h>
+#include <csignal>
+#ifdef AK_OS_WINDOWS
+#    include <AK/Windows.h>
+#endif
 
 namespace RequestServer {
 
@@ -34,11 +38,26 @@ OwnPtr<ResourceSubstitutionMap> g_resource_substitution_map;
 
 }
 
-#ifndef AK_OS_WINDOWS
 static void handle_signal(int signal)
 {
     VERIFY(signal == SIGINT || signal == SIGTERM);
     Core::EventLoop::current().quit(0);
+}
+
+#ifdef AK_OS_WINDOWS
+static BOOL WINAPI handle_windows_console_ctrl(DWORD ctrl_type)
+{
+    switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        (void)raise(SIGTERM);
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 #endif
 
@@ -104,10 +123,10 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 #endif
 
     auto& event_loop = Core::EventLoop::initialize_for_current_thread();
-    // FIXME: Have another way to signal the event loop to gracefully quit on windows.
-#ifndef AK_OS_WINDOWS
     Core::EventLoop::register_signal(SIGINT, handle_signal);
     Core::EventLoop::register_signal(SIGTERM, handle_signal);
+#ifdef AK_OS_WINDOWS
+    (void)SetConsoleCtrlHandler(handle_windows_console_ctrl, TRUE);
 #endif
 
     Optional<HTTP::DiskCache> disk_cache;

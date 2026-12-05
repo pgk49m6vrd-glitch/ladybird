@@ -48,20 +48,25 @@ public:
         u64 last_use { 0 };
     };
 
+    struct PendingEntryKey {
+        CacheKey cache_key;
+        CacheDigest vary_key;
+    };
+
     static NonnullRefPtr<MemoryCache> create(NonnullRefPtr<MemoryCacheUsage> = adopt_ref(*new MemoryCacheUsage));
     ~MemoryCache();
 
-    Optional<Entry const&> open_entry(URL::URL const&, StringView method, HeaderList const& request_headers, CacheMode);
+    Optional<Entry> open_entry(URL::URL const&, StringView method, HeaderList const& request_headers, CacheMode);
 
-    void create_entry(URL::URL const&, StringView method, HeaderList const& request_headers, UnixDateTime request_time, u32 status_code, ByteString reason_phrase, HeaderList const& response_headers);
-    void finalize_entry(URL::URL const&, StringView method, HeaderList const& request_headers, u32 status_code, HeaderList const& response_headers, Core::ImmutableBytes response_body);
-    // Drops the oldest pending entry with the request's cache and vary keys, for a response whose body will not be
+    Optional<PendingEntryKey> create_entry(URL::URL const&, StringView method, HeaderList const& request_headers, UnixDateTime request_time, u32 status_code, ByteString reason_phrase, HeaderList const& response_headers);
+    void finalize_entry(PendingEntryKey const&, Core::ImmutableBytes response_body);
+    // Drops the oldest pending entry with the given cache and vary keys, for a response whose body will not be
     // finalized. A response that is not stored can still be meant to replace the stored one.
     enum class StoredResponse : u8 {
         Keep,
         Retire,
     };
-    void abandon_entry(URL::URL const&, StringView method, HeaderList const& request_headers, HeaderList const& response_headers, StoredResponse);
+    void abandon_entry(PendingEntryKey const&, HeaderList const& request_headers, StoredResponse);
 
     void invalidate(URL::URL const&);
 

@@ -70,6 +70,8 @@ public:
     LexicalPath const& cache_directory() const { return m_cache_directory; }
 
     void cache_entry_closed(Badge<CacheEntry>, CacheEntry const&);
+    bool has_conflicting_open_entry(Badge<CacheEntryWriter>, CacheEntryWriter const&, CacheDigest const& vary_key) const;
+    void writer_vary_key_became_available(Badge<CacheEntryWriter>, CacheEntryWriter const&);
 
     // Leaves writers for the request to finish or discard.
     void close_entries_read_by(CacheRequest const&);
@@ -81,11 +83,38 @@ public:
 private:
     DiskCache(Mode, NonnullRefPtr<Database::Database>, LexicalPath cache_directory, CacheIndex);
 
+    struct OpenCacheEntry {
+        NonnullOwnPtr<CacheEntry> entry;
+        WeakPtr<CacheRequest> request;
+    };
+
+    struct WaitQueue {
+        Vector<WeakPtr<CacheRequest>, 1> waiters;
+        Vector<WeakPtr<CacheRequest>, 1> reblocked_waiters;
+        Vector<WeakPtr<CacheRequest>, 1> newly_queued_waiters;
+        WeakPtr<CacheRequest> active_resumed_request;
+        bool resumption_scheduled { false };
+        bool is_resuming { false };
+        bool needs_resumption_after_round { false };
+    };
+
+    struct CallbackState : public RefCounted<CallbackState> {
+        explicit CallbackState(DiskCache* cache)
+            : disk_cache(cache)
+        {
+        }
+        DiskCache* disk_cache { nullptr };
+    };
+
     enum class CheckReaderEntries {
         No,
         Yes,
     };
-    bool check_if_cache_has_open_entry(CacheRequest&, CacheDigest const& cache_key, URL::URL const&, CheckReaderEntries);
+    bool open_entry_conflicts_with_request(OpenCacheEntry const&, HeaderList const& request_headers, CheckReaderEntries) const;
+    bool check_if_cache_has_open_entry(CacheRequest&, CacheDigest const& cache_key, HeaderList const& request_headers, URL::URL const&, CheckReaderEntries);
+    void enqueue_waiting_request(CacheDigest const& cache_key, CacheRequest&);
+    void schedule_resumption_for_waiting_requests(CacheDigest const& cache_key);
+    void resume_waiting_requests(CacheDigest const& cache_key);
 
     void close_entry(CacheEntry const&);
     void delete_entry(CacheDigest const& cache_key, CacheDigest const& vary_key);
@@ -93,13 +122,10 @@ private:
 
     Mode m_mode;
     NonnullRefPtr<Database::Database> m_database;
+    RefPtr<CallbackState> m_callback_state;
 
-    struct OpenCacheEntry {
-        NonnullOwnPtr<CacheEntry> entry;
-        WeakPtr<CacheRequest> request;
-    };
     HashMap<CacheDigest, Vector<OpenCacheEntry, 1>> m_open_cache_entries;
-    HashMap<CacheDigest, Vector<WeakPtr<CacheRequest>, 1>> m_requests_waiting_completion;
+    HashMap<CacheDigest, WaitQueue> m_requests_waiting_completion;
 
     LexicalPath m_cache_directory;
     CacheIndex m_index;

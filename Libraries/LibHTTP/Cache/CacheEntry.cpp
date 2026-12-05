@@ -75,11 +75,12 @@ ErrorOr<CacheFooter> CacheFooter::read_from_stream(Stream& stream)
     return footer;
 }
 
-CacheEntry::CacheEntry(DiskCache& disk_cache, CacheIndex& index, CacheDigest const& cache_key, CacheDigest const& vary_key, String url, Optional<LexicalPath> path, CacheHeader cache_header)
+CacheEntry::CacheEntry(DiskCache& disk_cache, CacheIndex& index, CacheDigest const& cache_key, CacheDigest const& vary_key, bool has_vary_key, String url, Optional<LexicalPath> path, CacheHeader cache_header)
     : m_disk_cache(disk_cache)
     , m_index(index)
     , m_cache_key(cache_key)
     , m_vary_key(vary_key)
+    , m_has_vary_key(has_vary_key)
     , m_url(move(url))
     , m_path(move(path))
     , m_cache_header(cache_header)
@@ -111,7 +112,7 @@ ErrorOr<NonnullOwnPtr<CacheEntryWriter>> CacheEntryWriter::create(DiskCache& dis
 }
 
 CacheEntryWriter::CacheEntryWriter(DiskCache& disk_cache, CacheIndex& index, CacheDigest const& cache_key, String url, CacheHeader cache_header, UnixDateTime request_time, AK::Duration current_time_offset_for_testing)
-    : CacheEntry(disk_cache, index, cache_key, {}, move(url), {}, cache_header)
+    : CacheEntry(disk_cache, index, cache_key, {}, false, move(url), {}, cache_header)
     , m_request_time(request_time)
     , m_current_time_offset_for_testing(current_time_offset_for_testing)
 {
@@ -144,11 +145,17 @@ ErrorOr<void> CacheEntryWriter::write_status_and_reason(u32 status_code, Optiona
         if (status_code == 304)
             return Error::from_string_literal("Response is not modified");
 
-        auto vary_key = create_vary_key(request_headers, response_headers);
+        auto vary_key = status_code == 206
+            ? create_vary_key(request_headers, response_headers)
+            : create_vary_key_for_complete_response(request_headers, response_headers);
         if (!vary_key.has_value())
             return Error::from_string_literal("Response cannot be selected by any request");
 
+        if (m_disk_cache.has_conflicting_open_entry({}, *this, *vary_key))
+            return Error::from_string_literal("Conflicting cache entry is already open");
+
         m_vary_key = *vary_key;
+        m_has_vary_key = true;
         m_cache_header.vary_key = m_vary_key;
 
         // Trailer fields were not considered when deciding cacheability.
@@ -183,6 +190,7 @@ ErrorOr<void> CacheEntryWriter::write_status_and_reason(u32 status_code, Optiona
         return result.release_error();
     }
 
+    m_disk_cache.writer_vary_key_became_available({}, *this);
     return {};
 }
 
@@ -243,6 +251,13 @@ ErrorOr<void> CacheEntryWriter::flush_impl(NonnullRefPtr<HeaderList> request_hea
     ArmedScopeGuard remove_temporary_file = [&]() {
         remove_incomplete_temporary_file();
     };
+
+    if (m_cache_header.status_code == 206) {
+        auto content_range_header = m_response_headers->get("Content-Range"sv);
+        auto content_range = content_range_header.has_value() ? parse_content_range(*content_range_header) : Optional<ContentRange> {};
+        if (!content_range.has_value() || m_cache_footer.data_size != content_range->length())
+            return Error::from_string_literal("Partial response body size does not match Content-Range");
+    }
 
     m_cache_footer.header_hash = m_cache_header.hash();
 
@@ -351,14 +366,29 @@ ErrorOr<NonnullOwnPtr<CacheEntryReader>> CacheEntryReader::create(DiskCache& dis
 }
 
 CacheEntryReader::CacheEntryReader(DiskCache& disk_cache, CacheIndex& index, CacheDigest const& cache_key, CacheDigest const& vary_key, String url, LexicalPath path, NonnullOwnPtr<Core::File> file, int fd, CacheHeader cache_header, Optional<String> reason_phrase, NonnullRefPtr<HeaderList> response_headers, u64 data_offset, u64 data_size)
-    : CacheEntry(disk_cache, index, cache_key, vary_key, move(url), move(path), cache_header)
+    : CacheEntry(disk_cache, index, cache_key, vary_key, true, move(url), move(path), cache_header)
     , m_file(move(file))
     , m_fd(fd)
+    , m_response_status_code(cache_header.status_code)
     , m_reason_phrase(move(reason_phrase))
     , m_response_headers(move(response_headers))
     , m_data_offset(data_offset)
     , m_data_size(data_size)
+    , m_response_offset(data_offset)
+    , m_response_size(data_size)
 {
+}
+
+void CacheEntryReader::apply_byte_range(ResolvedByteRange const& range)
+{
+    VERIFY(range.last < m_data_size);
+    m_response_status_code = 206;
+    m_reason_phrase = "Partial Content"_string;
+    m_response_headers = HeaderList::create(m_response_headers->headers());
+    m_response_headers->set({ "Content-Range"sv, ByteString::formatted("bytes {}-{}/{}", range.first, range.last, m_data_size) });
+    m_response_headers->set({ "Content-Length"sv, ByteString::number(range.length()) });
+    m_response_offset = m_data_offset + range.first;
+    m_response_size = range.length();
 }
 
 void CacheEntryReader::revalidation_succeeded(HeaderList const& response_headers, UnixDateTime request_time, UnixDateTime response_time)
@@ -431,8 +461,8 @@ ErrorOr<CacheEntryBodyFile> CacheEntryReader::take_body_file()
 
     return CacheEntryBodyFile {
         .fd = fd,
-        .offset = m_data_offset,
-        .size = m_data_size,
+        .offset = m_response_offset,
+        .size = m_response_size,
     };
 }
 
@@ -443,7 +473,7 @@ void CacheEntryReader::send_without_blocking()
         return;
     }
 
-    auto result = Core::System::transfer_file_through_socket(m_fd, m_socket_fd, m_data_offset + m_bytes_sent, m_data_size - m_bytes_sent);
+    auto result = Core::System::transfer_file_through_socket(m_fd, m_socket_fd, m_response_offset + m_bytes_sent, m_response_size - m_bytes_sent);
 
     if (result.is_error()) {
         if (result.error().code() != EAGAIN && result.error().code() != EWOULDBLOCK)
@@ -456,7 +486,7 @@ void CacheEntryReader::send_without_blocking()
 
     m_bytes_sent += result.value();
 
-    if (m_bytes_sent == m_data_size) {
+    if (m_bytes_sent == m_response_size) {
         send_complete();
         return;
     }

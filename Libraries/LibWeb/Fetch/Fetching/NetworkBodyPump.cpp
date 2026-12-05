@@ -174,6 +174,16 @@ void NetworkBodyPump::handle_network_teardown(Requests::Request::TeardownReason 
     abandon_cache_entry(HTTP::MemoryCache::StoredResponse::Keep);
 }
 
+void NetworkBodyPump::set_pending_cache_entry_key(Optional<HTTP::MemoryCache::PendingEntryKey> key)
+{
+    m_pending_cache_entry_key = move(key);
+    if (!m_pending_cache_entry_key.has_value()) {
+        m_http_cache.clear();
+        m_cache_buffer.clear();
+        m_cache_body.clear();
+    }
+}
+
 void NetworkBodyPump::set_cached_response_body(Core::ImmutableBytes body)
 {
     if (!m_http_cache)
@@ -187,8 +197,13 @@ void NetworkBodyPump::set_cached_response_body(Core::ImmutableBytes body)
 
 void NetworkBodyPump::finalize_cache_entry()
 {
-    if (!m_http_cache || !m_fetch_params)
+    if (!m_http_cache || !m_fetch_params || !m_pending_cache_entry_key.has_value()) {
+        m_http_cache.clear();
+        m_pending_cache_entry_key.clear();
+        m_cache_buffer.clear();
+        m_cache_body.clear();
         return;
+    }
 
     auto request = m_fetch_params->request();
     if (m_fetch_params->is_canceled() || !m_response || request->cache_mode() == HTTP::CacheMode::NoStore) {
@@ -205,21 +220,23 @@ void NetworkBodyPump::finalize_cache_entry()
     auto response_body = m_cache_body.has_value()
         ? m_cache_body.release_value()
         : Core::ImmutableBytes::adopt(move(m_cache_buffer));
-    m_http_cache->finalize_entry(request->current_url(), request->method(), request->header_list(), m_response->status(), m_response->header_list(), move(response_body));
+    m_http_cache->finalize_entry(*m_pending_cache_entry_key, move(response_body));
     evict_http_memory_cache_entries_over_limits();
 
     m_http_cache.clear();
+    m_pending_cache_entry_key.clear();
     m_cache_body.clear();
 }
 
 void NetworkBodyPump::abandon_cache_entry(HTTP::MemoryCache::StoredResponse stored_response)
 {
-    if (m_http_cache && m_fetch_params && m_response) {
+    if (m_http_cache && m_pending_cache_entry_key.has_value() && m_fetch_params) {
         auto request = m_fetch_params->request();
-        m_http_cache->abandon_entry(request->current_url(), request->method(), request->header_list(), m_response->header_list(), stored_response);
+        m_http_cache->abandon_entry(*m_pending_cache_entry_key, request->header_list(), stored_response);
     }
 
     m_http_cache.clear();
+    m_pending_cache_entry_key.clear();
     m_cache_buffer.clear();
     m_cache_body.clear();
 }

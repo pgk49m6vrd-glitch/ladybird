@@ -543,7 +543,8 @@ Optional<UnixDateTime> parse_cookie_date(StringView date_string)
     if (day_of_month > static_cast<unsigned int>(days_in_month(year, month)))
         return {};
 
-    // FIXME: This currently uses UNIX time, which is not equivalent to UTC due to leap seconds.
+    // RFC 6265 §5.1.1 step 5 rejects second > 59, so leap seconds cannot occur in valid cookie dates, and expiry
+    // checks compare against the POSIX clock (UnixDateTime::now()).
     auto parsed_cookie_date = UnixDateTime::from_unix_time_parts(year, month, day_of_month, hour, minute, second, 0);
 
     // 7. Return the parsed-cookie-date as the result of this algorithm.

@@ -45,6 +45,7 @@ public:
 
     // The pump records the body's sizes in the response once the body completes.
     void set_response(NonnullRefPtr<Fetch::Infrastructure::Response>);
+    void set_pending_cache_entry_key(Optional<HTTP::MemoryCache::PendingEntryKey>);
 
     void handle_network_data(Requests::ResponseData);
     void set_cached_response_body(Core::ImmutableBytes);
@@ -68,6 +69,7 @@ private:
     NonnullRefPtr<Engine::FetchBodyDeliveryGate> m_delivery_gate;
 
     RefPtr<HTTP::MemoryCache> m_http_cache;
+    Optional<HTTP::MemoryCache::PendingEntryKey> m_pending_cache_entry_key;
 
     // Whole-response buffer retained only when m_http_cache is non-null, for finalize_entry().
     ByteBuffer m_cache_buffer;

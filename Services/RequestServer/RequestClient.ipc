@@ -19,8 +19,8 @@ endpoint RequestClient
     host_resolved(u64 lookup_id, Vector<ByteString> addresses) =|
     looked_up_known_hsts_host(u64 lookup_id, bool is_known) =|
 
-    // Websocket API
-    // FIXME: See if this can be merged with the regular APIs
+    // WebSocket API (kept distinct from HTTP request messages because WebSockets are bidirectional,
+    // message-framed connections with subprotocol, ready-state, and close-handshake semantics).
     websocket_connected(u64 websocket_id) =|
     websocket_received(u64 websocket_id, bool is_text, ByteBuffer data) =|
     websocket_received_shared(u64 websocket_id, bool is_text, Core::AnonymousBuffer data) =|

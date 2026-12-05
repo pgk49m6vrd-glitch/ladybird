@@ -8,6 +8,7 @@
 #include <AK/Base64.h>
 #include <AK/Endian.h>
 #include <AK/Random.h>
+#include <AK/Stream.h>
 #include <AK/Utf8View.h>
 #include <LibCore/Timer.h>
 #include <LibCrypto/Hash/Hash.h>
@@ -148,6 +149,49 @@ void WebSocket::send(Message const& message)
         send_frame(WebSocket::OpCode::Text, message.data(), true);
     else
         send_frame(WebSocket::OpCode::Binary, message.data(), true);
+}
+
+ErrorOr<void> WebSocket::send_stream(Stream& stream, bool is_text, size_t max_frame_payload_size)
+{
+    auto protector = NonnullRefPtr { *this };
+    VERIFY(m_state == WebSocket::InternalState::Open);
+    VERIFY(m_impl);
+    VERIFY(max_frame_payload_size > 0);
+
+    auto read_chunk = [&](Bytes buffer) -> ErrorOr<size_t> {
+        size_t total_read = 0;
+        while (total_read < buffer.size() && !stream.is_eof()) {
+            auto chunk = TRY(stream.read_some(buffer.slice(total_read)));
+            if (chunk.is_empty())
+                break;
+            total_read += chunk.size();
+        }
+        return total_read;
+    };
+
+    auto current_buffer = TRY(ByteBuffer::create_uninitialized(max_frame_payload_size));
+    auto next_buffer = TRY(ByteBuffer::create_uninitialized(max_frame_payload_size));
+    auto initial_opcode = is_text ? WebSocket::OpCode::Text : WebSocket::OpCode::Binary;
+
+    size_t current_size = TRY(read_chunk(current_buffer.bytes()));
+    if (current_size == 0) {
+        send_frame(initial_opcode, {}, true);
+        return {};
+    }
+
+    bool is_first_frame = true;
+    while (m_state == WebSocket::InternalState::Open) {
+        size_t next_size = TRY(read_chunk(next_buffer.bytes()));
+        bool is_final = next_size == 0;
+        send_frame(is_first_frame ? initial_opcode : WebSocket::OpCode::Continuation, current_buffer.bytes().trim(current_size), is_final);
+        if (is_final)
+            break;
+        swap(current_buffer, next_buffer);
+        current_size = next_size;
+        is_first_frame = false;
+    }
+
+    return {};
 }
 
 void WebSocket::close(u16 code, ByteString const& message)
@@ -652,41 +696,25 @@ void WebSocket::send_frame(WebSocket::OpCode op_code, ReadonlyBytes payload, boo
     offset += 1;
     // Section 5.1 : a client MUST mask all frames that it sends to the server
     bool has_mask = m_role == Role::Client;
-    // FIXME: If the payload has a size > size_t max on a 32-bit platform, we could
-    //     technically stream it via non-final packets. However, the size was already
-    //     truncated earlier in the call stack when stuffing into a ReadonlyBytes
-    if (payload.size() > NumericLimits<u16>::max()) {
+    // Callers with payloads that do not fit in a single contiguous buffer use send_stream() to fragment across frames.
+    u64 payload_size = payload.size();
+    VERIFY((payload_size & (1ULL << 63)) == 0);
+    if (payload_size > NumericLimits<u16>::max()) {
         // Send (the 'mask' flag + 127) + the 8-byte payload length
-        if constexpr (sizeof(size_t) >= 8) {
-            u8 payload_length[9] = {
-                (u8)((has_mask ? 0x80 : 0x00) | 127),
-                (u8)((payload.size() >> 56) & 0xff),
-                (u8)((payload.size() >> 48) & 0xff),
-                (u8)((payload.size() >> 40) & 0xff),
-                (u8)((payload.size() >> 32) & 0xff),
-                (u8)((payload.size() >> 24) & 0xff),
-                (u8)((payload.size() >> 16) & 0xff),
-                (u8)((payload.size() >> 8) & 0xff),
-                (u8)((payload.size() >> 0) & 0xff),
-            };
-            buf.overwrite(offset, payload_length, 9);
-            offset += 9;
-        } else {
-            u8 payload_length[9] = {
-                (u8)((has_mask ? 0x80 : 0x00) | 127),
-                0,
-                0,
-                0,
-                0,
-                (u8)((payload.size() >> 24) & 0xff),
-                (u8)((payload.size() >> 16) & 0xff),
-                (u8)((payload.size() >> 8) & 0xff),
-                (u8)((payload.size() >> 0) & 0xff),
-            };
-            buf.overwrite(offset, payload_length, 9);
-            offset += 9;
-        }
-    } else if (payload.size() >= 126) {
+        u8 payload_length[9] = {
+            (u8)((has_mask ? 0x80 : 0x00) | 127),
+            (u8)((payload_size >> 56) & 0xff),
+            (u8)((payload_size >> 48) & 0xff),
+            (u8)((payload_size >> 40) & 0xff),
+            (u8)((payload_size >> 32) & 0xff),
+            (u8)((payload_size >> 24) & 0xff),
+            (u8)((payload_size >> 16) & 0xff),
+            (u8)((payload_size >> 8) & 0xff),
+            (u8)((payload_size >> 0) & 0xff),
+        };
+        buf.overwrite(offset, payload_length, 9);
+        offset += 9;
+    } else if (payload_size >= 126) {
         // Send (the 'mask' flag + 126) + the 2-byte payload length
         u8 payload_length[3] = {
             (u8)((has_mask ? 0x80 : 0x00) | 126),

@@ -71,7 +71,7 @@ static bool entry_matches_request(HeaderList const& request_headers, MemoryCache
 }
 
 // https://httpwg.org/specs/rfc9111.html#constructing.responses.from.caches
-Optional<MemoryCache::Entry const&> MemoryCache::open_entry(URL::URL const& url, StringView method, HeaderList const& request_headers, CacheMode cache_mode)
+Optional<MemoryCache::Entry> MemoryCache::open_entry(URL::URL const& url, StringView method, HeaderList const& request_headers, CacheMode cache_mode)
 {
     if (cache_mode == CacheMode::Reload || cache_mode == CacheMode::NoCache)
         return {};
@@ -97,6 +97,7 @@ Optional<MemoryCache::Entry const&> MemoryCache::open_entry(URL::URL const& url,
 
     // - request header fields nominated by the stored response (if any) match those presented (see Section 4.1), and
     Optional<Entry&> cache_entry;
+    Optional<ByteRangeSpec> synthesize_range;
 
     for (auto& entry : *cache_entries) {
         if (!entry_matches_request(request_headers, entry))
@@ -112,10 +113,58 @@ Optional<MemoryCache::Entry const&> MemoryCache::open_entry(URL::URL const& url,
             cache_entry = entry;
     }
 
+    // If a GET Range request has no exact stored 206 entry, check if a stored complete 200 entry without
+    // Content-Encoding can satisfy the requested byte range.
+    if (!cache_entry.has_value() && method == "GET"sv) {
+        if (auto range_header = request_headers.get("Range"sv); range_header.has_value()) {
+            if (auto parsed_range = parse_single_byte_range(*range_header); parsed_range.has_value()) {
+                for (auto& entry : *cache_entries) {
+                    if (entry.status_code != 200 || entry.response_headers->contains("Content-Encoding"sv))
+                        continue;
+                    if (create_vary_key_for_complete_response(request_headers, entry.response_headers) != entry.vary_key)
+                        continue;
+                    if (!cache_entry.has_value() || entry.response_time > cache_entry->response_time)
+                        cache_entry = entry;
+                }
+                if (cache_entry.has_value())
+                    synthesize_range = parsed_range;
+            }
+        }
+    }
+
     if (!cache_entry.has_value()) {
         dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[35;1mVary mismatch for\033[0m {}", url);
         return {};
     }
+
+    auto build_returned_entry = [&](Entry& entry) -> Optional<Entry> {
+        if (!synthesize_range.has_value()) {
+            entry.last_use = next_use();
+            return entry;
+        }
+
+        auto resolved = resolve_byte_range(*synthesize_range, entry.response_body.size());
+        if (!resolved.has_value())
+            return {};
+
+        entry.last_use = next_use();
+        auto partial_headers = HeaderList::create(entry.response_headers->headers());
+        partial_headers->set({ "Content-Range"sv, ByteString::formatted("bytes {}-{}/{}", resolved->first, resolved->last, entry.response_body.size()) });
+        partial_headers->set({ "Content-Length"sv, ByteString::number(resolved->length()) });
+
+        return Entry {
+            .vary_key = entry.vary_key,
+            .status_code = 206,
+            .reason_phrase = "Partial Content"sv,
+            .response_headers = move(partial_headers),
+            .response_body = entry.response_body.slice(resolved->first, resolved->length()),
+            .request_time = entry.request_time,
+            .response_time = entry.response_time,
+            .bytes_in_memory = entry.bytes_in_memory,
+            .body_is_mapped = entry.body_is_mapped,
+            .last_use = entry.last_use,
+        };
+    };
 
     // - the stored response does not contain the no-cache directive (Section 5.2.2.4), unless it is successfully
     //   validated (Section 4.3), and
@@ -129,8 +178,7 @@ Optional<MemoryCache::Entry const&> MemoryCache::open_entry(URL::URL const& url,
     switch (cache_lifetime_status(request_headers, cache_entry->response_headers, freshness_lifetime, current_age)) {
     case CacheLifetimeStatus::Fresh:
         dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[32;1mOpened cache entry for\033[0m {} (lifetime={}s age={}s) ({} bytes)", url, freshness_lifetime.to_seconds(), current_age.to_seconds(), cache_entry->response_body.size());
-        cache_entry->last_use = next_use();
-        return *cache_entry;
+        return build_returned_entry(*cache_entry);
 
     case CacheLifetimeStatus::Expired:
     case CacheLifetimeStatus::MustRevalidate:
@@ -139,38 +187,44 @@ Optional<MemoryCache::Entry const&> MemoryCache::open_entry(URL::URL const& url,
         //     staleness", which includes responses that must be revalidated. Other engines behave the same way.
         if (request_permits_stale_responses(cache_mode, request_headers)) {
             dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[32;1mOpened expired cache entry for\033[0m {} (lifetime={}s age={}s) ({} bytes)", url, freshness_lifetime.to_seconds(), current_age.to_seconds(), cache_entry->response_body.size());
-            cache_entry->last_use = next_use();
-            return *cache_entry;
+            return build_returned_entry(*cache_entry);
         }
 
         dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[33;1mCache entry expired for\033[0m {} (lifetime={}s age={}s)", url, freshness_lifetime.to_seconds(), current_age.to_seconds());
-        remove_complete_entries(cache_key, [](auto const&) { return true; });
+        if (synthesize_range.has_value()) {
+            auto expired_vary_key = cache_entry->vary_key;
+            remove_complete_entries(cache_key, [&](auto const& entry) { return entry.vary_key == expired_vary_key; });
+        } else {
+            remove_complete_entries(cache_key, [](auto const&) { return true; });
+        }
         return {};
     }
 
     VERIFY_NOT_REACHED();
 }
 
-void MemoryCache::create_entry(URL::URL const& url, StringView method, HeaderList const& request_headers, UnixDateTime request_time, u32 status_code, ByteString reason_phrase, HeaderList const& received_response_headers)
+Optional<MemoryCache::PendingEntryKey> MemoryCache::create_entry(URL::URL const& url, StringView method, HeaderList const& request_headers, UnixDateTime request_time, u32 status_code, ByteString reason_phrase, HeaderList const& received_response_headers)
 {
     auto response_headers_without_connection_specific_fields = remove_connection_specific_fields(received_response_headers);
     auto const& response_headers = *response_headers_without_connection_specific_fields;
 
     if (!is_cacheable(method, request_headers))
-        return;
+        return {};
 
     // This 304 answers the client's preconditions, not the cache's validators.
     if (status_code == 304)
-        return;
+        return {};
 
     auto serialized_url = serialize_url_for_cache_storage(url);
     auto cache_key = create_cache_key(serialized_url, method);
 
-    auto vary_key = create_vary_key(request_headers, response_headers);
+    auto vary_key = status_code == 206
+        ? create_vary_key(request_headers, response_headers)
+        : create_vary_key_for_complete_response(request_headers, response_headers);
     if (!vary_key.has_value() || !is_cacheable(status_code, response_headers)) {
         // A non-storable replacement must still retire the old response.
         remove_complete_entries(cache_key, [&](auto const& entry) { return entry_matches_request(request_headers, entry); });
-        return;
+        return {};
     }
 
     auto response_headers_copy = HeaderList::create();
@@ -188,61 +242,47 @@ void MemoryCache::create_entry(URL::URL const& url, StringView method, HeaderLis
 
     dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[32;1mCreated cache entry for\033[0m {}", url);
     m_pending_entries.ensure(cache_key).append(move(cache_entry));
+    return PendingEntryKey { move(cache_key), *vary_key };
 }
 
-// FIXME: It would be nicer if create_entry just returned the cache and vary keys. But the call sites of create_entry and
-//        finalize_entry are pretty far apart, so passing that information along is rather awkward in Fetch.
-void MemoryCache::finalize_entry(URL::URL const& url, StringView method, HeaderList const& request_headers, u32 status_code, HeaderList const& received_response_headers, Core::ImmutableBytes response_body)
+void MemoryCache::finalize_entry(PendingEntryKey const& key, Core::ImmutableBytes response_body)
 {
-    auto response_headers_without_connection_specific_fields = remove_connection_specific_fields(received_response_headers);
-    auto const& response_headers = *response_headers_without_connection_specific_fields;
-
-    if (!is_cacheable(method, request_headers))
-        return;
-    if (!is_cacheable(status_code, response_headers))
-        return;
-
-    auto serialized_url = serialize_url_for_cache_storage(url);
-    auto cache_key = create_cache_key(serialized_url, method);
-    auto vary_key = create_vary_key(request_headers, response_headers);
-
-    auto cache_entry = take_pending_entry(cache_key, vary_key);
+    auto cache_entry = take_pending_entry(key.cache_key, key.vary_key);
     if (!cache_entry.has_value())
         return;
 
-    dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[34;1mFinished caching\033[0m {} ({} bytes)", url, response_body.size());
+    if (cache_entry->status_code == 206) {
+        auto content_range_header = cache_entry->response_headers->get("Content-Range"sv);
+        auto content_range = content_range_header.has_value() ? parse_content_range(*content_range_header) : Optional<ContentRange> {};
+        if (!content_range.has_value() || response_body.size() != content_range->length()) {
+            dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[33;1mDiscarding partial cache entry with mismatched body length for\033[0m {}", key.cache_key.url);
+            return;
+        }
+    }
+
+    dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[34;1mFinished caching\033[0m {} ({} bytes)", key.cache_key.url, response_body.size());
     cache_entry->body_is_mapped = response_body.is_file_backed() || response_body.is_readonly_mapped();
     cache_entry->response_body = move(response_body);
     // NB: The response headers are shared with the responses made from this entry, so this is counted once.
     cache_entry->bytes_in_memory = bytes_in_memory_of(*cache_entry);
     cache_entry->last_use = next_use();
 
-    remove_complete_entries(cache_key, [&](auto const& entry) { return entry.vary_key == cache_entry->vary_key; });
+    remove_complete_entries(key.cache_key, [&](auto const& entry) { return entry.vary_key == cache_entry->vary_key; });
     add_to_usage(*cache_entry);
-    auto& entries = m_complete_entries.ensure(cache_key, [&] {
-        m_usage->bytes_in_memory += cache_key.url.byte_count() + cache_key.method.byte_count();
+    auto& entries = m_complete_entries.ensure(key.cache_key, [&] {
+        m_usage->bytes_in_memory += key.cache_key.url.byte_count() + key.cache_key.method.byte_count();
         return Vector<Entry> {};
     });
     entries.append(cache_entry.release_value());
 }
 
-void MemoryCache::abandon_entry(URL::URL const& url, StringView method, HeaderList const& request_headers, HeaderList const& received_response_headers, StoredResponse stored_response)
+void MemoryCache::abandon_entry(PendingEntryKey const& key, HeaderList const& request_headers, StoredResponse stored_response)
 {
-    auto response_headers_without_connection_specific_fields = remove_connection_specific_fields(received_response_headers);
-    auto const& response_headers = *response_headers_without_connection_specific_fields;
-
-    if (!is_cacheable(method, request_headers))
-        return;
-
-    auto serialized_url = serialize_url_for_cache_storage(url);
-    auto cache_key = create_cache_key(serialized_url, method);
-    auto vary_key = create_vary_key(request_headers, response_headers);
-
-    if (take_pending_entry(cache_key, vary_key).has_value())
-        dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[33;1mAbandoned cache entry for\033[0m {}", url);
+    if (take_pending_entry(key.cache_key, key.vary_key).has_value())
+        dbgln_if(HTTP_MEMORY_CACHE_DEBUG, "\033[37m[memory]\033[0m \033[33;1mAbandoned cache entry for\033[0m {}", key.cache_key.url);
 
     if (stored_response == StoredResponse::Retire)
-        remove_complete_entries(cache_key, [&](auto const& entry) { return entry_matches_request(request_headers, entry); });
+        remove_complete_entries(key.cache_key, [&](auto const& entry) { return entry_matches_request(request_headers, entry); });
 }
 
 Optional<MemoryCache::Entry> MemoryCache::take_pending_entry(CacheKey const& cache_key, Optional<CacheDigest> const& vary_key)

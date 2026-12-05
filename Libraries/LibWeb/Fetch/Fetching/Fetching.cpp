@@ -205,14 +205,14 @@ static RefPtr<Infrastructure::Response> select_response_from_cache(HTTP::MemoryC
     return response;
 }
 
-static void store_response_in_cache(HTTP::MemoryCache& http_cache, Infrastructure::Request const& request, Infrastructure::Response& response)
+static Optional<HTTP::MemoryCache::PendingEntryKey> store_response_in_cache(HTTP::MemoryCache& http_cache, Infrastructure::Request const& request, Infrastructure::Response& response)
 {
     if (!g_http_memory_cache_enabled)
-        return;
+        return {};
     if (request.cache_mode() == HTTP::CacheMode::NoStore)
-        return;
+        return {};
 
-    http_cache.create_entry(request.current_url(), request.method(), request.header_list(), request.request_time(), response.status(), response.status_message(), response.header_list());
+    return http_cache.create_entry(request.current_url(), request.method(), request.header_list(), request.request_time(), response.status(), response.status_message(), response.header_list());
 }
 
 static ContentSecurityPolicy::ViolationReporter engine_violation_reporter(Engine::FetchEngineRecord& engine_record, NonnullRefPtr<Infrastructure::Request> request)
@@ -2351,7 +2351,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
         // NB: HTTP-network-or-cache fetch's "Store httpRequest and forwardResponse in httpCache" runs here, as the
         //     headers arrive, so that the entry exists before the end of the body finalizes it.
         if (http_cache)
-            store_response_in_cache(*http_cache, *request, *response);
+            body_pump->set_pending_cache_entry_key(store_response_in_cache(*http_cache, *request, *response));
 
         // 17. Return response.
         // NOTE: Typically response’s body’s stream is still being enqueued to after returning.
