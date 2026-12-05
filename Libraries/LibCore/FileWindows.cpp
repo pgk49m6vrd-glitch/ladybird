@@ -7,12 +7,12 @@
 #include <LibCore/File.h>
 
 #include <AK/Windows.h>
+#include <AK/WindowsHandle.h>
 
 namespace Core {
 
-// Maps the CreateFileW/GetFileAttributesExW failures that Windows-reachable callers
-// match on into errno space.
-// FIXME: Replace ad-hoc errno matching with a portable error taxonomy.
+// Maps CreateFileW/GetFileAttributesExW failures into POSIX errno space so callers can
+// handle filesystem errors uniformly across platforms via Error::code().
 static Error open_error_from_windows_error()
 {
     auto error = GetLastError();
@@ -22,10 +22,17 @@ static Error open_error_from_windows_error()
     case ERROR_INVALID_NAME:
         return Error::from_errno(ENOENT);
     case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
         return Error::from_errno(EACCES);
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
         return Error::from_errno(EEXIST);
+    case ERROR_DIRECTORY:
+        return Error::from_errno(ENOTDIR);
+    case ERROR_DISK_FULL:
+        return Error::from_errno(ENOSPC);
+    case ERROR_CANT_RESOLVE_FILENAME:
+        return Error::from_errno(ELOOP);
     default:
         return Error::from_windows_error(error);
     }
@@ -244,13 +251,41 @@ static struct stat stat_from_file_information(DWORD attributes, u64 file_size, F
     return st;
 }
 
-// FIXME: Unlike POSIX stat(), this doesn't follow symlinks (reparse points).
 ErrorOr<struct stat> File::stat(StringView path)
 {
     auto wide_path = TRY(to_wide_string(path));
     WIN32_FILE_ATTRIBUTE_DATA attribute_data = {};
     if (!GetFileAttributesExW(wide_path.data(), GetFileExInfoStandard, &attribute_data))
         return open_error_from_windows_error();
+
+    if (attribute_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        // Open without FILE_FLAG_OPEN_REPARSE_POINT so Windows follows symlinks and junctions
+        // to the target, matching POSIX stat() semantics.
+        WindowsHandle handle { CreateFileW(
+            wide_path.data(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr) };
+        if (!handle.is_valid())
+            return open_error_from_windows_error();
+
+        BY_HANDLE_FILE_INFORMATION file_information = {};
+        if (!GetFileInformationByHandle(handle.get(), &file_information))
+            return open_error_from_windows_error();
+
+        auto st = stat_from_file_information(
+            file_information.dwFileAttributes,
+            (static_cast<u64>(file_information.nFileSizeHigh) << 32) | file_information.nFileSizeLow,
+            file_information.ftCreationTime,
+            file_information.ftLastAccessTime,
+            file_information.ftLastWriteTime);
+        st.st_nlink = static_cast<decltype(st.st_nlink)>(file_information.nNumberOfLinks);
+        st.st_dev = file_information.dwVolumeSerialNumber;
+        return st;
+    }
 
     return stat_from_file_information(
         attribute_data.dwFileAttributes,

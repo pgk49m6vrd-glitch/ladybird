@@ -40,12 +40,17 @@ ErrorOr<NonnullOwnPtr<MappedFile>> MappedFile::map_from_fd_and_close(int fd, [[m
     return map_from_fd_range_and_close(fd, path, 0, static_cast<size_t>(stat.st_size), mode);
 }
 
-ErrorOr<NonnullOwnPtr<MappedFile>> MappedFile::map_from_fd_range_and_close(int fd, [[maybe_unused]] StringView path, off_t offset, size_t size, Mode mode)
+ErrorOr<NonnullOwnPtr<MappedFile>> MappedFile::map_from_fd_range_and_close(int fd, StringView path, off_t offset, size_t size, Mode mode)
 {
     ScopeGuard fd_close_guard = [fd] {
         (void)System::close(fd);
     };
 
+    return map_from_fd_range(fd, path, offset, size, mode);
+}
+
+ErrorOr<NonnullOwnPtr<MappedFile>> MappedFile::map_from_fd_range(int fd, [[maybe_unused]] StringView path, off_t offset, size_t size, Mode mode)
+{
     if (offset < 0 || !AK::is_within_range<size_t>(offset))
         return Error::from_errno(EINVAL);
 

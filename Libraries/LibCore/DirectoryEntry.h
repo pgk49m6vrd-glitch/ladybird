@@ -29,7 +29,6 @@ struct DirectoryEntry {
         Whiteout,
     };
     Type type;
-    // FIXME: Once we have a special Path string class, use that.
     ByteString name;
     ino_t inode_number;
 

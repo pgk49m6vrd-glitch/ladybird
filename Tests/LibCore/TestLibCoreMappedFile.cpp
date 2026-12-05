@@ -125,6 +125,23 @@ TEST_CASE(mapped_file_adopt_fd_range)
     EXPECT(file->is_eof());
 }
 
+TEST_CASE(mapped_file_non_owning_fd_range)
+{
+    auto source_file = TRY_OR_FAIL(Core::File::open("./long_lines.txt"sv, Core::File::OpenMode::Read));
+
+    {
+        auto mapped = TRY_OR_FAIL(Core::MappedFile::map_from_fd_range(source_file->fd(), "./long_lines.txt"sv, 500, 16));
+        EXPECT_EQ(mapped->size().release_value(), 16ul);
+        EXPECT_EQ(mapped->bytes(), expected_seek_contents1.bytes());
+    }
+
+    // Source descriptor must remain open and usable after MappedFile is destroyed.
+    TRY_OR_FAIL(source_file->seek(500, SeekMode::SetPosition));
+    auto buffer = TRY_OR_FAIL(ByteBuffer::create_uninitialized(16));
+    TRY_OR_FAIL(source_file->read_until_filled(buffer));
+    EXPECT_EQ(buffer.bytes(), expected_seek_contents1.bytes());
+}
+
 TEST_CASE(mapped_file_adopt_empty_fd_range)
 {
     int rc = TRY_OR_FAIL(Core::File::open("./long_lines.txt"sv, Core::File::OpenMode::Read))->leak_fd();

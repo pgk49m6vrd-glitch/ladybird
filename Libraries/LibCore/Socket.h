@@ -67,8 +67,6 @@ public:
         IPv6Only,    // AF_INET6  — only AAAA.
     };
 
-    // FIXME: This will need to be updated when IPv6 socket arrives. Perhaps a
-    //        base class for all address types is appropriate.
     static ErrorOr<Vector<Variant<IPv4Address, IPv6Address>>> resolve_host(ByteString const&, SocketType, AddressFamily = AddressFamily::Unspecified);
 
     // Whether this host has a route to the IPv6 internet, from an address that can reach it.
@@ -136,6 +134,9 @@ public:
     {
         m_fd = exchange(other.m_fd, -1);
         m_last_read_was_eof = exchange(other.m_last_read_was_eof, false);
+#ifdef AK_OS_WINDOWS
+        m_is_blocking = exchange(other.m_is_blocking, true);
+#endif
         m_notifier = move(other.m_notifier);
         return *this;
     }
@@ -164,6 +165,9 @@ public:
 private:
     int m_fd { -1 };
     bool m_last_read_was_eof { false };
+#ifdef AK_OS_WINDOWS
+    bool m_is_blocking { true };
+#endif
     RefPtr<Core::Notifier> m_notifier;
 };
 

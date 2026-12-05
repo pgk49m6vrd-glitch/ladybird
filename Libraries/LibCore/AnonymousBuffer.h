@@ -15,35 +15,22 @@
 
 namespace Core {
 
-// TODO: Hide the implementation from ABI
-class CORE_API AnonymousBufferImpl final : public AtomicRefCounted<AnonymousBufferImpl> {
-public:
-    static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(size_t);
-    static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(int fd, size_t);
-    ~AnonymousBufferImpl();
-
-    int fd() const { return m_fd; }
-    size_t size() const { return m_size; }
-    void* data() { return m_data; }
-    void const* data() const { return m_data; }
-
-private:
-    AnonymousBufferImpl(int fd, size_t, void*);
-
-    int m_fd { -1 };
-    size_t m_size { 0 };
-    void* m_data { nullptr };
-};
+class AnonymousBufferImpl;
 
 class CORE_API AnonymousBuffer {
 public:
     static ErrorOr<AnonymousBuffer> create_with_size(size_t);
     static ErrorOr<AnonymousBuffer> create_from_anon_fd(int fd, size_t);
 
-    AnonymousBuffer() = default;
+    AnonymousBuffer();
+    AnonymousBuffer(AnonymousBuffer const&);
+    AnonymousBuffer(AnonymousBuffer&&);
+    AnonymousBuffer& operator=(AnonymousBuffer const&);
+    AnonymousBuffer& operator=(AnonymousBuffer&&);
+    ~AnonymousBuffer();
 
-    bool is_valid() const { return m_impl; }
-    bool has_other_holders() const { return m_impl && m_impl->ref_count() > 1; }
+    bool is_valid() const;
+    bool has_other_holders() const;
 
     ErrorOr<AnonymousBuffer> snapshot() const;
     ErrorOr<AnonymousBuffer> snapshot(size_t offset, size_t size) const;
@@ -56,39 +43,36 @@ public:
     // Worth calling only on a buffer about to be read in full.
     void populate_for_reading() const;
 
-    int fd() const { return m_impl ? m_impl->fd() : -1; }
-    size_t size() const { return m_impl ? m_impl->size() : 0; }
+    int fd() const;
+    size_t size() const;
 
     ReadonlyBytes bytes() const
     {
-        if (!m_impl)
+        auto const* ptr = raw_data();
+        if (!ptr)
             return {};
-        return ReadonlyBytes { m_impl->data(), m_impl->size() };
+        return ReadonlyBytes { ptr, size() };
     }
 
     template<typename T>
     T* data()
     {
         static_assert(IsVoid<T> || IsTrivial<T>);
-        if (!m_impl)
-            return nullptr;
-        return (T*)m_impl->data();
+        return static_cast<T*>(raw_data());
     }
 
     template<typename T>
     T const* data() const
     {
         static_assert(IsVoid<T> || IsTrivial<T>);
-        if (!m_impl)
-            return nullptr;
-        return (T const*)m_impl->data();
+        return static_cast<T const*>(raw_data());
     }
 
 private:
-    explicit AnonymousBuffer(NonnullRefPtr<AnonymousBufferImpl> impl)
-        : m_impl(move(impl))
-    {
-    }
+    explicit AnonymousBuffer(NonnullRefPtr<AnonymousBufferImpl>);
+
+    void* raw_data();
+    void const* raw_data() const;
 
     RefPtr<AnonymousBufferImpl> m_impl;
 };

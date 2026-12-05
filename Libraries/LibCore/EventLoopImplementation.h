@@ -31,10 +31,14 @@ public:
 
     virtual void register_notifier(Notifier&) = 0;
     virtual void unregister_notifier(Notifier&) = 0;
+    virtual void update_notifier(Notifier& notifier)
+    {
+        unregister_notifier(notifier);
+        register_notifier(notifier);
+    }
 
     virtual void did_post_event() = 0;
 
-    // FIXME: These APIs only exist for obscure use-cases inside SerenityOS. Try to get rid of them.
     virtual int register_signal(int signal_number, Function<void(int)> handler) = 0;
     virtual void unregister_signal(int handler_id) = 0;
 

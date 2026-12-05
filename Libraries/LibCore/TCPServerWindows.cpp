@@ -76,13 +76,16 @@ ErrorOr<void> TCPServer::set_blocking(bool const blocking)
     return {};
 }
 
-ErrorOr<NonnullOwnPtr<TCPSocket>> TCPServer::accept()
+ErrorOr<NonnullOwnPtr<TCPSocket>> TCPServer::accept(Optional<bool> blocking)
 {
     VERIFY(m_listening);
     sockaddr_in in;
     socklen_t in_size = sizeof(in);
     int accepted_fd = TRY(Core::System::accept(m_fd, (sockaddr*)&in, &in_size));
-    return TRY(TCPSocket::adopt_fd(accepted_fd));
+    auto socket = TRY(TCPSocket::adopt_fd(accepted_fd));
+    if (blocking.has_value())
+        TRY(socket->set_blocking(*blocking));
+    return socket;
 }
 
 Optional<IPv4Address> TCPServer::local_address() const

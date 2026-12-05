@@ -12,6 +12,67 @@
 
 namespace Core {
 
+class AnonymousBufferImpl final : public AtomicRefCounted<AnonymousBufferImpl> {
+public:
+    static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(size_t);
+    static ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> create(int fd, size_t);
+    ~AnonymousBufferImpl();
+
+    int fd() const { return m_fd; }
+    size_t size() const { return m_size; }
+    void* data() { return m_data; }
+    void const* data() const { return m_data; }
+
+private:
+    AnonymousBufferImpl(int fd, size_t, void*);
+
+    int m_fd { -1 };
+    size_t m_size { 0 };
+    void* m_data { nullptr };
+};
+
+AnonymousBuffer::AnonymousBuffer() = default;
+AnonymousBuffer::AnonymousBuffer(AnonymousBuffer const&) = default;
+AnonymousBuffer::AnonymousBuffer(AnonymousBuffer&&) = default;
+AnonymousBuffer& AnonymousBuffer::operator=(AnonymousBuffer const&) = default;
+AnonymousBuffer& AnonymousBuffer::operator=(AnonymousBuffer&&) = default;
+AnonymousBuffer::~AnonymousBuffer() = default;
+
+AnonymousBuffer::AnonymousBuffer(NonnullRefPtr<AnonymousBufferImpl> impl)
+    : m_impl(move(impl))
+{
+}
+
+bool AnonymousBuffer::is_valid() const
+{
+    return m_impl;
+}
+
+bool AnonymousBuffer::has_other_holders() const
+{
+    return m_impl && m_impl->ref_count() > 1;
+}
+
+int AnonymousBuffer::fd() const
+{
+    return m_impl ? m_impl->fd() : -1;
+}
+
+size_t AnonymousBuffer::size() const
+{
+    return m_impl ? m_impl->size() : 0;
+}
+
+void* AnonymousBuffer::raw_data()
+{
+    return m_impl ? m_impl->data() : nullptr;
+}
+
+void const* AnonymousBuffer::raw_data() const
+{
+    return m_impl ? m_impl->data() : nullptr;
+}
+
 AnonymousBufferImpl::AnonymousBufferImpl(int fd, size_t size, void* data)
     : m_fd(fd)
     , m_size(size)

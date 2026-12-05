@@ -659,6 +659,18 @@ void EventLoopManagerUnix::unregister_notifier(Notifier& notifier)
     thread_data->poll_fds.take_last();
 }
 
+void EventLoopManagerUnix::update_notifier(Notifier& notifier)
+{
+    RWLockLocker<RWLock::Mode::Read> locker(thread_data_lock());
+    auto* thread_data = ThreadData::for_thread(notifier.owner_thread());
+    if (!thread_data)
+        return;
+    MutexLocker thread_data_content_locker(thread_data->mutex);
+
+    if (auto notifier_index = thread_data->notifier_to_index.get(&notifier); notifier_index.has_value())
+        thread_data->poll_fds[*notifier_index].events = notification_type_to_poll_events(notifier.type());
+}
+
 void EventLoopManagerUnix::did_post_event()
 {
 }

@@ -149,6 +149,17 @@ ErrorOr<MachPort> MachPort::copy_send_right() const
     return MachPort(PortRight::Send, m_port);
 }
 
+ErrorOr<void> MachPort::send_message(mach_msg_header_t& header, mach_msg_option_t options, mach_msg_timeout_t timeout) const
+{
+    if (!MACH_PORT_VALID(m_port))
+        return mach_error_to_error(MACH_SEND_INVALID_DEST);
+    header.msgh_remote_port = m_port;
+    auto const ret = mach_msg(&header, options | MACH_SEND_MSG, header.msgh_size, 0, MACH_PORT_NULL, timeout, MACH_PORT_NULL);
+    if (ret != MACH_MSG_SUCCESS)
+        return mach_error_to_error(ret);
+    return {};
+}
+
 #if defined(AK_OS_MACOS)
 
 #    pragma GCC diagnostic push

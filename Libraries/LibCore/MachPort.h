@@ -74,7 +74,8 @@ public:
     ErrorOr<void> register_with_bootstrap_server(ByteString const& service_name);
 #endif
 
-    // FIXME: mach_msg wrapper? For now just let the owner poke into the internals
+    ErrorOr<void> send_message(mach_msg_header_t&, mach_msg_option_t options = MACH_SEND_MSG, mach_msg_timeout_t timeout = MACH_MSG_TIMEOUT_NONE) const;
+
     mach_port_t port() const { return m_port; }
 
 private:

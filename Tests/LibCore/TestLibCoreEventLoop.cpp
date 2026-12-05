@@ -8,9 +8,11 @@
 #include <AK/ConditionVariable.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
+#include <AK/ScopeGuard.h>
 #include <AK/Time.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Notifier.h>
 #include <LibCore/Timer.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
@@ -366,5 +368,33 @@ TEST_CASE(repeated_signal_deliveries_are_preserved)
 
     EXPECT_EQ(handled_count, signal_count);
     Core::EventLoop::unregister_signal(handler_id);
+}
+
+TEST_CASE(notifier_set_type_updates_event_loop)
+{
+    Core::EventLoop event_loop;
+
+    auto pipe_fds = TRY_OR_FAIL(Core::System::pipe2(O_CLOEXEC | O_NONBLOCK));
+    ScopeGuard close_pipes = [&] {
+        (void)Core::System::close(pipe_fds[0]);
+        (void)Core::System::close(pipe_fds[1]);
+    };
+
+    bool activated = false;
+    auto notifier = Core::Notifier::construct(pipe_fds[1], Core::Notifier::Type::Read);
+    notifier->on_activation = [&] {
+        activated = true;
+        notifier->set_enabled(false);
+    };
+
+    event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    EXPECT(!activated);
+
+    notifier->set_type(Core::Notifier::Type::Write);
+    for (int i = 0; i < 10 && !activated; ++i)
+        event_loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+
+    EXPECT(activated);
+    notifier->close();
 }
 #endif

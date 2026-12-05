@@ -24,6 +24,8 @@
 #include <direct.h>
 
 #include <AK/Windows.h>
+#include <AK/WindowsHandle.h>
+#include <mswsock.h>
 #include <sddl.h>
 #include <ws2tcpip.h>
 
@@ -480,13 +482,43 @@ ErrorOr<AddressInfoVector> getaddrinfo(char const* nodename, char const* servnam
 
 ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_t source_offset, size_t source_length)
 {
-    // FIXME: We could use TransmitFile (https://learn.microsoft.com/en-us/windows/win32/api/mswsock/nf-mswsock-transmitfile)
-    //        here. But in order to transmit a subset of the file, we have to use overlapped IO.
+    if (source_length == 0)
+        return 0;
+
+    // TransmitFile accepts at most 2 GiB - 1 bytes per call.
+    static constexpr size_t max_transmit_file_chunk = 0x7FFF'FFFFuz;
+    auto const chunk_length = static_cast<DWORD>(min(source_length, max_transmit_file_chunk));
+
+    auto const socket = static_cast<SOCKET>(target_fd);
+    GUID transmit_file_guid = WSAID_TRANSMITFILE;
+    LPFN_TRANSMITFILE transmit_file = nullptr;
+    DWORD bytes_returned = 0;
+    if (WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, &transmit_file_guid, sizeof(transmit_file_guid),
+            &transmit_file, sizeof(transmit_file), &bytes_returned, nullptr, nullptr)
+            == 0
+        && transmit_file != nullptr) {
+        WindowsHandle event { CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+        if (event.is_valid()) {
+            OVERLAPPED overlapped {};
+            overlapped.Offset = static_cast<DWORD>(source_offset & 0xFFFF'FFFFull);
+            overlapped.OffsetHigh = static_cast<DWORD>(static_cast<u64>(source_offset) >> 32);
+            overlapped.hEvent = event.get();
+
+            BOOL ok = transmit_file(socket, to_handle(source_fd), chunk_length, 0, &overlapped, nullptr, 0);
+            if (!ok && WSAGetLastError() == ERROR_IO_PENDING) {
+                DWORD bytes_transferred = 0;
+                if (GetOverlappedResult(reinterpret_cast<HANDLE>(socket), &overlapped, &bytes_transferred, TRUE))
+                    return static_cast<size_t>(bytes_transferred);
+            } else if (ok) {
+                return static_cast<size_t>(chunk_length);
+            }
+        }
+    }
 
     if (!AK::is_within_range<off_t>(source_offset))
         return Error::from_errno(EOVERFLOW);
 
-    auto mapped_file = TRY(MappedFile::map_from_fd_range_and_close(TRY(dup(source_fd)), {}, static_cast<off_t>(source_offset), source_length));
+    auto mapped_file = TRY(MappedFile::map_from_fd_range(source_fd, {}, static_cast<off_t>(source_offset), source_length));
     return send(target_fd, mapped_file->bytes(), 0);
 }
 

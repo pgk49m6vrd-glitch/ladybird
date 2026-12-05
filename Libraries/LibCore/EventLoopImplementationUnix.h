@@ -26,6 +26,7 @@ public:
 
     virtual void register_notifier(Notifier&) override;
     virtual void unregister_notifier(Notifier&) override;
+    virtual void update_notifier(Notifier&) override;
 
     virtual void did_post_event() override;
 

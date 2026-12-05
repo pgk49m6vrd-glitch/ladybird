@@ -14,6 +14,7 @@
 #include <AK/ScopeGuard.h>
 #include <AK/StdLibExtras.h>
 #include <AK/Vector.h>
+#include <LibCore/MappedFile.h>
 #include <LibCore/System.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -305,11 +306,10 @@ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int opti
         return Error::from_errno(saved_errno);
     }
 
-    // FIXME: Sealing is enforced only on Linux, via the memfd F_SEAL_* seals below. macOS needs no seal, because it
-    //        allows only one successful ftruncate() per POSIX shared memory object. On other platforms, the flag is
-    //        accepted, but the fd stays resizable. SAB backing relies on this seal to stop a transferred fd from being
-    //        shrunk under a peer.
-#if defined(AK_OS_LINUX)
+    // NOTE: Sealing is enforced via memfd F_ADD_SEALS on platforms that provide it (Linux and FreeBSD).
+    //       macOS allows only a single successful ftruncate() per POSIX shared memory object, so it
+    //       already prevents resizing without explicit seals.
+#if defined(F_ADD_SEALS) && defined(F_SEAL_SHRINK) && defined(F_SEAL_GROW)
     // Seal a fixed-size shared fd against resizing: A peer process holding the transferred fd must not be able to
     // ftruncate it smaller, and SIGBUS siblings that touch the now-missing pages. Writes stay allowed on purpose (no
     // F_SEAL_WRITE); the shared memory must remain writable. F_SEAL_SEAL is deliberately NOT set: it would block any
@@ -1023,18 +1023,11 @@ ErrorOr<size_t> transfer_file_through_socket(int source_fd, int target_fd, size_
     }
     return sent_length;
 #else
-    static auto page_size = PAGE_SIZE;
+    if (!AK::is_within_range<off_t>(source_offset))
+        return Error::from_errno(EOVERFLOW);
 
-    // mmap requires the offset to be page-aligned, so we must handle that here.
-    auto aligned_source_offset = (source_offset / page_size) * page_size;
-    auto offset_adjustment = source_offset - aligned_source_offset;
-    auto mapped_source_length = source_length + offset_adjustment;
-
-    // FIXME: We could use MappedFile here if we update it to support offsets and not auto-close the source fd.
-    auto* mapped = TRY(mmap(nullptr, mapped_source_length, PROT_READ, MAP_SHARED, source_fd, aligned_source_offset));
-    ScopeGuard guard { [&]() { (void)munmap(mapped, mapped_source_length); } };
-
-    return write(target_fd, { static_cast<u8*>(mapped) + offset_adjustment, source_length });
+    auto mapped_file = TRY(MappedFile::map_from_fd_range(source_fd, {}, static_cast<off_t>(source_offset), source_length));
+    return write(target_fd, mapped_file->bytes());
 #endif
 }
 

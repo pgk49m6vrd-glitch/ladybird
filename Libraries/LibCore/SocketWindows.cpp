@@ -32,10 +32,8 @@ ErrorOr<Bytes> PosixSocketHelper::read(Bytes buffer, int flags)
     if (!is_open())
         return Error::from_errno(ENOTCONN);
 
-    // FIXME: also take into account if PosixSocketHelper is blocking/non-blocking (see set_blocking)
-    bool non_blocking = flags & MSG_DONTWAIT;
-
-    if (non_blocking && !TRY(can_read_without_blocking(0)))
+    bool const per_call_non_blocking = m_is_blocking && (flags & MSG_DONTWAIT) != 0;
+    if (per_call_non_blocking && !TRY(can_read_without_blocking(0)))
         return Error::from_errno(EWOULDBLOCK);
 
     WSABUF buf = make_wsa_buf(buffer);
@@ -43,11 +41,12 @@ ErrorOr<Bytes> PosixSocketHelper::read(Bytes buffer, int flags)
     DWORD fl = 0;
 
     if (WSARecv(m_fd, &buf, 1, &nread, &fl, NULL, NULL) == SOCKET_ERROR) {
-        if (GetLastError() == WSAECONNRESET || GetLastError() == WSAECONNABORTED)
+        auto error = WSAGetLastError();
+        if (error == WSAECONNRESET || error == WSAECONNABORTED)
             return Error::from_errno(ECONNRESET);
-        if (GetLastError() == WSAEWOULDBLOCK)
+        if (error == WSAEWOULDBLOCK)
             return Error::from_errno(EWOULDBLOCK);
-        return Error::from_windows_error();
+        return Error::from_windows_error(error);
     }
 
     if (nread == 0)
@@ -72,15 +71,23 @@ ErrorOr<size_t> PosixSocketHelper::write(ReadonlyBytes buffer, int flags)
     if (!is_open())
         return Error::from_errno(ENOTCONN);
 
-    // FIXME: Implement non-blocking PosixSocketHelper::write
-    (void)flags;
+    bool const per_call_non_blocking = m_is_blocking && (flags & MSG_DONTWAIT) != 0;
+    if (per_call_non_blocking) {
+        TRY(System::set_socket_blocking(m_fd, false));
+    }
+    ScopeGuard restore_blocking_mode = [&] {
+        if (per_call_non_blocking)
+            (void)System::set_socket_blocking(m_fd, true);
+    };
+
     WSABUF buf = make_wsa_buf(buffer);
     DWORD nwritten = 0;
 
     if (WSASend(m_fd, &buf, 1, &nwritten, 0, NULL, NULL) == SOCKET_ERROR) {
-        if (GetLastError() == WSAEWOULDBLOCK)
+        auto error = WSAGetLastError();
+        if (error == WSAEWOULDBLOCK)
             return Error::from_errno(EWOULDBLOCK);
-        return Error::from_windows_error();
+        return Error::from_windows_error(error);
     }
 
     return nwritten;
@@ -100,10 +107,12 @@ ErrorOr<bool> PosixSocketHelper::can_read_without_blocking(int timeout) const
     return result;
 }
 
-ErrorOr<void> PosixSocketHelper::set_blocking(bool)
+ErrorOr<void> PosixSocketHelper::set_blocking(bool enabled)
 {
-    // FIXME: Implement Core::PosixSocketHelper::set_blocking
-    // Currently does nothing, sockets are always blocking.
+    if (!is_open())
+        return Error::from_errno(ENOTCONN);
+    TRY(System::set_socket_blocking(m_fd, enabled));
+    m_is_blocking = enabled;
     return {};
 }
 
@@ -384,8 +393,14 @@ ErrorOr<NonnullOwnPtr<TCPSocket>> TCPSocket::connect(ByteString const& host, u16
     // It should return an error instead of an empty vector.
     VERIFY(!ip_addresses.is_empty());
 
-    // FIXME: Support trying to connect to multiple IP addresses (e.g. if one of them doesn't seem to be working, try another one)
-    return ip_addresses.first().visit([port](auto address) { return connect(SocketAddress { address, port }); });
+    Optional<Error> last_error;
+    for (auto const& ip_address : ip_addresses) {
+        auto result = ip_address.visit([port](auto address) { return connect(SocketAddress { address, port }); });
+        if (!result.is_error())
+            return result.release_value();
+        last_error = result.release_error();
+    }
+    return last_error.release_value();
 }
 
 ErrorOr<NonnullOwnPtr<TCPSocket>> TCPSocket::connect(SocketAddress const& address)
