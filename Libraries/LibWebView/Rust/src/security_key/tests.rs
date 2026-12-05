@@ -6,8 +6,8 @@
 
 use super::Secret;
 use super::ctap::{
-    self, GetAssertionRequest, MakeCredentialRequest, Request, ResidentKeyRequirement, SecurityKeyError,
-    UserVerificationRequirement,
+    self, AttestationConveyancePreference, GetAssertionRequest, MakeCredentialRequest, Request, ResidentKeyRequirement,
+    SecurityKeyError, UserVerificationRequirement,
 };
 use super::fake_key::{
     CREDENTIAL_PUBLIC_KEY_X, CREDENTIAL_PUBLIC_KEY_Y, Config, Credential, FakeHost, FakeKey, SharedKey,
@@ -29,6 +29,8 @@ fn make_credential_request() -> MakeCredentialRequest {
         exclude_credential_ids: Vec::new(),
         resident_key: ResidentKeyRequirement::Discouraged,
         user_verification: UserVerificationRequirement::Discouraged,
+        attestation: AttestationConveyancePreference::None,
+        user_consented_to_attestation: false,
     }
 }
 
@@ -207,13 +209,15 @@ fn waits_for_a_key_that_the_user_connects_later() {
 }
 
 #[test]
-fn devices_that_are_no_ctap2_keys_get_no_request() {
-    let without_cbor = FakeKey::shared(Config {
+fn devices_that_are_no_fido_keys_get_no_request() {
+    let without_cbor_or_msg = FakeKey::shared(Config {
         supports_cbor: false,
+        supports_msg: false,
         ..Config::default()
     });
-    let u2f_only = FakeKey::shared(Config {
-        versions: vec!["U2F_V2"],
+    let unknown_version = FakeKey::shared(Config {
+        versions: vec!["UNKNOWN_1_0"],
+        supports_msg: false,
         ..Config::default()
     });
     let silent = FakeKey::shared(Config {
@@ -221,14 +225,14 @@ fn devices_that_are_no_ctap2_keys_get_no_request() {
         ..Config::default()
     });
     let mut host = FakeHost::new();
-    host.connect(1, &without_cbor);
-    host.connect(2, &u2f_only);
+    host.connect(1, &without_cbor_or_msg);
+    host.connect(2, &unknown_version);
     host.connect(3, &silent);
     host.cancel_at = Some(20_000);
 
     assert_eq!(make_credential(&mut host, None), Outcome::Cancelled);
-    assert!(without_cbor.borrow().record.commands.is_empty());
-    assert_eq!(u2f_only.borrow().record.commands, [ctap::AUTHENTICATOR_GET_INFO]);
+    assert!(without_cbor_or_msg.borrow().record.commands.is_empty());
+    assert_eq!(unknown_version.borrow().record.commands, [ctap::AUTHENTICATOR_GET_INFO]);
     assert!(silent.borrow().record.commands.is_empty());
 }
 
@@ -746,6 +750,7 @@ fn a_key_that_cannot_verify_the_user_gets_no_request_that_requires_it() {
     let key = key_touched_at(
         100,
         Config {
+            can_take_pin: false,
             credentials: vec![credential(5, "five")],
             ..Config::default()
         },
@@ -871,4 +876,316 @@ fn the_key_of_the_pin_ends_the_session_when_it_has_no_credential() {
     );
     assert_eq!(other.borrow().record.cancel_count, 1);
     assert!(!other.borrow().record.was_touched_for_a_request);
+}
+
+#[test]
+fn u2f_only_key_makes_credential_and_respects_attestation_consent() {
+    for (supports_cbor, versions) in [(false, vec!["U2F_V2"]), (true, vec!["U2F_V2"])] {
+        // Without attestation consent (default "none" conveyance).
+        let key = key_touched_at(
+            500,
+            Config {
+                supports_cbor,
+                supports_msg: true,
+                versions: versions.clone(),
+                ..Config::default()
+            },
+        );
+        let mut host = FakeHost::new();
+        host.connect(1, &key);
+        let Outcome::Attestation(attestation) = make_credential(&mut host, None) else {
+            panic!("expected U2F attestation");
+        };
+        assert_eq!(attestation.credential_id, [0xd1, 0xd2, 0xd3, 0xd4]);
+        assert_eq!(attestation.public_key_algorithm, -7);
+        assert!(!attestation.is_resident_key);
+        assert!(attestation.public_key.is_some());
+        let (obj, _) = crate::cbor::decode(&attestation.attestation_object).unwrap();
+        assert_eq!(obj.get_text("fmt").unwrap().as_text(), Some("none"));
+
+        // With direct attestation and user consent -> fido-u2f attestation statement.
+        let key = key_touched_at(
+            500,
+            Config {
+                supports_cbor,
+                supports_msg: true,
+                versions,
+                ..Config::default()
+            },
+        );
+        let mut host = FakeHost::new();
+        host.connect(1, &key);
+        let request = Request::MakeCredential(MakeCredentialRequest {
+            attestation: AttestationConveyancePreference::Direct,
+            user_consented_to_attestation: true,
+            ..make_credential_request()
+        });
+        let Outcome::Attestation(attestation) = run(&mut host, &request, None) else {
+            panic!("expected U2F direct attestation");
+        };
+        let (obj, _) = crate::cbor::decode(&attestation.attestation_object).unwrap();
+        assert_eq!(obj.get_text("fmt").unwrap().as_text(), Some("fido-u2f"));
+        let att_stmt = obj.get_text("attStmt").unwrap();
+        assert!(att_stmt.get_text("x5c").is_some());
+        assert!(att_stmt.get_text("sig").is_some());
+    }
+}
+
+#[test]
+fn u2f_only_key_handles_exclude_list_and_gets_assertion() {
+    let u2f_config = Config {
+        supports_cbor: false,
+        supports_msg: true,
+        credentials: vec![credential(5, "five")],
+        ..Config::default()
+    };
+
+    // Excluded credential on a U2F key waits for touch, then reports CredentialExcluded.
+    let key = key_touched_at(400, u2f_config.clone());
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let make_req = Request::MakeCredential(MakeCredentialRequest {
+        exclude_credential_ids: vec![vec![9; 4], vec![5; 4]],
+        ..make_credential_request()
+    });
+    assert_eq!(
+        run(&mut host, &make_req, None),
+        failed(SecurityKeyError::CredentialExcluded, None)
+    );
+    assert!(key.borrow().record.was_touched_for_a_request);
+
+    // GetAssertion with matching allowList succeeds on U2F key.
+    let key = key_touched_at(400, u2f_config.clone());
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let get_req = Request::GetAssertion(GetAssertionRequest {
+        allow_credential_ids: vec![vec![9; 4], vec![5; 4]],
+        ..get_assertion_request()
+    });
+    let Outcome::Assertions(assertions) = run(&mut host, &get_req, None) else {
+        panic!("expected U2F assertion");
+    };
+    assert_eq!(assertions.len(), 1);
+    assert_eq!(assertions[0].credential_id, [5; 4]);
+    assert_eq!(assertions[0].authenticator_data.len(), 37);
+    assert_eq!(assertions[0].authenticator_data[32], 0x01);
+    assert_eq!(assertions[0].authenticator_data[33..37], [0, 0, 0, 9]);
+
+    // U2F key refuses required resident key or required user verification.
+    let key = key_touched_at(400, u2f_config);
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let rk_req = Request::MakeCredential(MakeCredentialRequest {
+        resident_key: ResidentKeyRequirement::Required,
+        ..make_credential_request()
+    });
+    assert_eq!(
+        run(&mut host, &rk_req, None),
+        failed(SecurityKeyError::NotSupported, None)
+    );
+}
+
+#[test]
+fn a_key_without_a_pin_offers_to_set_one_and_completes_after_setting_it() {
+    for (protocols, pin_uv_auth_token) in [(vec![1], false), (vec![2], true)] {
+        let key = key_touched_at(
+            100,
+            Config {
+                can_take_pin: true,
+                pin: None,
+                pin_uv_auth_protocols: protocols,
+                pin_uv_auth_token,
+                ..Config::default()
+            },
+        );
+        let request = Request::MakeCredential(MakeCredentialRequest {
+            user_verification: UserVerificationRequirement::Required,
+            ..make_credential_request()
+        });
+
+        // First attempt reports PinNotSet for device 7.
+        let mut host = FakeHost::new();
+        host.connect(7, &key);
+        assert_eq!(
+            run(&mut host, &request, None),
+            failed(SecurityKeyError::PinNotSet, Some(7))
+        );
+        assert_eq!(key.borrow().record.set_pin_count, 0);
+
+        // Second attempt with the user's chosen PIN sets the PIN, gets a token, and succeeds with UV=1.
+        let mut host = FakeHost::new();
+        host.connect(7, &key);
+        let outcome = run(&mut host, &request, Some(&pin_for(7, b"5678")));
+        let Outcome::Attestation(attestation) = outcome else {
+            panic!("expected attestation after setting PIN, got {outcome:?}");
+        };
+        assert_eq!(attestation.authenticator_data[32] & 0x04, 0x04);
+        assert_eq!(key.borrow().record.set_pin_count, 1);
+        assert_eq!(key.borrow().record.pin_attempts, [true]);
+    }
+}
+
+#[test]
+fn with_two_keys_without_pin_a_touch_chooses_which_key_to_set_pin_on() {
+    let touched = key_touched_at(400, Config::default());
+    let other = FakeKey::shared(Config::default());
+    let request = Request::MakeCredential(MakeCredentialRequest {
+        user_verification: UserVerificationRequirement::Required,
+        ..make_credential_request()
+    });
+    let mut host = FakeHost::new();
+    host.connect(1, &other);
+    host.connect(2, &touched);
+
+    assert_eq!(
+        run(&mut host, &request, None),
+        failed(SecurityKeyError::PinNotSet, Some(2))
+    );
+    assert_eq!(other.borrow().record.cancel_count, 1);
+    assert_eq!(touched.borrow().record.set_pin_count, 0);
+
+    let mut host = FakeHost::new();
+    host.connect(1, &other);
+    host.connect(2, &touched);
+    assert!(matches!(
+        run(&mut host, &request, Some(&pin_for(2, b"9876"))),
+        Outcome::Attestation(_)
+    ));
+    assert_eq!(touched.borrow().record.set_pin_count, 1);
+    assert_eq!(other.borrow().record.set_pin_count, 0);
+}
+
+#[test]
+fn batches_long_exclude_and_allow_lists_to_key_limits() {
+    // Exclude list of 5 items on a key with maxCredentialCountInList = 2: match is in batch 3.
+    let key = key_touched_at(
+        100,
+        Config {
+            max_credential_count_in_list: Some(2),
+            credentials: vec![credential(5, "five")],
+            ..Config::default()
+        },
+    );
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let exclude_req = Request::MakeCredential(MakeCredentialRequest {
+        exclude_credential_ids: vec![vec![1; 4], vec![2; 4], vec![3; 4], vec![4; 4], vec![5; 4]],
+        ..make_credential_request()
+    });
+    assert_eq!(
+        run(&mut host, &exclude_req, None),
+        failed(SecurityKeyError::CredentialExcluded, None)
+    );
+    assert!(key.borrow().record.received_list_sizes.iter().all(|&size| size <= 2));
+
+    // Allow list of 5 items on a key with maxCredentialCountInList = 2 and maxCredentialIdLength = 4:
+    // oversized ID is skipped, match in later batch is found silently, and assertion succeeds.
+    let key = key_touched_at(
+        100,
+        Config {
+            max_credential_count_in_list: Some(2),
+            max_credential_id_length: Some(4),
+            credentials: vec![credential(5, "five")],
+            ..Config::default()
+        },
+    );
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let allow_req = Request::GetAssertion(GetAssertionRequest {
+        allow_credential_ids: vec![
+            vec![0xff; 16], // exceeds maxCredentialIdLength
+            vec![1; 4],
+            vec![2; 4],
+            vec![3; 4],
+            vec![5; 4],
+        ],
+        ..get_assertion_request()
+    });
+    let Outcome::Assertions(assertions) = run(&mut host, &allow_req, None) else {
+        panic!("expected batched assertion");
+    };
+    assert_eq!(assertions[0].credential_id, [5; 4]);
+    assert!(key.borrow().record.received_list_sizes.iter().all(|&size| size <= 2));
+
+    // When a key does not support up: false, sequential fallback still finds the credential and handles single-item omission.
+    let key = key_touched_at(
+        100,
+        Config {
+            max_credential_count_in_list: Some(1),
+            supports_up_false: false,
+            leaves_credential_out: true,
+            credentials: vec![credential(5, "five")],
+            ..Config::default()
+        },
+    );
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let fallback_req = Request::GetAssertion(GetAssertionRequest {
+        allow_credential_ids: vec![vec![1; 4], vec![5; 4]],
+        ..get_assertion_request()
+    });
+    let Outcome::Assertions(assertions) = run(&mut host, &fallback_req, None) else {
+        panic!("expected fallback batched assertion");
+    };
+    assert_eq!(assertions[0].credential_id, [5; 4]);
+
+    // When all allow_credential_ids exceed maxCredentialIdLength, returns NoCredentials without sending GetAssertion.
+    let key = key_touched_at(
+        100,
+        Config {
+            max_credential_id_length: Some(4),
+            credentials: vec![credential(5, "five")],
+            ..Config::default()
+        },
+    );
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let oversized_req = Request::GetAssertion(GetAssertionRequest {
+        allow_credential_ids: vec![vec![0xaa; 32]],
+        ..get_assertion_request()
+    });
+    assert_eq!(
+        run(&mut host, &oversized_req, None),
+        failed(SecurityKeyError::NoCredentials, None)
+    );
+    assert_eq!(key.borrow().record.commands, [ctap::AUTHENTICATOR_GET_INFO]);
+}
+
+#[test]
+fn passes_attestation_statement_on_when_requested_and_user_agrees() {
+    let key = key_touched_at(100, Config::default());
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let consented = Request::MakeCredential(MakeCredentialRequest {
+        attestation: AttestationConveyancePreference::Direct,
+        user_consented_to_attestation: true,
+        ..make_credential_request()
+    });
+    let Outcome::Attestation(attestation) = run(&mut host, &consented, None) else {
+        panic!("expected direct attestation");
+    };
+    // AAGUID is preserved (0x11 * 16 from FakeKey) along with fmt="packed" and attStmt.
+    assert_eq!(attestation.authenticator_data[37..53], [0x11; 16]);
+    let (obj, _) = crate::cbor::decode(&attestation.attestation_object).unwrap();
+    assert_eq!(obj.get_text("fmt").unwrap().as_text(), Some("packed"));
+    assert_eq!(
+        obj.get_text("attStmt").unwrap().get_text("sig").unwrap().as_bytes(),
+        Some(&[1u8, 2, 3][..])
+    );
+
+    // If the user did not agree, attestation is stripped to "none" even when RP requested "direct".
+    let key = key_touched_at(100, Config::default());
+    let mut host = FakeHost::new();
+    host.connect(1, &key);
+    let declined = Request::MakeCredential(MakeCredentialRequest {
+        attestation: AttestationConveyancePreference::Direct,
+        user_consented_to_attestation: false,
+        ..make_credential_request()
+    });
+    let Outcome::Attestation(attestation) = run(&mut host, &declined, None) else {
+        panic!("expected none attestation");
+    };
+    assert_eq!(attestation.authenticator_data[37..53], [0; 16]);
+    let (obj, _) = crate::cbor::decode(&attestation.attestation_object).unwrap();
+    assert_eq!(obj.get_text("fmt").unwrap().as_text(), Some("none"));
 }

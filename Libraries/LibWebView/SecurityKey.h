@@ -26,6 +26,8 @@ enum class SecurityKeyError : u8 {
     NoCredentials,
     // The key verifies the user with a PIN, which the client must ask for.
     PinRequired,
+    // The key can take a PIN and needs user verification, but no PIN is set on it yet.
+    PinNotSet,
     // The key did not take the PIN.
     PinInvalid,
     // The key takes no more PINs, until the user connects it again or resets it.
@@ -47,6 +49,8 @@ struct SecurityKeyMakeCredentialRequest {
     Vector<ByteBuffer> exclude_credential_ids;
     Web::WebAuthentication::ResidentKeyRequirement resident_key { Web::WebAuthentication::ResidentKeyRequirement::Discouraged };
     Web::WebAuthentication::UserVerificationRequirement user_verification { Web::WebAuthentication::UserVerificationRequirement::Preferred };
+    Web::WebAuthentication::AttestationConveyancePreference attestation { Web::WebAuthentication::AttestationConveyancePreference::None };
+    bool user_consented_to_attestation { false };
     // The PIN of the security key, when the user gave it. It is empty otherwise.
     ByteBuffer pin;
     // The key that the PIN is for. No other key gets the PIN.

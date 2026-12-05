@@ -186,6 +186,8 @@ pub struct FfiMakeCredentialRequest {
     pub exclude_credential_id_count: usize,
     pub resident_key: ResidentKeyRequirement,
     pub user_verification: UserVerificationRequirement,
+    pub attestation: super::ctap::AttestationConveyancePreference,
+    pub user_consented_to_attestation: bool,
 }
 
 #[repr(C)]
@@ -315,6 +317,8 @@ pub unsafe extern "C" fn webview_security_key_make_credential(
                 ),
                 resident_key: request.resident_key,
                 user_verification: request.user_verification,
+                attestation: request.attestation,
+                user_consented_to_attestation: request.user_consented_to_attestation,
             });
             (request, pin.to_pin())
         };

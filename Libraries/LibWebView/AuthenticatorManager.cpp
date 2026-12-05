@@ -406,6 +406,9 @@ void AuthenticatorManager::handle_security_key_error(NonnullRefPtr<State> state,
     case SecurityKeyError::PinRequired:
         ffi_error = FFI::SecurityKeyError::PinRequired;
         break;
+    case SecurityKeyError::PinNotSet:
+        ffi_error = FFI::SecurityKeyError::PinNotSet;
+        break;
     case SecurityKeyError::PinInvalid:
         ffi_error = FFI::SecurityKeyError::PinInvalid;
         break;
@@ -421,7 +424,18 @@ void AuthenticatorManager::handle_security_key_error(NonnullRefPtr<State> state,
     auto what_follows = FFI::webview_after_security_key_error(ffi_error, !!state->user_interface.request_security_key_pin);
 
     if (what_follows.asks_for_pin) {
-        auto reason = what_follows.pin_prompt_reason == FFI::SecurityKeyPinPromptReason::Wrong ? SecurityKeyPinPromptReason::Wrong : SecurityKeyPinPromptReason::Required;
+        auto reason = SecurityKeyPinPromptReason::Required;
+        switch (what_follows.pin_prompt_reason) {
+        case FFI::SecurityKeyPinPromptReason::Required:
+            reason = SecurityKeyPinPromptReason::Required;
+            break;
+        case FFI::SecurityKeyPinPromptReason::Wrong:
+            reason = SecurityKeyPinPromptReason::Wrong;
+            break;
+        case FFI::SecurityKeyPinPromptReason::SetNew:
+            reason = SecurityKeyPinPromptReason::SetNew;
+            break;
+        }
         state->user_interface.request_security_key_pin(reason, state->rp_id, [this, state, run_again](Optional<String> pin) {
             // If the user does not consent, return an error code equivalent to "NotAllowedError" and terminate the
             // operation.
@@ -698,6 +712,8 @@ void AuthenticatorManager::make_credential_with_security_key(Caller caller, Web:
         .exclude_credential_ids = request.exclude_credential_ids,
         .resident_key = request.resident_key,
         .user_verification = request.user_verification,
+        .attestation = request.attestation,
+        .user_consented_to_attestation = false,
         .pin = {},
         .pin_device_id = {},
     };
@@ -710,6 +726,22 @@ void AuthenticatorManager::make_credential_with_security_key(Caller caller, Web:
     state->client_data_json = move(client_data_json);
     state->user_interface = move(user_interface);
     state->on_complete = move(on_complete);
+
+    if (request.attestation != Web::WebAuthentication::AttestationConveyancePreference::None && state->user_interface.choose) {
+        Vector<Utf16String> options;
+        options.append("Share"_utf16);
+        options.append("Do not share"_utf16);
+        state->user_interface.choose(PasskeyChoiceKind::AttestationConsent, state->rp_id, options, [this, state](Optional<u32> choice) {
+            if (state->cancellation->is_cancelled() || !choice.has_value()) {
+                state->on_complete(AuthenticatorError::NotAllowed);
+                return;
+            }
+            state->key_request.user_consented_to_attestation = (*choice == 0);
+            run_security_key_make_credential(state);
+        });
+        return;
+    }
+
     run_security_key_make_credential(move(state));
 }
 

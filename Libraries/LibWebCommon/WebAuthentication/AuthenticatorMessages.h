@@ -37,6 +37,14 @@ enum class UserVerificationRequirement : u8 {
     Discouraged,
 };
 
+// https://w3c.github.io/webauthn/#enumdef-attestationconveyancepreference
+enum class AttestationConveyancePreference : u8 {
+    None,
+    Indirect,
+    Direct,
+    Enterprise,
+};
+
 // Why a ceremony gave no credential, named after the DOMException that the page gets.
 enum class AuthenticatorError : u8 {
     NotAllowed,
@@ -61,6 +69,7 @@ struct MakeCredentialRequest {
     Optional<AuthenticatorAttachment> authenticator_attachment;
     ResidentKeyRequirement resident_key { ResidentKeyRequirement::Discouraged };
     UserVerificationRequirement user_verification { UserVerificationRequirement::Preferred };
+    AttestationConveyancePreference attestation { AttestationConveyancePreference::None };
     bool same_origin_with_ancestors { true };
     // The time in milliseconds that the Relying Party is willing to wait for the ceremony.
     Optional<u32> timeout {};

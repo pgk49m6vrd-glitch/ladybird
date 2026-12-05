@@ -99,6 +99,21 @@ static FFI::UserVerificationRequirement ffi_user_verification_requirement(UserVe
     VERIFY_NOT_REACHED();
 }
 
+static FFI::AttestationConveyancePreference ffi_attestation_conveyance_preference(Web::WebAuthentication::AttestationConveyancePreference preference)
+{
+    switch (preference) {
+    case Web::WebAuthentication::AttestationConveyancePreference::None:
+        return FFI::AttestationConveyancePreference::None;
+    case Web::WebAuthentication::AttestationConveyancePreference::Indirect:
+        return FFI::AttestationConveyancePreference::Indirect;
+    case Web::WebAuthentication::AttestationConveyancePreference::Direct:
+        return FFI::AttestationConveyancePreference::Direct;
+    case Web::WebAuthentication::AttestationConveyancePreference::Enterprise:
+        return FFI::AttestationConveyancePreference::Enterprise;
+    }
+    VERIFY_NOT_REACHED();
+}
+
 static SecurityKeyError security_key_error(FFI::SecurityKeyError error)
 {
     switch (error) {
@@ -108,6 +123,8 @@ static SecurityKeyError security_key_error(FFI::SecurityKeyError error)
         return SecurityKeyError::NoCredentials;
     case FFI::SecurityKeyError::PinRequired:
         return SecurityKeyError::PinRequired;
+    case FFI::SecurityKeyError::PinNotSet:
+        return SecurityKeyError::PinNotSet;
     case FFI::SecurityKeyError::PinInvalid:
         return SecurityKeyError::PinInvalid;
     case FFI::SecurityKeyError::PinBlocked:
@@ -183,6 +200,8 @@ static SecurityKeyOutcome run_request(SecurityKeyMakeCredentialRequest const& re
         .exclude_credential_id_count = exclude_credential_ids.size(),
         .resident_key = ffi_resident_key_requirement(request.resident_key),
         .user_verification = ffi_user_verification_requirement(request.user_verification),
+        .attestation = ffi_attestation_conveyance_preference(request.attestation),
+        .user_consented_to_attestation = request.user_consented_to_attestation,
     };
     auto pin = ffi_pin(request.pin, request.pin_device_id);
 

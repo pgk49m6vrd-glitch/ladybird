@@ -8,6 +8,7 @@
 
 use super::{DeviceError, HidDevice, Host, REPORT_SIZE, Report};
 
+pub const COMMAND_MSG: u8 = 0x03;
 pub const COMMAND_INIT: u8 = 0x06;
 pub const COMMAND_CBOR: u8 = 0x10;
 pub const COMMAND_CANCEL: u8 = 0x11;
@@ -17,6 +18,8 @@ pub const COMMAND_ERROR: u8 = 0x3f;
 pub const BROADCAST_CHANNEL: u32 = 0xffff_ffff;
 pub const INITIALIZATION_PACKET_FLAG: u8 = 0x80;
 pub const CAPABILITY_CBOR: u8 = 0x04;
+/// When set, the device does NOT implement CTAPHID_MSG (CTAP1/U2F).
+pub const CAPABILITY_NMSG: u8 = 0x08;
 pub const INITIALIZATION_PACKET_DATA_SIZE: usize = REPORT_SIZE - 7;
 pub const CONTINUATION_PACKET_DATA_SIZE: usize = REPORT_SIZE - 5;
 /// One initialization packet and the 128 continuation packets that the sequence number allows.
@@ -111,6 +114,10 @@ impl Channel {
 
     pub fn supports_cbor(&self) -> bool {
         self.capabilities & CAPABILITY_CBOR != 0
+    }
+
+    pub fn supports_msg(&self) -> bool {
+        self.capabilities & CAPABILITY_NMSG == 0
     }
 
     fn packet(&self, first_byte: u8) -> Report {

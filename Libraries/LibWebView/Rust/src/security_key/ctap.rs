@@ -26,6 +26,8 @@ pub mod status {
     pub const OK: u8 = 0x00;
     pub const CTAP1_ERR_INVALID_PARAMETER: u8 = 0x02;
     pub const CREDENTIAL_EXCLUDED: u8 = 0x19;
+    pub const UNSUPPORTED_OPTION: u8 = 0x2b;
+    pub const INVALID_OPTION: u8 = 0x2c;
     pub const KEEP_ALIVE_CANCEL: u8 = 0x2d;
     pub const NO_CREDENTIALS: u8 = 0x2e;
     pub const USER_ACTION_TIMEOUT: u8 = 0x2f;
@@ -35,6 +37,7 @@ pub mod status {
     pub const PIN_AUTH_BLOCKED: u8 = 0x34;
     pub const PIN_NOT_SET: u8 = 0x35;
     pub const PUAT_REQUIRED: u8 = 0x36;
+    pub const PIN_POLICY_VIOLATION: u8 = 0x37;
     pub const UV_BLOCKED: u8 = 0x3c;
     pub const UV_INVALID: u8 = 0x3f;
 }
@@ -42,6 +45,7 @@ pub mod status {
 /// The subcommands of authenticatorClientPIN.
 pub mod client_pin {
     pub const GET_KEY_AGREEMENT: i64 = 0x02;
+    pub const SET_PIN: i64 = 0x03;
     pub const GET_PIN_TOKEN: i64 = 0x05;
     pub const GET_PIN_UV_AUTH_TOKEN_USING_PIN_WITH_PERMISSIONS: i64 = 0x09;
 }
@@ -69,6 +73,8 @@ pub enum SecurityKeyError {
     NoCredentials,
     /// The key verifies the user with a PIN, which the client must ask for.
     PinRequired,
+    /// The key can take a PIN and needs user verification, but no PIN is set on it yet.
+    PinNotSet,
     /// The key did not take the PIN.
     PinInvalid,
     /// The key takes no more PINs, until the user connects it again or resets it.
@@ -94,6 +100,17 @@ pub enum UserVerificationRequirement {
     Discouraged,
 }
 
+/// <https://w3c.github.io/webauthn/#enumdef-attestationconveyancepreference>
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttestationConveyancePreference {
+    #[default]
+    None,
+    Indirect,
+    Direct,
+    Enterprise,
+}
+
 pub struct MakeCredentialRequest {
     pub client_data_hash: Vec<u8>,
     pub rp_id: String,
@@ -105,6 +122,9 @@ pub struct MakeCredentialRequest {
     pub exclude_credential_ids: Vec<Vec<u8>>,
     pub resident_key: ResidentKeyRequirement,
     pub user_verification: UserVerificationRequirement,
+    pub attestation: AttestationConveyancePreference,
+    /// Whether the user agreed to convey the key's attestation statement to the Relying Party.
+    pub user_consented_to_attestation: bool,
 }
 
 pub struct GetAssertionRequest {
@@ -223,6 +243,7 @@ fn transact_with_user(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyInfo {
     pub is_ctap2: bool,
+    pub is_u2f: bool,
     /// The "rk" option: Whether the key can store discoverable credentials.
     pub has_resident_key: bool,
     /// The "uv" option: Present when the key can verify the user by itself, and true when that is set up.
@@ -235,18 +256,34 @@ pub struct KeyInfo {
     pub has_pin_uv_auth_token: bool,
     /// The "alwaysUv" option: Whether the key verifies the user for every credential that it makes or uses.
     pub always_uv: bool,
+    /// The "maxMsgSize" (5) field: Maximum message size supported by the authenticator.
+    pub max_msg_size: Option<usize>,
     pub pin_uv_auth_protocols: Vec<i64>,
+    /// The "maxCredentialCountInList" (7) field: Maximum number of credentials in a single excludeList/allowList.
+    pub max_credential_count_in_list: Option<usize>,
+    /// The "maxCredentialIdLength" (8) field: Maximum credential ID length supported by the authenticator.
+    pub max_credential_id_length: Option<usize>,
+    /// The "minPINLength" (13) field: Minimum PIN length in Unicode code points (defaults to 4).
+    pub min_pin_length: Option<usize>,
 }
+
+const DEFAULT_MAX_MSG_SIZE: usize = 1024;
+const DEFAULT_MIN_PIN_LENGTH: usize = 4;
 
 impl KeyInfo {
     pub fn parse(response: &Value) -> Self {
-        // NB: The response has versions (1), options (4) and pinUvAuthProtocols (6), among others.
+        // NB: The response has versions (1), options (4), maxMsgSize (5), pinUvAuthProtocols (6),
+        //     maxCredentialCountInList (7), maxCredentialIdLength (8) and minPINLength (13), among others.
         let mut info = Self::default();
         if let Some(versions) = response.get(1).and_then(Value::as_array) {
             info.is_ctap2 = versions
                 .iter()
                 .filter_map(Value::as_text)
                 .any(|version| version.starts_with("FIDO_2_"));
+            info.is_u2f = versions
+                .iter()
+                .filter_map(Value::as_text)
+                .any(|version| version == "U2F_V2");
         }
         if let Some(options) = response.get(4) {
             let option = |name| options.get_text(name).and_then(Value::as_boolean);
@@ -257,9 +294,20 @@ impl KeyInfo {
             info.has_pin_uv_auth_token = option("pinUvAuthToken").unwrap_or(false);
             info.always_uv = option("alwaysUv").unwrap_or(false);
         }
+        let positive_usize = |key| {
+            response
+                .get(key)
+                .and_then(Value::as_integer)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|&value| value > 0)
+        };
+        info.max_msg_size = positive_usize(5);
         if let Some(protocols) = response.get(6).and_then(Value::as_array) {
             info.pin_uv_auth_protocols = protocols.iter().filter_map(Value::as_integer).collect();
         }
+        info.max_credential_count_in_list = positive_usize(7);
+        info.max_credential_id_length = positive_usize(8);
+        info.min_pin_length = positive_usize(13);
         info
     }
 
@@ -271,6 +319,16 @@ impl KeyInfo {
         } else {
             Version::One
         }
+    }
+
+    pub fn effective_max_msg_size(&self) -> usize {
+        self.max_msg_size
+            .unwrap_or(DEFAULT_MAX_MSG_SIZE)
+            .min(ctaphid::MAXIMUM_PAYLOAD_SIZE)
+    }
+
+    pub fn effective_min_pin_length(&self) -> usize {
+        self.min_pin_length.unwrap_or(DEFAULT_MIN_PIN_LENGTH).max(DEFAULT_MIN_PIN_LENGTH)
     }
 }
 
@@ -287,6 +345,76 @@ pub struct PinUvAuthToken {
     pub token: Secret,
 }
 
+fn establish_shared_secret(
+    channel: &mut Channel,
+    host: &mut dyn Host,
+    version: Version,
+) -> Result<SharedSecret, SecurityKeyError> {
+    let parameters = Value::Map(vec![
+        (Value::Integer(1), Value::Integer(version.number())),
+        (Value::Integer(2), Value::Integer(client_pin::GET_KEY_AGREEMENT)),
+    ]);
+    let response =
+        transact(channel, host, AUTHENTICATOR_CLIENT_PIN, Some(&parameters)).map_err(|_| SecurityKeyError::Failed)?;
+    if response.status != status::OK {
+        return Err(SecurityKeyError::Failed);
+    }
+    let authenticator_key_agreement = response.value.get(1).ok_or(SecurityKeyError::Failed)?;
+    SharedSecret::create(version, authenticator_key_agreement).map_err(|_| SecurityKeyError::Failed)
+}
+
+/// Sets a new PIN on a key that supports `clientPin` and does not have one yet (CTAP2 §6.5.5.5).
+pub fn set_pin(
+    channel: &mut Channel,
+    host: &mut dyn Host,
+    info: &KeyInfo,
+    new_pin: &[u8],
+) -> Result<(), SecurityKeyError> {
+    // CTAP2 §6.5.5.5: newPin is UTF-8, at least minPINLength code points, and at most 63 bytes.
+    let Ok(pin_text) = core::str::from_utf8(new_pin) else {
+        return Err(SecurityKeyError::PinInvalid);
+    };
+    if pin_text.chars().count() < info.effective_min_pin_length() || new_pin.len() > 63 {
+        return Err(SecurityKeyError::PinInvalid);
+    }
+
+    let version = info.pin_uv_auth_protocol();
+    let shared_secret = establish_shared_secret(channel, host, version)?;
+
+    // Pad newPin with trailing 0x00 bytes to 64 bytes (minimum 64 bytes and a multiple of the 16-byte AES block size).
+    let mut padded_pin = vec![0u8; 64];
+    padded_pin[..new_pin.len()].copy_from_slice(new_pin);
+    let padded_pin = Secret::new(padded_pin);
+
+    let new_pin_enc = shared_secret
+        .encrypt(&padded_pin, host)
+        .map_err(|_| SecurityKeyError::Failed)?;
+    let pin_uv_auth_param = shared_secret
+        .authenticate(&new_pin_enc)
+        .map_err(|_| SecurityKeyError::Failed)?;
+
+    if host.is_cancelled() {
+        return Err(SecurityKeyError::Failed);
+    }
+
+    // Parameters: pinUvAuthProtocol (1), subCommand (2), keyAgreement (3), pinUvAuthParam (4), newPinEnc (5).
+    let parameters = Value::Map(vec![
+        (Value::Integer(1), Value::Integer(version.number())),
+        (Value::Integer(2), Value::Integer(client_pin::SET_PIN)),
+        (Value::Integer(3), shared_secret.platform_key_agreement()),
+        (Value::Integer(4), Value::Bytes(pin_uv_auth_param)),
+        (Value::Integer(5), Value::Bytes(new_pin_enc)),
+    ]);
+    let response = transact_with_user(channel, host, AUTHENTICATOR_CLIENT_PIN, Some(&parameters))
+        .map_err(|_| SecurityKeyError::Failed)?;
+    match response.status {
+        status::OK => Ok(()),
+        status::PIN_INVALID | status::PIN_POLICY_VIOLATION => Err(SecurityKeyError::PinInvalid),
+        status::PIN_BLOCKED | status::PIN_AUTH_BLOCKED => Err(SecurityKeyError::PinBlocked),
+        _ => Err(SecurityKeyError::Failed),
+    }
+}
+
 /// Gets a pinUvAuthToken from the key for the PIN of the user.
 pub fn get_pin_uv_auth_token(
     channel: &mut Channel,
@@ -299,18 +427,7 @@ pub fn get_pin_uv_auth_token(
 
     // NB: The parameters are pinUvAuthProtocol (1), subCommand (2), keyAgreement (3), pinHashEnc (6),
     //     permissions (9) and rpId (10). The response has keyAgreement (1) and pinUvAuthToken (2).
-    let parameters = Value::Map(vec![
-        (Value::Integer(1), Value::Integer(version.number())),
-        (Value::Integer(2), Value::Integer(client_pin::GET_KEY_AGREEMENT)),
-    ]);
-    let response =
-        transact(channel, host, AUTHENTICATOR_CLIENT_PIN, Some(&parameters)).map_err(|_| SecurityKeyError::Failed)?;
-    if response.status != status::OK {
-        return Err(SecurityKeyError::Failed);
-    }
-    let authenticator_key_agreement = response.value.get(1).ok_or(SecurityKeyError::Failed)?;
-    let shared_secret =
-        SharedSecret::create(version, authenticator_key_agreement).map_err(|_| SecurityKeyError::Failed)?;
+    let shared_secret = establish_shared_secret(channel, host, version)?;
 
     // NB: The key knows the PIN by the first 16 bytes of its SHA-256.
     let pin_hash = Secret::new(sha_digest(ShaHashKind::Sha256, pin).map_err(|_| SecurityKeyError::Failed)?);
@@ -369,18 +486,92 @@ pub fn get_pin_uv_auth_token(
     Ok(PinUvAuthToken { version, token })
 }
 
+fn credential_descriptor(credential_id: &[u8]) -> Value {
+    Value::Map(vec![
+        (Value::from("id"), Value::Bytes(credential_id.to_vec())),
+        (Value::from("type"), Value::from("public-key")),
+    ])
+}
+
 fn credential_descriptors(credential_ids: &[Vec<u8>]) -> Value {
-    Value::Array(
-        credential_ids
-            .iter()
-            .map(|credential_id| {
-                Value::Map(vec![
-                    (Value::from("id"), Value::Bytes(credential_id.clone())),
-                    (Value::from("type"), Value::from("public-key")),
-                ])
-            })
-            .collect(),
-    )
+    Value::Array(credential_ids.iter().map(|id| credential_descriptor(id)).collect())
+}
+
+/// Splits a credential ID list into batches that satisfy the key's `maxCredentialIdLength`,
+/// `maxCredentialCountInList`, and `maxMsgSize` limits.
+pub fn batch_credential_ids(
+    credential_ids: &[Vec<u8>],
+    info: &KeyInfo,
+    base_message_size: usize,
+) -> Vec<Vec<Vec<u8>>> {
+    let max_count = info.max_credential_count_in_list.unwrap_or(usize::MAX).max(1);
+    let max_msg_size = info.effective_max_msg_size();
+    // Reserve headroom for CBOR array header (up to 5 bytes), map key (1 byte), and pinUvAuthParam/Protocol (~40 bytes).
+    const LIST_AND_AUTH_HEADROOM: usize = 64;
+    let payload_budget = max_msg_size.saturating_sub(base_message_size + LIST_AND_AUTH_HEADROOM);
+
+    let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut current: Vec<Vec<u8>> = Vec::new();
+    let mut current_bytes: usize = 0;
+
+    for id in credential_ids {
+        if info.max_credential_id_length.is_some_and(|max_len| id.len() > max_len) {
+            continue;
+        }
+        let descriptor_size = cbor::encode(&credential_descriptor(id)).len();
+        if !current.is_empty() && (current.len() >= max_count || current_bytes + descriptor_size > payload_budget) {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(id.clone());
+        current_bytes += descriptor_size;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Result of silently probing a key for a batch of credentials using `authenticatorGetAssertion` with `up: false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The key holds at least one credential in this batch.
+    HasCredential,
+    /// The key holds none of the credentials in this batch.
+    NoCredentials,
+    /// The key does not support silent probing (or requires UV first); fall back to direct sending.
+    Unsupported,
+}
+
+/// Probes whether `channel` recognizes any credential in `credential_ids` without requiring user presence (`up: false`).
+pub fn probe_credentials_without_user_presence(
+    channel: &mut Channel,
+    host: &mut dyn Host,
+    rp_id: &str,
+    client_data_hash: &[u8],
+    credential_ids: &[Vec<u8>],
+    pin_uv_auth: Option<(&[u8], Version)>,
+) -> Result<ProbeOutcome, ChannelError> {
+    let mut parameters = vec![
+        (Value::Integer(1), Value::from(rp_id)),
+        (Value::Integer(2), Value::Bytes(client_data_hash.to_vec())),
+        (Value::Integer(3), credential_descriptors(credential_ids)),
+        (
+            Value::Integer(5),
+            Value::Map(vec![(Value::from("up"), Value::Boolean(false))]),
+        ),
+    ];
+    if let Some((param, version)) = pin_uv_auth {
+        parameters.push((Value::Integer(6), Value::Bytes(param.to_vec())));
+        parameters.push((Value::Integer(7), Value::Integer(version.number())));
+    }
+    let response = transact(channel, host, AUTHENTICATOR_GET_ASSERTION, Some(&Value::Map(parameters)))?;
+    match response.status {
+        status::OK => Ok(ProbeOutcome::HasCredential),
+        status::NO_CREDENTIALS => Ok(ProbeOutcome::NoCredentials),
+        status::INVALID_OPTION | status::UNSUPPORTED_OPTION | status::PUAT_REQUIRED => Ok(ProbeOutcome::Unsupported),
+        _ => Err(ChannelError::Device),
+    }
 }
 
 /// How the client asks a key to verify the user for a request.
@@ -390,6 +581,8 @@ enum UserVerificationMethod {
     /// The key verifies the user by itself, such as with a fingerprint.
     BuiltIn,
     Pin,
+    /// The key can take a PIN and needs user verification, so the client offers to set a PIN first.
+    SetPin,
 }
 
 /// Whether the client has the PIN of the key that a command is for.
@@ -404,6 +597,8 @@ pub struct Command {
     pub code: u8,
     parameters: Vec<(Value, Value)>,
     pub is_resident_key: bool,
+    /// Whether the client must call `authenticatorClientPIN(setPIN)` before requesting a token.
+    pub needs_set_pin: bool,
     /// Whether the command needs a pinUvAuthParam, made with a token that the key gives for the PIN.
     pub needs_pin_uv_auth_token: bool,
 }
@@ -426,11 +621,22 @@ impl Command {
     pub fn send(self, channel: &mut Channel) -> Result<(), ChannelError> {
         send_command(channel, self.code, Some(&Value::Map(self.parameters)))
     }
+
+    /// Encoded payload size (command byte + CBOR map), used to fit credential list batches within `maxMsgSize`.
+    pub fn encoded_size(&self) -> usize {
+        1 + cbor::encode(&Value::Map(self.parameters.clone())).len()
+    }
 }
 
 impl MakeCredentialRequest {
     /// The authenticatorMakeCredential parameters for the key, or why the key gets no request.
-    fn command_for(&self, info: &KeyInfo, has_pin: HasPin) -> Result<Command, SecurityKeyError> {
+    /// `exclude_list_override`, when `Some`, replaces `self.exclude_credential_ids` (used when batching a long list).
+    fn command_for_with_list(
+        &self,
+        info: &KeyInfo,
+        has_pin: HasPin,
+        exclude_list_override: Option<&[Vec<u8>]>,
+    ) -> Result<Command, SecurityKeyError> {
         // https://w3c.github.io/webauthn/#sctn-createCredential
         // If pkOptions.authenticatorSelection.residentKey is present and set to required: If the authenticator is not
         // capable of storing a client-side discoverable public key credential source, continue.
@@ -460,10 +666,12 @@ impl MakeCredentialRequest {
         } else if !may_skip && info.user_verification == Some(true) {
             method = UserVerificationMethod::BuiltIn;
         } else if self.user_verification == UserVerificationRequirement::Required || info.always_uv {
-            // If pkOptions.authenticatorSelection.userVerification is set to required and the authenticator is not
-            // capable of performing user verification, continue.
-            // FIXME: Offer to set a PIN on a key that can take one.
-            return Err(SecurityKeyError::NotSupported);
+            // If the key can take a PIN (`clientPin == Some(false)`), offer to set one instead of failing.
+            if info.client_pin == Some(false) {
+                method = UserVerificationMethod::SetPin;
+            } else {
+                return Err(SecurityKeyError::NotSupported);
+            }
         }
         let method = method_with_pin(method, info, has_pin)?;
 
@@ -497,9 +705,9 @@ impl MakeCredentialRequest {
             (Value::Integer(3), Value::Map(user)),
             (Value::Integer(4), Value::Array(public_key_credential_parameters)),
         ];
-        // FIXME: Send a long exclude list in parts, as a key takes only so many credentials in one message.
-        if !self.exclude_credential_ids.is_empty() {
-            parameters.push((Value::Integer(5), credential_descriptors(&self.exclude_credential_ids)));
+        let exclude_list = exclude_list_override.unwrap_or(&self.exclude_credential_ids);
+        if !exclude_list.is_empty() {
+            parameters.push((Value::Integer(5), credential_descriptors(exclude_list)));
         }
         let mut options = Vec::new();
         if require_resident_key {
@@ -515,16 +723,21 @@ impl MakeCredentialRequest {
             code: AUTHENTICATOR_MAKE_CREDENTIAL,
             parameters,
             is_resident_key: require_resident_key,
-            needs_pin_uv_auth_token: method == UserVerificationMethod::Pin,
+            needs_set_pin: method == UserVerificationMethod::SetPin,
+            needs_pin_uv_auth_token: matches!(method, UserVerificationMethod::Pin | UserVerificationMethod::SetPin),
         })
     }
 }
 
 impl GetAssertionRequest {
     /// The authenticatorGetAssertion parameters for the key, or why the key gets no request.
-    fn command_for(&self, info: &KeyInfo, has_pin: HasPin) -> Result<Command, SecurityKeyError> {
-        // FIXME: A key can say how many credentials one list may name (maxCredentialCountInList). Ask it in batches
-        //        of that size, here and for the exclude list.
+    /// `allow_list_override`, when `Some`, replaces `self.allow_credential_ids` (used when batching a long list).
+    fn command_for_with_list(
+        &self,
+        info: &KeyInfo,
+        has_pin: HasPin,
+        allow_list_override: Option<&[Vec<u8>]>,
+    ) -> Result<Command, SecurityKeyError> {
         // NB: Without an allow list, only a discoverable credential can answer.
         if self.allow_credential_ids.is_empty() && !info.has_resident_key {
             return Err(SecurityKeyError::NoCredentials);
@@ -536,18 +749,17 @@ impl GetAssertionRequest {
         let user_verification = self.user_verification == UserVerificationRequirement::Required
             || (self.user_verification == UserVerificationRequirement::Preferred && can_verify_user)
             || info.always_uv;
-        // If pkOptions.userVerification is set to required and the authenticator is not capable of performing user
-        // verification, continue.
-        if user_verification && !can_verify_user {
-            return Err(SecurityKeyError::NotSupported);
-        }
         let mut method = UserVerificationMethod::None;
         if user_verification {
-            method = if info.user_verification == Some(true) {
-                UserVerificationMethod::BuiltIn
+            if info.user_verification == Some(true) {
+                method = UserVerificationMethod::BuiltIn;
+            } else if info.client_pin == Some(true) {
+                method = UserVerificationMethod::Pin;
+            } else if info.client_pin == Some(false) {
+                method = UserVerificationMethod::SetPin;
             } else {
-                UserVerificationMethod::Pin
-            };
+                return Err(SecurityKeyError::NotSupported);
+            }
         }
         let method = method_with_pin(method, info, has_pin)?;
 
@@ -555,9 +767,9 @@ impl GetAssertionRequest {
             (Value::Integer(1), Value::from(self.rp_id.as_str())),
             (Value::Integer(2), Value::Bytes(self.client_data_hash.clone())),
         ];
-        // FIXME: Send a long allow list in parts, as a key takes only so many credentials in one message.
-        if !self.allow_credential_ids.is_empty() {
-            parameters.push((Value::Integer(3), credential_descriptors(&self.allow_credential_ids)));
+        let allow_list = allow_list_override.unwrap_or(&self.allow_credential_ids);
+        if !allow_list.is_empty() {
+            parameters.push((Value::Integer(3), credential_descriptors(allow_list)));
         }
         if method == UserVerificationMethod::BuiltIn {
             parameters.push((
@@ -569,7 +781,8 @@ impl GetAssertionRequest {
             code: AUTHENTICATOR_GET_ASSERTION,
             parameters,
             is_resident_key: false,
-            needs_pin_uv_auth_token: method == UserVerificationMethod::Pin,
+            needs_set_pin: method == UserVerificationMethod::SetPin,
+            needs_pin_uv_auth_token: matches!(method, UserVerificationMethod::Pin | UserVerificationMethod::SetPin),
         })
     }
 }
@@ -580,23 +793,44 @@ fn method_with_pin(
     has_pin: HasPin,
 ) -> Result<UserVerificationMethod, SecurityKeyError> {
     // NB: A key can need the user verification that the request did not ask for, or fail to verify the user by
-    //     itself. It says so in its answer, and the client then has its PIN to use.
+    //     itself. It says so in its answer, and the client then has its PIN (or a new PIN to set) to use.
     let method = if has_pin == HasPin::Yes && info.client_pin == Some(true) {
         UserVerificationMethod::Pin
+    } else if has_pin == HasPin::Yes && info.client_pin == Some(false) {
+        UserVerificationMethod::SetPin
     } else {
         method
     };
     if method == UserVerificationMethod::Pin && has_pin == HasPin::No {
         return Err(SecurityKeyError::PinRequired);
     }
+    if method == UserVerificationMethod::SetPin && has_pin == HasPin::No {
+        return Err(SecurityKeyError::PinNotSet);
+    }
     Ok(method)
 }
 
 impl Request {
     pub fn command_for(&self, info: &KeyInfo, has_pin: HasPin) -> Result<Command, SecurityKeyError> {
+        self.command_for_with_list(info, has_pin, None)
+    }
+
+    pub fn command_for_with_list(
+        &self,
+        info: &KeyInfo,
+        has_pin: HasPin,
+        credential_list_override: Option<&[Vec<u8>]>,
+    ) -> Result<Command, SecurityKeyError> {
         match self {
-            Self::MakeCredential(request) => request.command_for(info, has_pin),
-            Self::GetAssertion(request) => request.command_for(info, has_pin),
+            Self::MakeCredential(request) => request.command_for_with_list(info, has_pin, credential_list_override),
+            Self::GetAssertion(request) => request.command_for_with_list(info, has_pin, credential_list_override),
+        }
+    }
+
+    pub fn credential_list(&self) -> &[Vec<u8>] {
+        match self {
+            Self::MakeCredential(request) => &request.exclude_credential_ids,
+            Self::GetAssertion(request) => &request.allow_credential_ids,
         }
     }
 
@@ -755,16 +989,30 @@ pub fn parse_attestation(
     }
 
     // https://w3c.github.io/webauthn/#sctn-generating-an-attestation-object
-    // FIXME: Pass the attestation statement of the key on when the Relying Party asks for attestation and the user
-    //        agrees. This is the "none" attestation conveyance.
-    // NB: For the "none" attestation conveyance, the client takes away what can identify the key: The aaguid in the
-    //     attested credential data becomes 16 zero bytes, the fmt becomes "none" and the attStmt an empty map.
-    authenticator_data[ATTESTED_CREDENTIAL_DATA_OFFSET..ATTESTED_CREDENTIAL_DATA_OFFSET + 16].fill(0);
-    let attestation_object = cbor::encode(&Value::Map(vec![
-        (Value::from("fmt"), Value::from("none")),
-        (Value::from("attStmt"), Value::Map(Vec::new())),
-        (Value::from("authData"), Value::Bytes(authenticator_data.clone())),
-    ]));
+    let convey_attestation =
+        request.attestation != AttestationConveyancePreference::None && request.user_consented_to_attestation;
+    let attestation_object = if convey_attestation {
+        // Preserve the key's AAGUID, attestation statement format (1), and attestation statement (3).
+        let format = response.get(1)?.as_text()?;
+        let statement = response.get(3)?;
+        if !matches!(statement, Value::Map(_)) {
+            return None;
+        }
+        cbor::encode(&Value::Map(vec![
+            (Value::from("fmt"), Value::from(format)),
+            (Value::from("attStmt"), statement.clone()),
+            (Value::from("authData"), Value::Bytes(authenticator_data.clone())),
+        ]))
+    } else {
+        // NB: For the "none" attestation conveyance, the client takes away what can identify the key: The aaguid in
+        //     the attested credential data becomes 16 zero bytes, the fmt becomes "none" and the attStmt an empty map.
+        authenticator_data[ATTESTED_CREDENTIAL_DATA_OFFSET..ATTESTED_CREDENTIAL_DATA_OFFSET + 16].fill(0);
+        cbor::encode(&Value::Map(vec![
+            (Value::from("fmt"), Value::from("none")),
+            (Value::from("attStmt"), Value::Map(Vec::new())),
+            (Value::from("authData"), Value::Bytes(authenticator_data.clone())),
+        ]))
+    };
     Some(Attestation {
         credential_id,
         authenticator_data,
@@ -777,21 +1025,26 @@ pub fn parse_attestation(
 
 /// What the response of a key to authenticatorGetAssertion or authenticatorGetNextAssertion holds, or nothing when
 /// the response is not one that the client can use.
-pub fn parse_assertion(response: &Value, request: &GetAssertionRequest) -> Option<Assertion> {
+pub fn parse_assertion(
+    response: &Value,
+    request: &GetAssertionRequest,
+    sent_allow_credential_ids: Option<&[Vec<u8>]>,
+) -> Option<Assertion> {
     // NB: The response has credential (1), authData (2), signature (3), user (4) and numberOfCredentials (5).
     // NB: A credential that is there says which one it is.
     let credential_id = match response.get(1) {
         Some(credential) => Some(credential.get_text("id")?.as_bytes()?),
         None => None,
     };
-    let credential_id = match (credential_id, request.allow_credential_ids.as_slice()) {
+    let effective_allow_list = sent_allow_credential_ids.unwrap_or(request.allow_credential_ids.as_slice());
+    let credential_id = match (credential_id, effective_allow_list) {
         // NB: A key answers with a credential of the list when there is one. Another credential is not what the
         //     Relying Party asked for.
         (Some(credential_id), allowed) if allowed.is_empty() || allowed.iter().any(|id| id == credential_id) => {
             credential_id.to_vec()
         }
         (Some(_), _) => return None,
-        // NB: A key can leave the credential out when the allow list has only the one.
+        // NB: A key can leave the credential out when the allow list sent to it has only the one.
         (None, [only_credential_id]) => only_credential_id.clone(),
         (None, _) => return None,
     };

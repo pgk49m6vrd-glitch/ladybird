@@ -8,10 +8,11 @@
 //! all of them, and the key that the user touches answers it.
 
 use super::ctap::{
-    self, Assertion, Attestation, HasPin, KeyInfo, Request, Response, SecurityKeyError, parse_assertion,
+    self, Assertion, Attestation, HasPin, KeyInfo, ProbeOutcome, Request, Response, SecurityKeyError, parse_assertion,
     parse_attestation, status,
 };
 use super::ctaphid::{self, Channel, POLL_INTERVAL_IN_MILLISECONDS};
+use super::u2f;
 use super::{HidDevice, Host, Secret};
 use crate::cbor::Value;
 use std::collections::{HashMap, HashSet};
@@ -34,7 +35,7 @@ pub enum Outcome {
     Assertions(Vec<Assertion>),
     Failed {
         error: SecurityKeyError,
-        /// The key that the user chose, when it needs its PIN or did not take the PIN.
+        /// The key that the user chose, when it needs its PIN, needs a new PIN set, or did not take the PIN.
         device_that_wants_pin: Option<u64>,
     },
     Cancelled,
@@ -42,7 +43,10 @@ pub enum Outcome {
 
 impl Outcome {
     fn failure(error: SecurityKeyError, device_id: u64) -> Self {
-        let is_about_pin = matches!(error, SecurityKeyError::PinRequired | SecurityKeyError::PinInvalid);
+        let is_about_pin = matches!(
+            error,
+            SecurityKeyError::PinRequired | SecurityKeyError::PinNotSet | SecurityKeyError::PinInvalid
+        );
         Self::Failed {
             error,
             device_that_wants_pin: is_about_pin.then_some(device_id),
@@ -50,7 +54,7 @@ impl Outcome {
     }
 }
 
-/// What a key that got a command answers when the user touches it.
+/// What a CTAP2 key that got a command answers when the user touches it.
 #[derive(Clone, Copy)]
 enum Waiting {
     /// The request itself.
@@ -63,18 +67,42 @@ enum Waiting {
     ForNextAssertion { remaining: i64, deadline: u64 },
 }
 
+type CredentialBatch = Vec<Vec<u8>>;
+
+#[derive(Default)]
+struct ResolvedCredentialBatches {
+    selected: Option<CredentialBatch>,
+    fallback: Vec<CredentialBatch>,
+}
+
+enum KeyProtocol {
+    Ctap2 {
+        info: KeyInfo,
+        waiting: Waiting,
+        /// Whether the key said that it needs a user verification for the request, though the request and what the key
+        /// says about itself do not call for one.
+        needs_user_verification: bool,
+        /// When a credential list was filtered or batched, the specific list sent to the key.
+        sent_credential_batch: Option<CredentialBatch>,
+        /// Remaining batches to try sequentially if the key does not support silent `up: false` probing.
+        fallback_batches: Vec<CredentialBatch>,
+    },
+    U2f {
+        operation: u2f::Operation,
+        /// Next timestamp at which to send a U2F poll APDU, or `None` while awaiting the reply to the last send.
+        next_poll_at: Option<u64>,
+    },
+}
+
 struct Key {
     channel: Channel,
-    info: KeyInfo,
-    waiting: Waiting,
-    /// Whether the key said that it needs a user verification for the request, though the request and what the key
-    /// says about itself do not call for one.
-    needs_user_verification: bool,
+    protocol: KeyProtocol,
 }
 
 /// What became of a device that the session opened.
 enum Opened {
-    Key(Channel, KeyInfo),
+    Ctap2(Channel, KeyInfo),
+    U2f(Channel),
     /// The device has no part in the session.
     NotAKey,
     /// The device did not answer. It can be one that the user connected a moment ago.
@@ -172,11 +200,46 @@ impl<'a> Session<'a> {
             }
 
             let mut index = 0;
+            let mut polled_any_channel = false;
             while index < self.keys.len() {
+                // For a U2F key waiting between touch polls, re-send once its interval has elapsed.
+                let now = self.host.now_in_milliseconds();
+                let u2f_send_failed = {
+                    let key = &mut self.keys[index];
+                    if let KeyProtocol::U2f {
+                        operation,
+                        next_poll_at,
+                    } = &mut key.protocol
+                        && let Some(due_at) = *next_poll_at
+                    {
+                        if now < due_at {
+                            index += 1;
+                            continue;
+                        }
+                        if operation.send(&mut key.channel).is_err() {
+                            true
+                        } else {
+                            *next_poll_at = None;
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if u2f_send_failed {
+                    let key = self.keys.remove(index);
+                    self.known_device_ids.remove(&key.channel.device_id());
+                    continue;
+                }
+
+                polled_any_channel = true;
                 let message = match self.keys[index].channel.poll(POLL_INTERVAL_IN_MILLISECONDS) {
                     Ok(Some(message)) => message,
                     Ok(None) => {
-                        if let Waiting::ForNextAssertion { deadline, .. } = self.keys[index].waiting
+                        if let KeyProtocol::Ctap2 {
+                            waiting: Waiting::ForNextAssertion { deadline, .. },
+                            ..
+                        } = self.keys[index].protocol
                             && self.host.now_in_milliseconds() >= deadline
                         {
                             let device_id = self.keys[index].channel.device_id();
@@ -197,13 +260,20 @@ impl<'a> Session<'a> {
                 if self.host.is_cancelled() {
                     break;
                 }
-                let outcome = match ctap::parse_response(&message) {
-                    Some(response) => self.handle_response(index, &response),
-                    None => self.remove_key(index, SecurityKeyError::Failed),
+                let outcome = match self.keys[index].protocol {
+                    KeyProtocol::Ctap2 { .. } => match ctap::parse_response(&message) {
+                        Some(response) => self.handle_ctap2_response(index, &response),
+                        None => self.remove_key(index, SecurityKeyError::Failed),
+                    },
+                    KeyProtocol::U2f { .. } => self.handle_u2f_message(index, &message),
                 };
                 if let Some(outcome) = outcome {
                     return outcome;
                 }
+            }
+
+            if !polled_any_channel {
+                self.host.sleep(POLL_INTERVAL_IN_MILLISECONDS);
             }
         }
 
@@ -226,7 +296,9 @@ impl<'a> Session<'a> {
 
     fn cancel_all_keys(&mut self) {
         for key in &mut self.keys {
-            key.channel.cancel();
+            if matches!(key.protocol, KeyProtocol::Ctap2 { .. }) {
+                key.channel.cancel();
+            }
         }
     }
 
@@ -253,8 +325,44 @@ impl<'a> Session<'a> {
             }
             let device_id = device.id();
             self.known_device_ids.insert(device_id);
-            let (channel, info) = match self.open(device) {
-                Opened::Key(channel, info) => (channel, info),
+            let mut key = match self.open(device) {
+                Opened::Ctap2(channel, info) => Key {
+                    channel,
+                    protocol: KeyProtocol::Ctap2 {
+                        info,
+                        waiting: Waiting::ToBeChosen,
+                        needs_user_verification: false,
+                        sent_credential_batch: None,
+                        fallback_batches: Vec::new(),
+                    },
+                },
+                Opened::U2f(mut channel) => match u2f::Operation::prepare(&mut channel, self.host, self.request) {
+                    Ok(operation) => {
+                        if self.host.is_cancelled() {
+                            return None;
+                        }
+                        if operation.send(&mut channel).is_err() {
+                            if let Some(outcome) = self.refuse(SecurityKeyError::Failed, device_id) {
+                                return Some(outcome);
+                            }
+                            continue;
+                        }
+                        self.keys.push(Key {
+                            channel,
+                            protocol: KeyProtocol::U2f {
+                                operation,
+                                next_poll_at: None,
+                            },
+                        });
+                        continue;
+                    }
+                    Err(error) => {
+                        if let Some(outcome) = self.refuse(error, device_id) {
+                            return Some(outcome);
+                        }
+                        continue;
+                    }
+                },
                 Opened::NotAKey => continue,
                 Opened::NoAnswer => {
                     let attempts = self.attempts_to_open.entry(device_id).or_default();
@@ -264,12 +372,6 @@ impl<'a> Session<'a> {
                     }
                     continue;
                 }
-            };
-            let mut key = Key {
-                channel,
-                info,
-                waiting: Waiting::ToBeChosen,
-                needs_user_verification: false,
             };
             match self.offer_request(&mut key) {
                 Ok(true) => self.keys.push(key),
@@ -288,34 +390,168 @@ impl<'a> Session<'a> {
         let Ok(mut channel) = Channel::open(device, self.host) else {
             return Opened::NoAnswer;
         };
-        if !channel.supports_cbor() {
+        if channel.supports_cbor() {
+            let Ok(info) = ctap::get_info(&mut channel, self.host) else {
+                return Opened::NoAnswer;
+            };
+            if info.is_ctap2 {
+                return Opened::Ctap2(channel, info);
+            }
+            if info.is_u2f && channel.supports_msg() {
+                return Opened::U2f(channel);
+            }
             return Opened::NotAKey;
         }
-        let Ok(info) = ctap::get_info(&mut channel, self.host) else {
-            return Opened::NoAnswer;
-        };
-        // FIXME: Use a key that only has the U2F protocol.
-        if !info.is_ctap2 {
-            return Opened::NotAKey;
+        if channel.supports_msg() {
+            return Opened::U2f(channel);
         }
-        Opened::Key(channel, info)
+        Opened::NotAKey
     }
 
-    /// Sends the request to the key, and says whether the key now waits for the user. A key that gets no request
+    /// Resolves a potentially oversized excludeList or allowList into a single batch that fits the key's
+    /// `maxCredentialCountInList`, `maxCredentialIdLength`, and `maxMsgSize` limits, probing silently with
+    /// `up: false` when multiple batches are needed.
+    fn resolve_credential_batch(
+        &mut self,
+        channel: &mut Channel,
+        info: &KeyInfo,
+        base_command_size: usize,
+        pin_uv_auth: Option<(&[u8], super::pin_protocol::Version)>,
+    ) -> Result<ResolvedCredentialBatches, SecurityKeyError> {
+        let full_list = self.request.credential_list();
+        if full_list.is_empty() {
+            return Ok(ResolvedCredentialBatches::default());
+        }
+
+        let mut batches = ctap::batch_credential_ids(full_list, info, base_command_size);
+        if batches.is_empty() {
+            // Every credential ID exceeded maxCredentialIdLength for this authenticator.
+            return match self.request {
+                Request::MakeCredential(_) => Ok(ResolvedCredentialBatches {
+                    selected: Some(Vec::new()),
+                    fallback: Vec::new(),
+                }),
+                Request::GetAssertion(_) => Err(SecurityKeyError::NoCredentials),
+            };
+        }
+
+        if batches.len() == 1 {
+            let batch = batches.remove(0);
+            let selected = (batch.len() != full_list.len()).then_some(batch);
+            return Ok(ResolvedCredentialBatches {
+                selected,
+                fallback: Vec::new(),
+            });
+        }
+
+        match self.request {
+            Request::MakeCredential(make) => {
+                // Silently probe all batches except the final one; the final batch is checked directly by MakeCredential.
+                let last_index = batches.len() - 1;
+                for batch in &batches[..last_index] {
+                    if self.host.is_cancelled() {
+                        return Err(SecurityKeyError::Failed);
+                    }
+                    match ctap::probe_credentials_without_user_presence(
+                        channel,
+                        self.host,
+                        &make.rp_id,
+                        &make.client_data_hash,
+                        batch,
+                        pin_uv_auth,
+                    )
+                    .map_err(|_| SecurityKeyError::Failed)?
+                    {
+                        ProbeOutcome::HasCredential => {
+                            return Ok(ResolvedCredentialBatches {
+                                selected: Some(batch.clone()),
+                                fallback: Vec::new(),
+                            });
+                        }
+                        ProbeOutcome::NoCredentials => continue,
+                        ProbeOutcome::Unsupported => {
+                            return Ok(ResolvedCredentialBatches {
+                                selected: Some(batches.remove(0)),
+                                fallback: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                Ok(ResolvedCredentialBatches {
+                    selected: Some(batches.pop().unwrap()),
+                    fallback: Vec::new(),
+                })
+            }
+            Request::GetAssertion(get) => {
+                for (index, batch) in batches.iter().enumerate() {
+                    if self.host.is_cancelled() {
+                        return Err(SecurityKeyError::Failed);
+                    }
+                    match ctap::probe_credentials_without_user_presence(
+                        channel,
+                        self.host,
+                        &get.rp_id,
+                        &get.client_data_hash,
+                        batch,
+                        pin_uv_auth,
+                    )
+                    .map_err(|_| SecurityKeyError::Failed)?
+                    {
+                        ProbeOutcome::HasCredential => {
+                            return Ok(ResolvedCredentialBatches {
+                                selected: Some(batch.clone()),
+                                fallback: Vec::new(),
+                            });
+                        }
+                        ProbeOutcome::NoCredentials => continue,
+                        ProbeOutcome::Unsupported => {
+                            let first = batches.remove(index);
+                            let remaining = batches.split_off(index);
+                            return Ok(ResolvedCredentialBatches {
+                                selected: Some(first),
+                                fallback: remaining,
+                            });
+                        }
+                    }
+                }
+                Err(SecurityKeyError::NoCredentials)
+            }
+        }
+    }
+
+    /// Sends the request to a CTAP2 key, and says whether the key now waits for the user. A key that gets no request
     /// either has an error to tell the user, or is left out without one.
     fn offer_request(&mut self, key: &mut Key) -> Result<bool, SecurityKeyError> {
         // NB: Opening the key took time, and a ceremony that ended in that time asks no key for a touch.
         if self.host.is_cancelled() {
             return Ok(false);
         }
+        let KeyProtocol::Ctap2 {
+            info,
+            waiting,
+            needs_user_verification,
+            sent_credential_batch,
+            fallback_batches,
+        } = &mut key.protocol
+        else {
+            return Ok(true);
+        };
         let pin = self.usable_pin();
         let pin_for_key = pin.filter(|pin| pin.device_id == key.channel.device_id());
         let has_pin = if pin_for_key.is_some() { HasPin::Yes } else { HasPin::No };
 
-        let command = self.request.command_for(&key.info, has_pin);
-        let needs_pin = matches!(command, Err(SecurityKeyError::PinRequired))
-            || (key.needs_user_verification && pin_for_key.is_none());
-        if needs_pin {
+        let empty_probe_command = self.request.command_for_with_list(info, has_pin, Some(&[]));
+        let pin_error = match &empty_probe_command {
+            Err(SecurityKeyError::PinRequired) => Some(SecurityKeyError::PinRequired),
+            Err(SecurityKeyError::PinNotSet) => Some(SecurityKeyError::PinNotSet),
+            _ if *needs_user_verification && pin_for_key.is_none() => Some(if info.client_pin == Some(false) {
+                SecurityKeyError::PinNotSet
+            } else {
+                SecurityKeyError::PinRequired
+            }),
+            _ => None,
+        };
+        if let Some(pin_error) = pin_error {
             // NB: The user gave the PIN of another key, so this key has no part in the session.
             if pin.is_some() {
                 self.device_ids_left_out_for_the_pin.insert(key.channel.device_id());
@@ -324,35 +560,124 @@ impl<'a> Session<'a> {
             // NB: With one key, that is the key that the user means. A device that asks for the PIN in its answer,
             //     when nothing that it said about itself called for one, gets the PIN only after a touch, like any
             //     key that the user did not choose yet.
-            if self.is_only_device && !key.needs_user_verification {
-                return Err(SecurityKeyError::PinRequired);
+            if self.is_only_device && !*needs_user_verification {
+                return Err(pin_error);
             }
-            // NB: With more keys, the user chooses one with a touch before the client asks for a PIN, so that the PIN
-            //     goes to that key. The pinUvAuthProtocol is one that the key has, also with a pinUvAuthParam of zero
-            //     length.
-            let mut command = self.request.command_for(&key.info, HasPin::Yes)?;
-            command.add_pin_uv_auth(&[], key.info.pin_uv_auth_protocol());
+            // NB: With more keys, the user chooses one with a touch before the client asks for a PIN (or offers to
+            //     set one), so that the PIN goes to that key. The pinUvAuthProtocol is one that the key has, also
+            //     with a pinUvAuthParam of zero length.
+            let base_size = self
+                .request
+                .command_for_with_list(info, HasPin::Yes, Some(&[]))?
+                .encoded_size();
+            let ResolvedCredentialBatches {
+                selected: batch,
+                fallback: remaining,
+            } = self.resolve_credential_batch(&mut key.channel, info, base_size, None)?;
+            if self.host.is_cancelled() {
+                return Ok(false);
+            }
+            let mut command = self.request.command_for_with_list(info, HasPin::Yes, batch.as_deref())?;
+            command.add_pin_uv_auth(&[], info.pin_uv_auth_protocol());
             command.send(&mut key.channel).map_err(|_| SecurityKeyError::Failed)?;
-            key.waiting = Waiting::ToBeChosen;
+            *sent_credential_batch = batch;
+            *fallback_batches = remaining;
+            *waiting = Waiting::ToBeChosen;
             return Ok(true);
         }
 
-        let mut command = command?;
-        let is_resident_key = command.is_resident_key;
-        if command.needs_pin_uv_auth_token {
+        let base_command = empty_probe_command?;
+        let base_size = base_command.encoded_size();
+        let is_resident_key = base_command.is_resident_key;
+        let needs_set_pin = base_command.needs_set_pin;
+        let needs_pin_uv_auth_token = base_command.needs_pin_uv_auth_token;
+
+        let mut pin_uv_auth = None;
+        if needs_set_pin {
+            let pin = pin_for_key.ok_or(SecurityKeyError::Failed)?;
+            ctap::set_pin(&mut key.channel, self.host, info, &pin.bytes)?;
+            info.client_pin = Some(true);
+            if self.host.is_cancelled() {
+                return Ok(false);
+            }
+        }
+        if needs_pin_uv_auth_token {
             let pin = pin_for_key.ok_or(SecurityKeyError::Failed)?;
             // NB: The key gets a new token for every request, as it can drop a token that it has used.
-            let token = ctap::get_pin_uv_auth_token(&mut key.channel, self.host, &key.info, &pin.bytes, self.request)?;
+            let token = ctap::get_pin_uv_auth_token(&mut key.channel, self.host, info, &pin.bytes, self.request)?;
             // NB: The exchange takes time, and a ceremony that ended in that time asks no key for a touch.
             if self.host.is_cancelled() {
                 return Ok(false);
             }
-            let pin_uv_auth_param = ctap::pin_uv_auth_param(&token, self.request)?;
-            command.add_pin_uv_auth(&pin_uv_auth_param, token.version);
+            let param = ctap::pin_uv_auth_param(&token, self.request)?;
+            pin_uv_auth = Some((param, token.version));
+        }
+
+        let pin_uv_auth_ref = pin_uv_auth.as_ref().map(|(param, version)| (param.as_slice(), *version));
+        let ResolvedCredentialBatches {
+            selected: batch,
+            fallback: remaining,
+        } = self.resolve_credential_batch(&mut key.channel, info, base_size, pin_uv_auth_ref)?;
+        if self.host.is_cancelled() {
+            return Ok(false);
+        }
+
+        let mut command = self.request.command_for_with_list(info, has_pin, batch.as_deref())?;
+        if let Some((param, version)) = pin_uv_auth {
+            command.add_pin_uv_auth(&param, version);
         }
         command.send(&mut key.channel).map_err(|_| SecurityKeyError::Failed)?;
-        key.waiting = Waiting::ForRequest { is_resident_key };
+        *sent_credential_batch = batch;
+        *fallback_batches = remaining;
+        *waiting = Waiting::ForRequest { is_resident_key };
         Ok(true)
+    }
+
+    /// Sends the next fallback allowList batch when a key does not support silent `up: false` probing.
+    fn try_next_fallback_batch(&mut self, index: usize) -> Option<Outcome> {
+        let device_id = self.keys[index].channel.device_id();
+        let pin_for_key = self.usable_pin().filter(|pin| pin.device_id == device_id);
+        let has_pin = if pin_for_key.is_some() { HasPin::Yes } else { HasPin::No };
+
+        let result: Result<bool, SecurityKeyError> = (|| {
+            let key = &mut self.keys[index];
+            let KeyProtocol::Ctap2 {
+                info,
+                waiting,
+                sent_credential_batch,
+                fallback_batches,
+                ..
+            } = &mut key.protocol
+            else {
+                return Ok(false);
+            };
+            if fallback_batches.is_empty() {
+                return Ok(false);
+            }
+            let next_batch = fallback_batches.remove(0);
+
+            let mut command = self
+                .request
+                .command_for_with_list(info, has_pin, Some(next_batch.as_slice()))?;
+            let is_resident_key = command.is_resident_key;
+            if command.needs_pin_uv_auth_token {
+                let pin = pin_for_key.ok_or(SecurityKeyError::Failed)?;
+                let token = ctap::get_pin_uv_auth_token(&mut key.channel, self.host, info, &pin.bytes, self.request)?;
+                if self.host.is_cancelled() {
+                    return Ok(false);
+                }
+                let param = ctap::pin_uv_auth_param(&token, self.request)?;
+                command.add_pin_uv_auth(&param, token.version);
+            }
+            command.send(&mut key.channel).map_err(|_| SecurityKeyError::Failed)?;
+            *sent_credential_batch = Some(next_batch);
+            *waiting = Waiting::ForRequest { is_resident_key };
+            Ok(true)
+        })();
+        match result {
+            Ok(_) => None,
+            Err(error) => self.remove_key(index, error),
+        }
     }
 
     /// Ends the part of a key whose answer is not one that the client can use. That ends the session when the key is
@@ -413,16 +738,83 @@ impl<'a> Session<'a> {
         device_id
     }
 
-    /// The outcome of the session, when the response of the key decides it.
-    fn handle_response(&mut self, index: usize, response: &Response) -> Option<Outcome> {
-        if matches!(self.keys[index].waiting, Waiting::ToBeChosen) {
+    fn handle_u2f_message(&mut self, index: usize, message: &ctaphid::Message) -> Option<Outcome> {
+        let Some((data, sw)) = u2f::parse_apdu_response(message) else {
+            return self.remove_key(index, SecurityKeyError::Failed);
+        };
+        if sw == u2f::SW_CONDITIONS_NOT_SATISFIED {
+            let now = self.host.now_in_milliseconds();
+            if let KeyProtocol::U2f { next_poll_at, .. } = &mut self.keys[index].protocol {
+                *next_poll_at = Some(now + u2f::POLL_INTERVAL_IN_MILLISECONDS);
+            }
+            return None;
+        }
+        if sw != u2f::SW_NO_ERROR {
+            return self.remove_key(index, SecurityKeyError::Failed);
+        }
+
+        let KeyProtocol::U2f { operation, .. } = &self.keys[index].protocol else {
+            return None;
+        };
+        match operation {
+            u2f::Operation::ExcludedCredential { .. } => {
+                let device_id = self.choose_key(index);
+                Some(Outcome::failure(SecurityKeyError::CredentialExcluded, device_id))
+            }
+            u2f::Operation::Register { .. } => {
+                let Request::MakeCredential(make) = self.request else {
+                    return self.remove_key_with_unusable_answer(index);
+                };
+                let Some(attestation) = u2f::parse_register_response(data, make) else {
+                    return self.remove_key_with_unusable_answer(index);
+                };
+                self.choose_key(index);
+                Some(Outcome::Attestation(attestation))
+            }
+            u2f::Operation::Authenticate { credential_id, .. } => {
+                let Request::GetAssertion(get) = self.request else {
+                    return self.remove_key_with_unusable_answer(index);
+                };
+                let Some(assertion) = u2f::parse_authenticate_response(data, &get.rp_id, credential_id.clone()) else {
+                    return self.remove_key_with_unusable_answer(index);
+                };
+                self.choose_key(index);
+                Some(Outcome::Assertions(vec![assertion]))
+            }
+        }
+    }
+
+    /// The outcome of the session, when the response of a CTAP2 key decides it.
+    fn handle_ctap2_response(&mut self, index: usize, response: &Response) -> Option<Outcome> {
+        let KeyProtocol::Ctap2 {
+            info,
+            waiting,
+            needs_user_verification,
+            sent_credential_batch,
+            fallback_batches,
+        } = &self.keys[index].protocol
+        else {
+            return None;
+        };
+        let waiting = *waiting;
+        let client_pin = info.client_pin;
+        let already_needs_uv = *needs_user_verification;
+        let has_fallback_batches = !fallback_batches.is_empty();
+        let sent_batch_clone = sent_credential_batch.clone();
+
+        if matches!(waiting, Waiting::ToBeChosen) {
             let error = match response.status {
                 // NB: The user chose this key with a touch, and the client now asks for its PIN.
                 status::OK | status::PIN_INVALID | status::PIN_AUTH_INVALID => SecurityKeyError::PinRequired,
                 status::PIN_BLOCKED | status::PIN_AUTH_BLOCKED => SecurityKeyError::PinBlocked,
-                // NB: The user chose a key that has no PIN to ask for.
-                // FIXME: Offer to set a PIN on a key that can take one.
-                status::PIN_NOT_SET => SecurityKeyError::NotSupported,
+                // NB: The user chose a key that has no PIN yet; offer to set one if the key supports clientPin.
+                status::PIN_NOT_SET => {
+                    if client_pin == Some(false) {
+                        SecurityKeyError::PinNotSet
+                    } else {
+                        SecurityKeyError::NotSupported
+                    }
+                }
                 // NB: A key can look at the request before it looks at the PIN.
                 status::CREDENTIAL_EXCLUDED => SecurityKeyError::CredentialExcluded,
                 status::NO_CREDENTIALS => return self.remove_key(index, SecurityKeyError::NoCredentials),
@@ -434,7 +826,7 @@ impl<'a> Session<'a> {
         }
 
         // NB: The key gives its next assertion without the user, so there is nothing to ask it again for.
-        if matches!(self.keys[index].waiting, Waiting::ForNextAssertion { .. }) && response.status != status::OK {
+        if matches!(waiting, Waiting::ForNextAssertion { .. }) && response.status != status::OK {
             return self.remove_key_with_unusable_answer(index);
         }
 
@@ -446,24 +838,44 @@ impl<'a> Session<'a> {
             }
             status::PUAT_REQUIRED | status::UV_INVALID | status::UV_BLOCKED => {
                 // NB: The key needs a user verification that the request did not ask for, or did not verify the user
-                //     by itself, such as with a fingerprint. Its PIN can do both. Any device can answer so at once, so
-                //     the answer does not make it the key that the user chose: The user chooses it with a touch
-                //     before the client asks for its PIN.
-                let key = &mut self.keys[index];
-                if key.needs_user_verification || key.info.client_pin != Some(true) {
+                //     by itself, such as with a fingerprint. Its PIN (or setting a PIN) can do both. Any device can
+                //     answer so at once, so the answer does not make it the key that the user chose: The user chooses
+                //     it with a touch before the client asks for (or sets) its PIN.
+                if already_needs_uv || client_pin.is_none() {
                     return self.remove_key(index, SecurityKeyError::NotSupported);
                 }
-                key.needs_user_verification = true;
+                if let KeyProtocol::Ctap2 {
+                    needs_user_verification,
+                    ..
+                } = &mut self.keys[index].protocol
+                {
+                    *needs_user_verification = true;
+                }
                 return self.offer_request_again(index);
+            }
+            status::PIN_NOT_SET => {
+                // NB: The key needs a user verification, and has no PIN yet. If it can take a PIN, let the user
+                //     choose it with a touch before offering to set one.
+                if !already_needs_uv && client_pin == Some(false) {
+                    if let KeyProtocol::Ctap2 {
+                        needs_user_verification,
+                        ..
+                    } = &mut self.keys[index].protocol
+                    {
+                        *needs_user_verification = true;
+                    }
+                    return self.offer_request_again(index);
+                }
+                return self.remove_key(index, SecurityKeyError::NotSupported);
             }
             // NB: The key stops waiting for a touch after a while, and the session waits on.
             status::USER_ACTION_TIMEOUT => return self.offer_request_again(index),
+            status::NO_CREDENTIALS if has_fallback_batches => {
+                return self.try_next_fallback_batch(index);
+            }
             other => {
                 let error = match other {
                     status::NO_CREDENTIALS => SecurityKeyError::NoCredentials,
-                    // NB: The key needs a user verification, and has no PIN to do it with.
-                    // FIXME: Offer to set a PIN on a key that can take one.
-                    status::PIN_NOT_SET => SecurityKeyError::NotSupported,
                     status::PIN_INVALID => SecurityKeyError::PinInvalid,
                     status::PIN_BLOCKED | status::PIN_AUTH_BLOCKED => SecurityKeyError::PinBlocked,
                     _ => SecurityKeyError::Failed,
@@ -474,7 +886,6 @@ impl<'a> Session<'a> {
 
         // NB: Only an answer that the client can use chooses the key. After an answer that it cannot use, the other
         //     keys still wait for the user.
-        let waiting = self.keys[index].waiting;
         match self.request {
             Request::MakeCredential(request) => {
                 let is_resident_key = matches!(waiting, Waiting::ForRequest { is_resident_key: true });
@@ -485,7 +896,7 @@ impl<'a> Session<'a> {
                 Some(Outcome::Attestation(attestation))
             }
             Request::GetAssertion(request) => {
-                let Some(assertion) = parse_assertion(&response.value, request) else {
+                let Some(assertion) = parse_assertion(&response.value, request, sent_batch_clone.as_deref()) else {
                     return self.remove_key_with_unusable_answer(index);
                 };
                 // NB: Every assertion of a key is for another of its credentials.
@@ -514,7 +925,9 @@ impl<'a> Session<'a> {
                     return Some(Outcome::failure(SecurityKeyError::Failed, device_id));
                 }
                 let deadline = self.host.now_in_milliseconds() + ctaphid::DEVICE_ANSWER_TIMEOUT_IN_MILLISECONDS;
-                key.waiting = Waiting::ForNextAssertion { remaining, deadline };
+                if let KeyProtocol::Ctap2 { waiting, .. } = &mut key.protocol {
+                    *waiting = Waiting::ForNextAssertion { remaining, deadline };
+                }
                 None
             }
         }

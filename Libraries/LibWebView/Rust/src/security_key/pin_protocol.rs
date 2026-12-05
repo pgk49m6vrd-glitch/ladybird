@@ -43,6 +43,7 @@ pub struct SharedSecret {
     public_x: Vec<u8>,
     public_y: Vec<u8>,
     aes_key: Secret,
+    hmac_key: Secret,
 }
 
 impl SharedSecret {
@@ -65,19 +66,29 @@ impl SharedSecret {
         let shared_point_x =
             ec_compute_coordinate(&key_pair.private_key, &authenticator_key).map_err(|_| ProtocolError)?;
 
-        let aes_key = match version {
-            // PIN/UV auth protocol one: The shared secret is the SHA-256 of the x-coordinate.
-            Version::One => sha_digest(ShaHashKind::Sha256, &shared_point_x).map_err(|_| ProtocolError)?,
-            // PIN/UV auth protocol two: HKDF-SHA-256 with a salt of 32 zero bytes gives a key for each use.
-            Version::Two => hkdf_derive_key(ShaHashKind::Sha256, &[0; 32], &shared_point_x, b"CTAP2 AES key", 32)
-                .map_err(|_| ProtocolError)?
-                .into_vec(),
+        let (aes_key, hmac_key) = match version {
+            // PIN/UV auth protocol one: The shared secret is the SHA-256 of the x-coordinate, used for both AES and HMAC.
+            Version::One => {
+                let key = sha_digest(ShaHashKind::Sha256, &shared_point_x).map_err(|_| ProtocolError)?;
+                (key.clone(), key)
+            }
+            // PIN/UV auth protocol two: HKDF-SHA-256 with a salt of 32 zero bytes gives a separate key for each use.
+            Version::Two => {
+                let aes_key = hkdf_derive_key(ShaHashKind::Sha256, &[0; 32], &shared_point_x, b"CTAP2 AES key", 32)
+                    .map_err(|_| ProtocolError)?
+                    .into_vec();
+                let hmac_key = hkdf_derive_key(ShaHashKind::Sha256, &[0; 32], &shared_point_x, b"CTAP2 HMAC key", 32)
+                    .map_err(|_| ProtocolError)?
+                    .into_vec();
+                (aes_key, hmac_key)
+            }
         };
         Ok(Self {
             version,
             public_x,
             public_y,
             aes_key: Secret::new(aes_key),
+            hmac_key: Secret::new(hmac_key),
         })
     }
 
@@ -122,6 +133,11 @@ impl SharedSecret {
         aes_cbc_cipher_without_padding(false, &self.aes_key, ciphertext, initialization_vector)
             .map(Secret::new)
             .map_err(|_| ProtocolError)
+    }
+
+    /// Computes `authenticate(sharedSecret, message)` for commands such as `setPIN`.
+    pub fn authenticate(&self, message: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+        authenticate(self.version, &self.hmac_key, message)
     }
 }
 

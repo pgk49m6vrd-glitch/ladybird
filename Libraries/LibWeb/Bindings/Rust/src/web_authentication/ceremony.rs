@@ -53,6 +53,7 @@ struct MakeCredentialRequestAbi<'a> {
     authenticator_attachment: u8,
     resident_key: u8,
     user_verification: u8,
+    attestation: u8,
     same_origin_with_ancestors: bool,
     has_timeout: bool,
     timeout: u32,
@@ -655,6 +656,17 @@ pub(crate) fn create(
     let user_verification = selection.map_or(1, |selection| {
         user_verification_requirement(&selection.user_verification)
     });
+    // https://w3c.github.io/webauthn/#enumdef-attestationconveyancepreference
+    // NB: Unknown values are ignored and treated as "none".
+    let attestation = if pk_options.attestation == "indirect" {
+        1
+    } else if pk_options.attestation == "direct" {
+        2
+    } else if pk_options.attestation == "enterprise" {
+        3
+    } else {
+        0
+    };
 
     let ceremony = PENDING_CEREMONY_CLASS.allocate(vm, |_| PendingCeremony {
         promise,
@@ -676,6 +688,7 @@ pub(crate) fn create(
         authenticator_attachment,
         resident_key,
         user_verification,
+        attestation,
         same_origin_with_ancestors: caller.same_origin_with_ancestors,
         has_timeout: pk_options.timeout.is_some(),
         timeout: pk_options.timeout.unwrap_or(0),

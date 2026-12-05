@@ -24,6 +24,8 @@ enum class PasskeyChoiceKind : u8 {
     // How to go on after the platform did not verify the user: again, or with a security key.
     OtherWaysToSignIn,
     OtherWaysToCreate,
+    // Whether to share the security key's attestation statement with the site: share (0), or do not share (1).
+    AttestationConsent,
 };
 
 // What the user touches a security key for.
@@ -37,6 +39,8 @@ enum class SecurityKeyPinPromptReason : u8 {
     Required,
     // The key did not take the PIN that the user gave before.
     Wrong,
+    // The key needs user verification and can take a PIN, but none is set on it yet.
+    SetNew,
 };
 
 // What the user is told when a ceremony cannot go on.

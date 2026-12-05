@@ -13,6 +13,7 @@ use crate::authenticator::{
     MakeCredentialParameters, NewCredential,
 };
 use crate::security_key::ctap::{ResidentKeyRequirement, UserVerificationRequirement};
+use std::collections::HashSet;
 
 /// <https://w3c.github.io/webauthn/#authenticator-attachment-modality>
 #[repr(u8)]
@@ -49,111 +50,201 @@ pub struct MadeCredential {
     pub credential: NewCredential,
 }
 
-/// <https://w3c.github.io/webauthn/#sctn-createCredential>
+/// The range that a ceremony's `lifetimeTimer` is adjusted to, and its default when the Relying Party omits `timeout`.
+pub const SHORTEST_CEREMONY_TIMEOUT_IN_MILLISECONDS: u64 = 30_000;
+pub const LONGEST_CEREMONY_TIMEOUT_IN_MILLISECONDS: u64 = 600_000;
+pub const DEFAULT_CEREMONY_TIMEOUT_IN_MILLISECONDS: u64 = 300_000;
+
+/// Adjusts `pkOptions.timeout` to a reasonable client-defined range, per
+/// <https://w3c.github.io/webauthn/#sctn-createCredential> step 4 and
+/// <https://w3c.github.io/webauthn/#sctn-getAssertion> step 4.2.
+pub fn adjust_timeout(timeout: Option<u32>) -> u64 {
+    timeout.map_or(DEFAULT_CEREMONY_TIMEOUT_IN_MILLISECONDS, |value| {
+        u64::from(value).clamp(
+            SHORTEST_CEREMONY_TIMEOUT_IN_MILLISECONDS,
+            LONGEST_CEREMONY_TIMEOUT_IN_MILLISECONDS,
+        )
+    })
+}
+
+/// The outcome of polling a ceremony against the currently available authenticators.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CeremonyOutcome<T> {
+    /// An authenticator completed the ceremony.
+    Completed(T),
+    /// No available authenticator completed the ceremony yet; wait for newly available authenticators or for
+    /// `lifetimeTimer` to expire.
+    Pending,
+    /// The ceremony ended with a terminal error (such as `InvalidState` or `lifetimeTimer` expiring).
+    Failed(AuthenticatorError),
+}
+
+/// A stateful registration ceremony that tracks `lifetimeTimer` and which authenticators have already been removed
+/// from `issuedRequests`, <https://w3c.github.io/webauthn/#sctn-createCredential>.
+pub struct MakeCredentialCeremony {
+    deadline_in_milliseconds: u64,
+    tried_authenticators: HashSet<usize>,
+    is_finished: bool,
+}
+
+impl MakeCredentialCeremony {
+    pub fn new(started_at_in_milliseconds: u64, timeout: Option<u32>) -> Self {
+        Self {
+            deadline_in_milliseconds: started_at_in_milliseconds.saturating_add(adjust_timeout(timeout)),
+            tried_authenticators: HashSet::new(),
+            is_finished: false,
+        }
+    }
+
+    pub fn deadline_in_milliseconds(&self) -> u64 {
+        self.deadline_in_milliseconds
+    }
+
+    pub fn cancel(&mut self) {
+        self.is_finished = true;
+    }
+
+    /// Evaluates any authenticators that have not yet been removed from `issuedRequests`.
+    /// Returns `CeremonyOutcome::Pending` until an authenticator succeeds, returns `InvalidState`, or
+    /// `lifetimeTimer` expires at `now_in_milliseconds >= deadline_in_milliseconds`.
+    pub fn poll(
+        &mut self,
+        authenticators: &[Authenticator],
+        request: &MakeCredentialRequest,
+        now_in_milliseconds: u64,
+    ) -> CeremonyOutcome<MadeCredential> {
+        if self.is_finished {
+            return CeremonyOutcome::Failed(AuthenticatorError::NotAllowed);
+        }
+
+        // If the length of pkOptions.user.id is not between 1 and 64 bytes (inclusive) then throw a TypeError.
+        // NB: A renderer that sends such an id skipped the check that throws the TypeError.
+        if request.user_id.is_empty() || request.user_id.len() > 64 {
+            self.is_finished = true;
+            return CeremonyOutcome::Failed(AuthenticatorError::NotAllowed);
+        }
+
+        if now_in_milliseconds >= self.deadline_in_milliseconds {
+            self.is_finished = true;
+            return CeremonyOutcome::Failed(AuthenticatorError::NotAllowed);
+        }
+
+        for (index, authenticator) in authenticators.iter().enumerate() {
+            if !self.tried_authenticators.insert(index) {
+                continue;
+            }
+            let configuration = &authenticator.configuration;
+
+            // 2. If pkOptions.authenticatorSelection is present:
+            //    1. If pkOptions.authenticatorSelection.authenticatorAttachment is present and its value is not equal to
+            //       authenticator's authenticator attachment modality, continue.
+            if request
+                .authenticator_attachment
+                .is_some_and(|attachment| attachment != authenticator.attachment)
+            {
+                continue;
+            }
+
+            //    2. If pkOptions.authenticatorSelection.residentKey is present and set to required: If the authenticator
+            //       is not capable of storing a client-side discoverable public key credential source, continue.
+            if request.resident_key == ResidentKeyRequirement::Required && !configuration.has_resident_key {
+                continue;
+            }
+
+            //    3. If pkOptions.authenticatorSelection.userVerification is set to required and the authenticator is not
+            //       capable of performing user verification, continue.
+            if request.user_verification == UserVerificationRequirement::Required
+                && !configuration.has_user_verification
+            {
+                continue;
+            }
+
+            // 3. Let requireResidentKey be the effective resident key requirement for credential creation, a Boolean
+            //    value, as follows:
+            let require_resident_key = match request.resident_key {
+                // -> is present and set to required
+                //    Let requireResidentKey be true.
+                ResidentKeyRequirement::Required => true,
+                // -> is present and set to preferred
+                //    If the authenticator is capable of client-side credential storage modality, let requireResidentKey
+                //    be true. [Otherwise] let requireResidentKey be false.
+                ResidentKeyRequirement::Preferred => configuration.has_resident_key,
+                // -> is present and set to discouraged
+                //    Let requireResidentKey be false.
+                ResidentKeyRequirement::Discouraged => false,
+            };
+
+            // 4. Let userVerification be the effective user verification requirement for credential creation, a Boolean
+            //    value, as follows.
+            let user_verification = match request.user_verification {
+                // -> is set to required
+                //    Let userVerification be true.
+                UserVerificationRequirement::Required => true,
+                // -> is set to preferred
+                //    If the authenticator is capable of user verification, let userVerification be true. [Otherwise] let
+                //    userVerification be false.
+                UserVerificationRequirement::Preferred => configuration.has_user_verification,
+                // -> is set to discouraged
+                //    Let userVerification be false.
+                UserVerificationRequirement::Discouraged => false,
+            };
+
+            // Invoke the authenticatorMakeCredential operation on authenticator with clientDataHash, pkOptions.rp,
+            // pkOptions.user, requireResidentKey, userVerification, credTypesAndPubKeyAlgs,
+            // excludeCredentialDescriptorList, enterpriseAttestationPossible, attestationFormats, and
+            // authenticatorExtensions as parameters.
+            let result = authenticator::make_credential(
+                configuration,
+                authenticator.credentials,
+                &MakeCredentialParameters {
+                    rp_id: request.rp_id,
+                    user_handle: request.user_id,
+                    public_key_algorithms: request.public_key_algorithms,
+                    exclude_credential_ids: request.exclude_credential_ids,
+                    require_resident_key,
+                    require_user_verification: user_verification,
+                },
+            );
+
+            match result {
+                // -> If any authenticator indicates success,
+                Ok(credential) => {
+                    self.is_finished = true;
+                    return CeremonyOutcome::Completed(MadeCredential {
+                        authenticator: index,
+                        is_resident_key: require_resident_key,
+                        credential,
+                    });
+                }
+                // -> If any authenticator returns an error status equivalent to "InvalidStateError",
+                //    Throw an "InvalidStateError" DOMException.
+                Err(AuthenticatorError::InvalidState) => {
+                    self.is_finished = true;
+                    return CeremonyOutcome::Failed(AuthenticatorError::InvalidState);
+                }
+                // -> If any authenticator returns an error status not equivalent to "InvalidStateError",
+                //    Remove authenticator from issuedRequests.
+                Err(_) => {}
+            }
+        }
+
+        CeremonyOutcome::Pending
+    }
+}
+
+/// Evaluates a fixed snapshot of software authenticators for <https://w3c.github.io/webauthn/#sctn-createCredential>.
+/// Callers that wait for newly available authenticators until `lifetimeTimer` expires should drive
+/// [`MakeCredentialCeremony`] directly.
 pub fn make_credential(
     authenticators: &[Authenticator],
     request: &MakeCredentialRequest,
 ) -> Result<MadeCredential, AuthenticatorError> {
-    // If the length of pkOptions.user.id is not between 1 and 64 bytes (inclusive) then throw a TypeError.
-    // NB: A renderer that sends such an id skipped the check that throws the TypeError.
-    if request.user_id.is_empty() || request.user_id.len() > 64 {
-        return Err(AuthenticatorError::NotAllowed);
+    let mut ceremony = MakeCredentialCeremony::new(0, None);
+    match ceremony.poll(authenticators, request, 0) {
+        CeremonyOutcome::Completed(credential) => Ok(credential),
+        CeremonyOutcome::Failed(error) => Err(error),
+        CeremonyOutcome::Pending => Err(AuthenticatorError::NotAllowed),
     }
-
-    // FIXME: A ceremony that no authenticator completes fails right away, without waiting for lifetimeTimer to
-    //        expire.
-    for (index, authenticator) in authenticators.iter().enumerate() {
-        let configuration = &authenticator.configuration;
-
-        // 2. If pkOptions.authenticatorSelection is present:
-        //    1. If pkOptions.authenticatorSelection.authenticatorAttachment is present and its value is not equal to
-        //       authenticator's authenticator attachment modality, continue.
-        if request
-            .authenticator_attachment
-            .is_some_and(|attachment| attachment != authenticator.attachment)
-        {
-            continue;
-        }
-
-        //    2. If pkOptions.authenticatorSelection.residentKey is present and set to required: If the authenticator
-        //       is not capable of storing a client-side discoverable public key credential source, continue.
-        if request.resident_key == ResidentKeyRequirement::Required && !configuration.has_resident_key {
-            continue;
-        }
-
-        //    3. If pkOptions.authenticatorSelection.userVerification is set to required and the authenticator is not
-        //       capable of performing user verification, continue.
-        if request.user_verification == UserVerificationRequirement::Required && !configuration.has_user_verification {
-            continue;
-        }
-
-        // 3. Let requireResidentKey be the effective resident key requirement for credential creation, a Boolean
-        //    value, as follows:
-        let require_resident_key = match request.resident_key {
-            // -> is present and set to required
-            //    Let requireResidentKey be true.
-            ResidentKeyRequirement::Required => true,
-            // -> is present and set to preferred
-            //    If the authenticator is capable of client-side credential storage modality, let requireResidentKey
-            //    be true. [Otherwise] let requireResidentKey be false.
-            ResidentKeyRequirement::Preferred => configuration.has_resident_key,
-            // -> is present and set to discouraged
-            //    Let requireResidentKey be false.
-            ResidentKeyRequirement::Discouraged => false,
-        };
-
-        // 4. Let userVerification be the effective user verification requirement for credential creation, a Boolean
-        //    value, as follows.
-        let user_verification = match request.user_verification {
-            // -> is set to required
-            //    Let userVerification be true.
-            UserVerificationRequirement::Required => true,
-            // -> is set to preferred
-            //    If the authenticator is capable of user verification, let userVerification be true. [Otherwise] let
-            //    userVerification be false.
-            UserVerificationRequirement::Preferred => configuration.has_user_verification,
-            // -> is set to discouraged
-            //    Let userVerification be false.
-            UserVerificationRequirement::Discouraged => false,
-        };
-
-        // Invoke the authenticatorMakeCredential operation on authenticator with clientDataHash, pkOptions.rp,
-        // pkOptions.user, requireResidentKey, userVerification, credTypesAndPubKeyAlgs,
-        // excludeCredentialDescriptorList, enterpriseAttestationPossible, attestationFormats, and
-        // authenticatorExtensions as parameters.
-        let result = authenticator::make_credential(
-            configuration,
-            authenticator.credentials,
-            &MakeCredentialParameters {
-                rp_id: request.rp_id,
-                user_handle: request.user_id,
-                public_key_algorithms: request.public_key_algorithms,
-                exclude_credential_ids: request.exclude_credential_ids,
-                require_resident_key,
-                require_user_verification: user_verification,
-            },
-        );
-
-        match result {
-            // -> If any authenticator indicates success,
-            Ok(credential) => {
-                return Ok(MadeCredential {
-                    authenticator: index,
-                    is_resident_key: require_resident_key,
-                    credential,
-                });
-            }
-            // -> If any authenticator returns an error status equivalent to "InvalidStateError",
-            //    Throw an "InvalidStateError" DOMException.
-            Err(AuthenticatorError::InvalidState) => return Err(AuthenticatorError::InvalidState),
-            // -> If any authenticator returns an error status not equivalent to "InvalidStateError",
-            //    Remove authenticator from issuedRequests.
-            Err(_) => {}
-        }
-    }
-
-    // Throw a "NotAllowedError" DOMException.
-    Err(AuthenticatorError::NotAllowed)
 }
 
 pub struct GetAssertionRequest<'a> {
@@ -171,50 +262,112 @@ pub struct GotAssertion {
     pub assertion: Assertion,
 }
 
-/// <https://w3c.github.io/webauthn/#sctn-getAssertion>
+/// A stateful authentication ceremony that tracks `lifetimeTimer` and which authenticators have already been removed
+/// from `issuedRequests`, <https://w3c.github.io/webauthn/#sctn-getAssertion>.
+pub struct GetAssertionCeremony {
+    /// `None` represents an infinite `lifetimeTimer` (conditional mediation).
+    deadline_in_milliseconds: Option<u64>,
+    tried_authenticators: HashSet<usize>,
+    is_finished: bool,
+}
+
+impl GetAssertionCeremony {
+    pub fn new(started_at_in_milliseconds: u64, timeout: Option<u32>, is_conditional: bool) -> Self {
+        let deadline_in_milliseconds =
+            (!is_conditional).then(|| started_at_in_milliseconds.saturating_add(adjust_timeout(timeout)));
+        Self {
+            deadline_in_milliseconds,
+            tried_authenticators: HashSet::new(),
+            is_finished: false,
+        }
+    }
+
+    pub fn deadline_in_milliseconds(&self) -> Option<u64> {
+        self.deadline_in_milliseconds
+    }
+
+    pub fn cancel(&mut self) {
+        self.is_finished = true;
+    }
+
+    /// Evaluates any authenticators that have not yet been removed from `issuedRequests`.
+    /// Returns `CeremonyOutcome::Pending` until an authenticator succeeds or `lifetimeTimer` expires.
+    pub fn poll(
+        &mut self,
+        authenticators: &[Authenticator],
+        request: &GetAssertionRequest,
+        now_in_milliseconds: u64,
+    ) -> CeremonyOutcome<GotAssertion> {
+        if self.is_finished {
+            return CeremonyOutcome::Failed(AuthenticatorError::NotAllowed);
+        }
+
+        if self
+            .deadline_in_milliseconds
+            .is_some_and(|deadline| now_in_milliseconds >= deadline)
+        {
+            self.is_finished = true;
+            return CeremonyOutcome::Failed(AuthenticatorError::NotAllowed);
+        }
+
+        for (index, authenticator) in authenticators.iter().enumerate() {
+            if !self.tried_authenticators.insert(index) {
+                continue;
+            }
+            let configuration = &authenticator.configuration;
+
+            // If pkOptions.userVerification is set to required and the authenticator is not capable of performing user
+            // verification, continue.
+            if request.user_verification == UserVerificationRequirement::Required
+                && !configuration.has_user_verification
+            {
+                continue;
+            }
+
+            // Let userVerification be the effective user verification requirement for assertion, a Boolean value.
+            let user_verification = request.user_verification == UserVerificationRequirement::Required
+                || (request.user_verification == UserVerificationRequirement::Preferred
+                    && configuration.has_user_verification);
+
+            // NB: An authenticator with no credential for the request is not a candidate, and gives an error like one
+            //     that the user did not agree with.
+            let result = authenticator::get_assertion(
+                configuration,
+                authenticator.credentials,
+                &GetAssertionParameters {
+                    rp_id: request.rp_id,
+                    allow_credential_ids: request.allow_credential_ids,
+                    is_conditional: request.is_conditional,
+                    require_user_verification: user_verification,
+                    client_data_hash: request.client_data_hash,
+                },
+            );
+            if let Ok(assertion) = result {
+                self.is_finished = true;
+                return CeremonyOutcome::Completed(GotAssertion {
+                    authenticator: index,
+                    assertion,
+                });
+            }
+        }
+
+        CeremonyOutcome::Pending
+    }
+}
+
+/// Evaluates a fixed snapshot of software authenticators for <https://w3c.github.io/webauthn/#sctn-getAssertion>.
+/// Callers that wait for newly available authenticators until `lifetimeTimer` expires should drive
+/// [`GetAssertionCeremony`] directly.
 pub fn get_assertion(
     authenticators: &[Authenticator],
     request: &GetAssertionRequest,
 ) -> Result<GotAssertion, AuthenticatorError> {
-    // FIXME: A ceremony that no authenticator completes fails right away, without waiting for lifetimeTimer to
-    //        expire.
-    for (index, authenticator) in authenticators.iter().enumerate() {
-        let configuration = &authenticator.configuration;
-
-        // If pkOptions.userVerification is set to required and the authenticator is not capable of performing user
-        // verification, continue.
-        if request.user_verification == UserVerificationRequirement::Required && !configuration.has_user_verification {
-            continue;
-        }
-
-        // Let userVerification be the effective user verification requirement for assertion, a Boolean value.
-        let user_verification = request.user_verification == UserVerificationRequirement::Required
-            || (request.user_verification == UserVerificationRequirement::Preferred
-                && configuration.has_user_verification);
-
-        // NB: An authenticator with no credential for the request is not a candidate, and gives an error like one
-        //     that the user did not agree with.
-        let result = authenticator::get_assertion(
-            configuration,
-            authenticator.credentials,
-            &GetAssertionParameters {
-                rp_id: request.rp_id,
-                allow_credential_ids: request.allow_credential_ids,
-                is_conditional: request.is_conditional,
-                require_user_verification: user_verification,
-                client_data_hash: request.client_data_hash,
-            },
-        );
-        if let Ok(assertion) = result {
-            return Ok(GotAssertion {
-                authenticator: index,
-                assertion,
-            });
-        }
+    let mut ceremony = GetAssertionCeremony::new(0, None, request.is_conditional);
+    match ceremony.poll(authenticators, request, 0) {
+        CeremonyOutcome::Completed(assertion) => Ok(assertion),
+        CeremonyOutcome::Failed(error) => Err(error),
+        CeremonyOutcome::Pending => Err(AuthenticatorError::NotAllowed),
     }
-
-    // Throw a "NotAllowedError" DOMException.
-    Err(AuthenticatorError::NotAllowed)
 }
 
 #[cfg(test)]
@@ -426,5 +579,98 @@ mod tests {
             get_assertion(&authenticators[..1], &get_assertion_request()).unwrap_err(),
             AuthenticatorError::NotAllowed
         );
+    }
+
+    #[test]
+    fn make_credential_ceremony_waits_until_lifetime_timer_expires_or_new_authenticator_arrives() {
+        let without_consent = AuthenticatorConfiguration {
+            is_user_consenting: false,
+            ..configuration()
+        };
+        let initial = [authenticator(without_consent, PLATFORM, &[])];
+        let mut ceremony = MakeCredentialCeremony::new(1_000, Some(60_000));
+        assert_eq!(ceremony.deadline_in_milliseconds(), 61_000);
+
+        // No authenticator completed, but lifetimeTimer has not expired yet.
+        assert!(matches!(
+            ceremony.poll(&initial, &make_credential_request(), 1_000),
+            CeremonyOutcome::Pending
+        ));
+        assert!(matches!(
+            ceremony.poll(&initial, &make_credential_request(), 60_999),
+            CeremonyOutcome::Pending
+        ));
+
+        // A new consenting authenticator arrives before lifetimeTimer expires.
+        let with_new_authenticator = [
+            authenticator(without_consent, PLATFORM, &[]),
+            authenticator(configuration(), CROSS_PLATFORM, &[]),
+        ];
+        match ceremony.poll(&with_new_authenticator, &make_credential_request(), 60_999) {
+            CeremonyOutcome::Completed(made) => assert_eq!(made.authenticator, 1),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Without any consenting authenticator, the ceremony fails once lifetimeTimer expires.
+        let mut expiring = MakeCredentialCeremony::new(1_000, Some(10));
+        assert_eq!(
+            expiring.deadline_in_milliseconds(),
+            1_000 + SHORTEST_CEREMONY_TIMEOUT_IN_MILLISECONDS
+        );
+        assert!(matches!(
+            expiring.poll(&initial, &make_credential_request(), 1_000),
+            CeremonyOutcome::Pending
+        ));
+        assert!(matches!(
+            expiring.poll(&initial, &make_credential_request(), 1_000 + SHORTEST_CEREMONY_TIMEOUT_IN_MILLISECONDS),
+            CeremonyOutcome::Failed(AuthenticatorError::NotAllowed)
+        ));
+    }
+
+    #[test]
+    fn get_assertion_ceremony_waits_for_lifetime_timer_and_supports_conditional_infinity() {
+        let made = make_credential(
+            &[authenticator(configuration(), PLATFORM, &[])],
+            &make_credential_request(),
+        )
+        .unwrap()
+        .credential;
+        let credentials = [credential(&made.id, &made.private_key)];
+        let empty = [authenticator(configuration(), PLATFORM, &[])];
+
+        let mut ceremony = GetAssertionCeremony::new(0, Some(45_000), false);
+        assert_eq!(ceremony.deadline_in_milliseconds(), Some(45_000));
+        assert!(matches!(
+            ceremony.poll(&empty, &get_assertion_request(), 10_000),
+            CeremonyOutcome::Pending
+        ));
+        // A second authenticator with the credential arrives before timeout.
+        let with_credential = [
+            authenticator(configuration(), PLATFORM, &[]),
+            authenticator(configuration(), CROSS_PLATFORM, &credentials),
+        ];
+        match ceremony.poll(&with_credential, &get_assertion_request(), 44_999) {
+            CeremonyOutcome::Completed(got) => assert_eq!(got.authenticator, 1),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Expiring non-conditional ceremony fails with NotAllowed once deadline is reached.
+        let mut expiring = GetAssertionCeremony::new(0, Some(45_000), false);
+        assert!(matches!(
+            expiring.poll(&empty, &get_assertion_request(), 45_000),
+            CeremonyOutcome::Failed(AuthenticatorError::NotAllowed)
+        ));
+
+        // Conditional mediation has an infinite lifetimeTimer and stays Pending indefinitely.
+        let mut conditional = GetAssertionCeremony::new(0, Some(1), true);
+        assert_eq!(conditional.deadline_in_milliseconds(), None);
+        let conditional_request = GetAssertionRequest {
+            is_conditional: true,
+            ..get_assertion_request()
+        };
+        assert!(matches!(
+            conditional.poll(&empty, &conditional_request, u64::MAX / 2),
+            CeremonyOutcome::Pending
+        ));
     }
 }

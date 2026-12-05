@@ -14,6 +14,7 @@ pub mod ctaphid;
 pub mod ffi;
 pub mod pin_protocol;
 pub mod session;
+pub mod u2f;
 
 #[cfg(test)]
 mod fake_key;

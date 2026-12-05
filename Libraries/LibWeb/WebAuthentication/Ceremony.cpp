@@ -38,6 +38,7 @@ struct MakeCredentialRequestAbi {
     u8 authenticator_attachment;
     u8 resident_key;
     u8 user_verification;
+    u8 attestation;
     bool same_origin_with_ancestors;
     bool has_timeout;
     u32 timeout;
@@ -87,6 +88,10 @@ static_assert(to_underlying(ResidentKeyRequirement::Required) == 2);
 static_assert(to_underlying(UserVerificationRequirement::Required) == 0);
 static_assert(to_underlying(UserVerificationRequirement::Preferred) == 1);
 static_assert(to_underlying(UserVerificationRequirement::Discouraged) == 2);
+static_assert(to_underlying(AttestationConveyancePreference::None) == 0);
+static_assert(to_underlying(AttestationConveyancePreference::Indirect) == 1);
+static_assert(to_underlying(AttestationConveyancePreference::Direct) == 2);
+static_assert(to_underlying(AttestationConveyancePreference::Enterprise) == 3);
 static_assert(to_underlying(AuthenticatorError::NotAllowed) == 0);
 static_assert(to_underlying(AuthenticatorError::InvalidState) == 1);
 static_assert(to_underlying(AuthenticatorError::Security) == 2);
@@ -152,6 +157,7 @@ u64 web_authentication_make_credential(HTML::Window* window, MakeCredentialReque
         .authenticator_attachment = abi->authenticator_attachment == 0 ? Optional<AuthenticatorAttachment> {} : static_cast<AuthenticatorAttachment>(abi->authenticator_attachment - 1),
         .resident_key = static_cast<ResidentKeyRequirement>(abi->resident_key),
         .user_verification = static_cast<UserVerificationRequirement>(abi->user_verification),
+        .attestation = static_cast<AttestationConveyancePreference>(abi->attestation),
         .same_origin_with_ancestors = abi->same_origin_with_ancestors,
         .timeout = abi->has_timeout ? Optional<u32> { abi->timeout } : Optional<u32> {},
     };

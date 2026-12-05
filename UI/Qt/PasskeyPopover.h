@@ -97,6 +97,8 @@ private:
     QWidget* m_content { nullptr };
     QLabel* m_icon_tile { nullptr };
     QLineEdit* m_pin_field { nullptr };
+    QLineEdit* m_pin_confirm_field { nullptr };
+    QLabel* m_pin_error_label { nullptr };
     QPushButton* m_pin_submit_button { nullptr };
     Vector<Function<void()>> m_icon_updaters;
     bool m_is_hiding_itself { false };

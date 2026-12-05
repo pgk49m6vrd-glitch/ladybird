@@ -18,6 +18,8 @@ pub enum SecurityKeyPinPromptReason {
     Required,
     /// The key did not take the PIN that the user gave before.
     Wrong,
+    /// The key needs user verification and can take a PIN, but none is set on it yet.
+    SetNew,
 }
 
 /// What the user is told when a ceremony cannot go on.
@@ -42,6 +44,7 @@ pub fn after_error(error: SecurityKeyError, can_ask_for_pin: bool) -> AfterError
     match error {
         SecurityKeyError::PinRequired if can_ask_for_pin => AfterError::AskForPin(SecurityKeyPinPromptReason::Required),
         SecurityKeyError::PinInvalid if can_ask_for_pin => AfterError::AskForPin(SecurityKeyPinPromptReason::Wrong),
+        SecurityKeyError::PinNotSet if can_ask_for_pin => AfterError::AskForPin(SecurityKeyPinPromptReason::SetNew),
         // -> If any authenticator returns an error status equivalent to "InvalidStateError",
         //    Throw an "InvalidStateError" DOMException.
         SecurityKeyError::CredentialExcluded => AfterError::End(
@@ -61,9 +64,10 @@ pub fn after_error(error: SecurityKeyError, can_ask_for_pin: bool) -> AfterError
             Some(PasskeyMessage::SecurityKeyNotSupported),
             AuthenticatorError::NotAllowed,
         ),
-        SecurityKeyError::PinRequired | SecurityKeyError::PinInvalid | SecurityKeyError::Failed => {
-            AfterError::End(None, AuthenticatorError::NotAllowed)
-        }
+        SecurityKeyError::PinRequired
+        | SecurityKeyError::PinNotSet
+        | SecurityKeyError::PinInvalid
+        | SecurityKeyError::Failed => AfterError::End(None, AuthenticatorError::NotAllowed),
     }
 }
 
@@ -118,11 +122,19 @@ mod tests {
             after_error(SecurityKeyError::PinInvalid, true),
             AfterError::AskForPin(SecurityKeyPinPromptReason::Wrong)
         );
+        assert_eq!(
+            after_error(SecurityKeyError::PinNotSet, true),
+            AfterError::AskForPin(SecurityKeyPinPromptReason::SetNew)
+        );
     }
 
     #[test]
     fn a_client_that_cannot_ask_for_a_pin_ends_the_ceremony() {
-        for error in [SecurityKeyError::PinRequired, SecurityKeyError::PinInvalid] {
+        for error in [
+            SecurityKeyError::PinRequired,
+            SecurityKeyError::PinNotSet,
+            SecurityKeyError::PinInvalid,
+        ] {
             assert_eq!(
                 after_error(error, false),
                 AfterError::End(None, AuthenticatorError::NotAllowed)
