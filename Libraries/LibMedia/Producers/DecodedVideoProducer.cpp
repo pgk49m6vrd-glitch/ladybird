@@ -92,6 +92,11 @@ void DecodedVideoProducer::set_checkpoint(PipelineCheckpoint checkpoint)
     m_thread_data->set_checkpoint(checkpoint);
 }
 
+void DecodedVideoProducer::set_time_reader(MediaTimeReader time_reader)
+{
+    m_thread_data->set_time_reader(move(time_reader));
+}
+
 VideoProducerOutput DecodedVideoProducer::ThreadData::peek()
 {
     auto locker = take_lock();
@@ -203,6 +208,12 @@ void DecodedVideoProducer::ThreadData::set_checkpoint(PipelineCheckpoint checkpo
 {
     m_checkpoint.store(checkpoint);
     dispatch_wake_later();
+}
+
+void DecodedVideoProducer::ThreadData::set_time_reader(MediaTimeReader time_reader)
+{
+    auto locker = take_lock();
+    m_time_reader = move(time_reader);
 }
 
 void DecodedVideoProducer::ThreadData::dispatch_wake_later()
@@ -883,10 +894,6 @@ void DecodedVideoProducer::ThreadData::push_data_and_decode_some_frames()
 {
     VERIFY(m_decode_thread_id.is_current_thread());
 
-    // FIXME: Check if the PlaybackManager's current time is ahead of the next keyframe, and seek to it if so.
-    //        Demuxers currently can't report the next keyframe in a convenient way, so that will need implementing
-    //        before this functionality can exist.
-
     auto set_halting_status_and_wait_for_seek = [this](PipelineStatus status, Optional<DecoderError> error) {
         auto locker = take_lock();
         enter_halting_state(status, move(error));
@@ -903,6 +910,44 @@ void DecodedVideoProducer::ThreadData::push_data_and_decode_some_frames()
 
     if (check_if_seek_is_needed_or_allow_demuxer_reads(m_last_processed_seek_id.load(MemoryOrder::memory_order_relaxed)))
         return;
+
+    // If playback has advanced past the next keyframe while decoding fell behind, jump straight to that keyframe
+    // rather than spending time decoding frames that would be dropped immediately.
+    if (!m_frame_awaiting_decoder_replacement.has_value()
+        && !m_decoder_is_draining_before_unavailable_data
+        && m_latest_frame_passed_by_decoder.has_value()) {
+        Optional<MediaTimeReader> time_reader;
+        bool queued_frames_are_behind = false;
+        {
+            auto locker = take_lock();
+            time_reader = m_time_reader;
+            if (time_reader.has_value()) {
+                auto current_time = time_reader->current_time();
+                queued_frames_are_behind = m_queue.is_empty() || m_queue.tail().frame->end() <= current_time;
+            }
+        }
+        if (time_reader.has_value() && queued_frames_are_behind && time_reader->time_state(MonotonicTime::now()).is_advancing) {
+            auto current_time = time_reader->current_time();
+            if (current_time > m_latest_frame_passed_by_decoder->timestamp) {
+                if (auto next_keyframe = m_demuxer->next_keyframe_timestamp_for_track(m_track, m_latest_frame_passed_by_decoder->timestamp);
+                    next_keyframe.has_value() && current_time >= *next_keyframe) {
+                    auto seek_options = m_decoder == nullptr ? DemuxerSeekOptions::NeedCodecConfiguration : DemuxerSeekOptions::None;
+                    auto seek_result = m_demuxer->seek_to_most_recent_keyframe(m_track, current_time, seek_options);
+                    if (!seek_result.is_error() && seek_result.value() == DemuxerSeekResult::MovedPosition) {
+                        if (m_decoder != nullptr)
+                            m_decoder->flush();
+                        m_latest_frame_passed_by_decoder = {};
+                        auto locker = take_lock();
+                        while (!m_queue.is_empty() && m_queue.head().frame->end() <= *next_keyframe)
+                            m_queue.dequeue();
+                        if (m_queue.is_empty())
+                            m_last_queued_frame = nullptr;
+                        return;
+                    }
+                }
+            }
+        }
+    }
 
     auto seek_is_pending = [&] {
         return m_seek_id.load(MemoryOrder::memory_order_relaxed) != m_last_processed_seek_id.load(MemoryOrder::memory_order_relaxed);

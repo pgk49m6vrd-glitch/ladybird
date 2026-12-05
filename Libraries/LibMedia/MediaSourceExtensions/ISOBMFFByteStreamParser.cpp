@@ -125,6 +125,95 @@ Media::DecoderErrorOr<SegmentType> ISOBMFFByteStreamParser::sniff_segment_type(M
     return SegmentType::Unknown;
 }
 
+static bool is_valid_fourcc_brand(FourCC brand)
+{
+    auto value = brand.value();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        auto byte = static_cast<u8>((value >> shift) & 0xFF);
+        if (byte < 0x20 || byte > 0x7E)
+            return false;
+    }
+    return true;
+}
+
+static bool is_supported_isobmff_brand(FourCC brand)
+{
+    return first_is_one_of(brand,
+        FourCC { "isom" },
+        FourCC { "iso2" },
+        FourCC { "iso3" },
+        FourCC { "iso4" },
+        FourCC { "iso5" },
+        FourCC { "iso6" },
+        FourCC { "iso7" },
+        FourCC { "iso8" },
+        FourCC { "iso9" },
+        FourCC { "mp41" },
+        FourCC { "mp42" },
+        FourCC { "mp71" },
+        FourCC { "dash" },
+        FourCC { "cmfc" },
+        FourCC { "cmf2" },
+        FourCC { "cmfs" },
+        FourCC { "cmf1" },
+        FourCC { "msdh" },
+        FourCC { "msix" },
+        FourCC { "lmsg" },
+        FourCC { "piff" },
+        FourCC { "avc1" },
+        FourCC { "avc3" },
+        FourCC { "hvc1" },
+        FourCC { "hev1" },
+        FourCC { "av01" },
+        FourCC { "vp08" },
+        FourCC { "vp09" },
+        FourCC { "mp4a" },
+        FourCC { "m4a " },
+        FourCC { "m4v " },
+        FourCC { "M4A " },
+        FourCC { "M4V " },
+        FourCC { "Opus" },
+        FourCC { "fLaC" });
+}
+
+static bool file_type_contains_brand(FileType const& file_type, FourCC brand)
+{
+    return file_type.major_brand == brand || file_type.compatible_brands.contains_slow(brand);
+}
+
+static bool is_supported_initialization_file_type(FileType const& file_type)
+{
+    if (!is_valid_fourcc_brand(file_type.major_brand))
+        return false;
+    bool has_supported_brand = is_supported_isobmff_brand(file_type.major_brand);
+    for (auto brand : file_type.compatible_brands) {
+        if (!is_valid_fourcc_brand(brand))
+            return false;
+        if (is_supported_isobmff_brand(brand))
+            has_supported_brand = true;
+    }
+    return has_supported_brand;
+}
+
+static bool is_compatible_segment_type(FileType const& segment_type, Optional<FileType> const& initialization_file_type)
+{
+    if (!is_valid_fourcc_brand(segment_type.major_brand))
+        return false;
+    auto brand_is_compatible = [&](FourCC brand) {
+        if (is_supported_isobmff_brand(brand))
+            return true;
+        return initialization_file_type.has_value() && file_type_contains_brand(*initialization_file_type, brand);
+    };
+    bool has_compatible_brand = brand_is_compatible(segment_type.major_brand);
+    for (auto brand : segment_type.compatible_brands) {
+        if (!is_valid_fourcc_brand(brand))
+            return false;
+        if (brand_is_compatible(brand))
+            has_compatible_brand = true;
+    }
+    return has_compatible_brand;
+}
+
 // https://w3c.github.io/mse-byte-stream-format-isobmff/#iso-init-segments
 Media::DecoderErrorOr<void> ISOBMFFByteStreamParser::parse_initialization_segment(Media::MediaStreamCursor& cursor)
 {
@@ -137,9 +226,9 @@ Media::DecoderErrorOr<void> ISOBMFFByteStreamParser::parse_initialization_segmen
     auto file_type_header = TRY(read_top_level_box_header(streamer));
     if (file_type_header.type != FILE_TYPE_BOX)
         return Media::DecoderError::corrupted("ISO BMFF initialization segments must start with a File Type box"sv);
-    // FIXME: Run the append error algorithm if the File Type Box contains a major_brand or compatible_brand
-    //        that we do not support.
-    TRY(Reader::parse_file_type_box(streamer, file_type_header));
+    auto file_type = TRY(Reader::parse_file_type_box(streamer, file_type_header));
+    if (!is_supported_initialization_file_type(file_type))
+        return Media::DecoderError::format(Media::DecoderErrorCategory::Corrupted, "File Type box declares unsupported ISO BMFF brand {}", file_type.major_brand);
     TRY(streamer.seek_to_position(file_type_header.end_position().value()));
 
     // Valid top-level boxes such as pdin, free, and sidx are allowed to appear before the moov box. These boxes MUST
@@ -172,6 +261,7 @@ Media::DecoderErrorOr<void> ISOBMFFByteStreamParser::parse_initialization_segmen
             return Media::DecoderError::format(Media::DecoderErrorCategory::Corrupted, "Track {} in the Movie box contains samples", track_id);
     }
 
+    m_initialization_file_type = move(file_type);
     m_duration = movie.duration_as_time();
     m_track_entries = move(movie.tracks);
 
@@ -220,11 +310,9 @@ Media::DecoderErrorOr<ISOBMFFByteStreamParser::MediaSegment> ISOBMFFByteStreamPa
 
     // An ISO BMFF media segment is defined in this specification as one optional Segment Type Box (styp)...
     if (header.type == SEGMENT_TYPE_BOX) {
-        // FIXME: Run the append error algorithm if this Segment Type Box is not compatible with the
-        //        initialization segment's File Type Box. Note that segments of a DASH presentation carry
-        //        brands such as 'msdh' that never appear in the initialization segment's brands, so this
-        //        cannot be a comparison of the two boxes' brand lists.
-        TRY(Reader::parse_file_type_box(streamer, header));
+        auto segment_type = TRY(Reader::parse_file_type_box(streamer, header));
+        if (!is_compatible_segment_type(segment_type, m_initialization_file_type))
+            return Media::DecoderError::format(Media::DecoderErrorCategory::Corrupted, "Segment Type box declares incompatible ISO BMFF brand {}", segment_type.major_brand);
 
         TRY(streamer.seek_to_position(header.end_position().value()));
         header = TRY(read_top_level_box_header(streamer));

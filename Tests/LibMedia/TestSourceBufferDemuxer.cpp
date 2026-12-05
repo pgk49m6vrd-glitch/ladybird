@@ -816,3 +816,45 @@ TEST_CASE(evicting_a_group_of_frames_starts_the_buffered_ranges_at_the_next_grou
     auto end = rounded_frame_start(599) + rounded_frame_duration;
     EXPECT_EQ(demuxer->track_buffer_ranges(track), (Media::TimeRanges { { rounded_frame_start(120), end } }));
 }
+
+TEST_CASE(handle_overlapping_coded_frame_audio_splices_trailing_discard)
+{
+    Media::Track track { Media::TrackType::Audio, 1, Media::Track::Kind::Main, {}, {} };
+    auto demuxer = make_ref_counted<Media::MediaSourceExtensions::SourceBufferDemuxer>(Vector { track });
+
+    demuxer->add_coded_frame(track, coded_frame_at(0, {}, Media::CodecID::Opus));
+    demuxer->handle_overlapping_coded_frame(track, AK::Duration::from_milliseconds(400));
+
+    auto sample = MUST(demuxer->get_next_sample_for_track(track));
+    EXPECT_EQ(sample.presentation_timestamp(), AK::Duration::zero());
+    EXPECT_EQ(sample.duration(), AK::Duration::from_milliseconds(400));
+    EXPECT_EQ(sample.trailing_discard(), AK::Duration::from_milliseconds(600));
+}
+
+TEST_CASE(handle_overlapping_coded_frame_video_respects_one_microsecond_window)
+{
+    Media::Track track { Media::TrackType::Video, 1, Media::Track::Kind::Main, {}, {} };
+    auto demuxer = make_ref_counted<Media::MediaSourceExtensions::SourceBufferDemuxer>(Vector { track });
+
+    demuxer->add_coded_frame(track, coded_frame_at(1));
+    // Outside the 1 microsecond removal window: keep the overlapped video frame.
+    demuxer->handle_overlapping_coded_frame(track, AK::Duration::from_seconds(1) + AK::Duration::from_microseconds(5));
+    EXPECT(!demuxer->track_buffer_ranges(track).is_empty());
+
+    // Inside the 1 microsecond removal window: remove the overlapped video frame.
+    demuxer->handle_overlapping_coded_frame(track, AK::Duration::from_seconds(1) + AK::Duration::from_nanoseconds(500));
+    EXPECT(demuxer->track_buffer_ranges(track).is_empty());
+}
+
+TEST_CASE(next_keyframe_timestamp_for_track_reports_strictly_later_keyframe)
+{
+    Media::Track track { Media::TrackType::Video, 1, Media::Track::Kind::Main, {}, {} };
+    auto demuxer = make_ref_counted<Media::MediaSourceExtensions::SourceBufferDemuxer>(Vector { track });
+
+    for (i64 index = 0; index < 241; index++)
+        demuxer->add_coded_frame(track, frame_with_rounded_timestamp(index));
+
+    EXPECT_EQ(demuxer->next_keyframe_timestamp_for_track(track, AK::Duration::zero()), rounded_frame_start(120));
+    EXPECT_EQ(demuxer->next_keyframe_timestamp_for_track(track, rounded_frame_start(120)), rounded_frame_start(240));
+    EXPECT(!demuxer->next_keyframe_timestamp_for_track(track, rounded_frame_start(240)).has_value());
+}

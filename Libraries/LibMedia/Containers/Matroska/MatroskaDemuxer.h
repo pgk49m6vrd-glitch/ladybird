@@ -34,6 +34,7 @@ public:
     virtual DecoderErrorOr<Optional<Track>> get_preferred_track_for_type(TrackType) override;
 
     virtual AK::Duration select_fast_seek_target_for_track(Track const&, AK::Duration target, SeekMode) override;
+    virtual Optional<AK::Duration> next_keyframe_timestamp_for_track(Track const&, AK::Duration after_timestamp) override;
     virtual DecoderErrorOr<DemuxerSeekResult> seek_to_most_recent_keyframe(Track const&, AK::Duration timestamp, DemuxerSeekOptions) override;
 
     virtual DecoderErrorOr<AK::Duration> duration_of_track(Track const&) override;

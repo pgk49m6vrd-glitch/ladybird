@@ -856,8 +856,8 @@ void AudioPlaybackSink::set_volume(double volume)
 
     if (m_output_thread_data->m_playback_stream) {
         m_output_thread_data->m_playback_stream->set_volume(m_volume)
-            ->when_rejected([](Error&&) {
-                // FIXME: Do we even need this function to return a promise?
+            ->when_rejected([](Error&& error) {
+                warnln("Unexpected error while setting AudioPlaybackSink volume: {}", error);
             });
     }
 }

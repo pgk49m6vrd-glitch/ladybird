@@ -33,8 +33,7 @@ ErrorOr<void> restrict_filesystem(bool allow_gpu_driver)
     return {};
 }
 
-// FIXME: Narrow the GPU access to what decoding needs, once hardware decoders run here.
-ErrorOr<void> apply_sandbox(StringView)
+ErrorOr<void> apply_sandbox(StringView, bool allow_gpu_driver)
 {
     Sandbox::SeccompPolicy policy;
     policy.allow_readonly_file_opens();
@@ -43,11 +42,15 @@ ErrorOr<void> apply_sandbox(StringView)
     policy.allow_ipc();
     policy.allow_socket_pairs();
     policy.allow_common_runtime();
-    // The driver opens its device files for writing once decoding starts. Landlock limits writes to those.
-    policy.allow_filesystem_writes();
-    policy.allow_gpu_device_operations();
-    policy.allow_executable_memory_mappings();
-    policy.allow_writable_executable_memory_mappings();
+    if (allow_gpu_driver) {
+        // The driver opens its device files for writing once decoding starts. Landlock limits writes to those.
+        policy.allow_filesystem_writes();
+        policy.allow_gpu_device_operations();
+        policy.allow_executable_memory_mappings();
+    } else {
+        policy.refuse_writable_file_opens();
+        policy.allow_memory_without_executable_mappings();
+    }
     TRY(policy.install());
 
     return {};

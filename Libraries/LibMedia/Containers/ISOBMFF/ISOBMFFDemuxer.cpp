@@ -270,6 +270,20 @@ AK::Duration ISOBMFFDemuxer::select_fast_seek_target_for_track(Track const& trac
     return point.value()->sample.presentation_timestamp;
 }
 
+Optional<AK::Duration> ISOBMFFDemuxer::next_keyframe_timestamp_for_track(Track const& track, AK::Duration after_timestamp)
+{
+    auto cursor = m_stream->create_cursor();
+    cursor->set_is_blocking(false);
+    auto target = after_timestamp + AK::Duration::from_nanoseconds(1);
+    auto point = find_seek_point(move(cursor), track, target, SeekMode::FastAfter);
+    if (point.is_error() || !point.value().has_value())
+        return {};
+    auto timestamp = point.value()->sample.presentation_timestamp;
+    if (timestamp <= after_timestamp)
+        return {};
+    return timestamp;
+}
+
 DecoderErrorOr<DemuxerSeekResult> ISOBMFFDemuxer::seek_to_most_recent_keyframe(Track const& track, AK::Duration target, DemuxerSeekOptions options)
 {
     auto& status = status_for_track(track);

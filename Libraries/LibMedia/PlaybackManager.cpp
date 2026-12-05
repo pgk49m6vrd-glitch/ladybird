@@ -290,6 +290,7 @@ void PlaybackManager::set_up_producers()
             dispatch_error(move(error));
         });
         video_track_data.producer->set_read_unblocked_handler(create_read_unblocked_handler());
+        video_track_data.producer->set_time_reader(m_time_reader);
     }
 
     for (auto const& audio_track_data : m_audio_track_datas) {
@@ -509,6 +510,7 @@ void PlaybackManager::set_clock(NonnullRefPtr<MediaClock> const& clock)
     for (auto& live_source : m_live_sources)
         live_source->set_time_reader(m_time_reader);
     for (auto& track_data : m_video_track_datas) {
+        track_data.producer->set_time_reader(m_time_reader);
         if (!track_data.video_sink)
             continue;
         track_data.video_sink->set_time_reader(m_time_reader);

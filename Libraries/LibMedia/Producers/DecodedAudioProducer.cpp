@@ -445,8 +445,8 @@ void DecodedAudioProducer::ThreadData::invoke_on_main_thread_while_locked(Invoke
 
 void DecodedAudioProducer::ThreadData::queue_block(AudioBlock const& block)
 {
-    // FIXME: Specify trailing samples in the demuxer, and drop them here or in the audio decoder implementation.
-
+    // Leading and trailing discard intervals are populated by the demuxers on CodedFrame
+    // and dropped inside the audio decoder implementations via AudioDiscardIntervals.
     VERIFY(!block.is_empty());
     m_queue.enqueue({ block });
     VERIFY(!m_queue.tail().block.is_empty());

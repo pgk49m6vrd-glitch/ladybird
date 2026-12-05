@@ -1190,6 +1190,10 @@ DecoderErrorOr<Block> Reader::parse_block_group(Streamer& streamer, AK::Duration
             TRY(parse_or_skip_block_additions(streamer, block));
             break;
         }
+        case DISCARD_PADDING_ID: {
+            block.set_discard_padding(AK::Duration::from_nanoseconds(TRY(streamer.read_i64())));
+            break;
+        }
         default:
             TRY(streamer.read_unknown_element());
             break;
@@ -1223,6 +1227,12 @@ DecoderErrorOr<Block> Reader::parse_block_group(Streamer& streamer, AK::Duration
             block.set_duration(AK::Duration::from_nanoseconds(duration_nanoseconds));
         } else {
             set_block_duration_to_default(block, context);
+            // Without an explicit BlockDuration, the duration reflects the full decoded packet, so subtract
+            // DiscardPadding to obtain the playable duration (explicit BlockDuration is already post-discard).
+            if (auto discard_padding = block.discard_padding(); discard_padding.has_value() && block.duration().has_value()) {
+                auto abs_discard = *discard_padding >= AK::Duration::zero() ? *discard_padding : AK::Duration::zero() - *discard_padding;
+                block.set_duration(max(AK::Duration::zero(), *block.duration() - abs_discard));
+            }
         }
     }
 

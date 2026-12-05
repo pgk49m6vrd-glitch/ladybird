@@ -145,6 +145,20 @@ AK::Duration MatroskaDemuxer::select_fast_seek_target_for_track(Track const& tra
     return points[after_index].timestamp;
 }
 
+Optional<AK::Duration> MatroskaDemuxer::next_keyframe_timestamp_for_track(Track const& track, AK::Duration after_timestamp)
+{
+    auto cue_points = m_reader.cue_points_for_track(track.identifier());
+    if (!cue_points.has_value() || cue_points->is_empty())
+        return {};
+    auto const& points = cue_points.value();
+    auto index = Reader::find_cue_point_index_at_or_before(points, m_reader.duration(), after_timestamp);
+    while (index < points.size() && points[index].timestamp <= after_timestamp)
+        ++index;
+    if (index >= points.size())
+        return {};
+    return points[index].timestamp;
+}
+
 DecoderErrorOr<DemuxerSeekResult> MatroskaDemuxer::seek_to_most_recent_keyframe(Track const& track, AK::Duration timestamp, DemuxerSeekOptions options)
 {
     auto& track_status = get_track_status(track);
@@ -196,11 +210,25 @@ DecoderErrorOr<CodedFrame> MatroskaDemuxer::get_next_sample_for_track(Track cons
         codec_configuration = DECODER_TRY_ALLOC(FixedArray<u8>::create(track_entry->codec_private_data()));
     }
 
+    auto frame_index = status.frame_index++;
+    auto frame_count = status.frames.size();
     auto timestamp = status.block->timestamp().value();
     auto duration = status.block->duration().value_or(AK::Duration::zero());
+    auto leading_discard = AK::Duration::zero();
+    auto trailing_discard = AK::Duration::zero();
+    if (auto discard_padding = status.block->discard_padding(); discard_padding.has_value()) {
+        if (*discard_padding > AK::Duration::zero() && frame_index + 1 == frame_count) {
+            trailing_discard = *discard_padding;
+        } else if (*discard_padding < AK::Duration::zero() && frame_index == 0) {
+            leading_discard = AK::Duration::zero() - *discard_padding;
+            timestamp += leading_discard;
+        }
+    }
     auto flags = status.block->only_keyframes() ? FrameFlags::Keyframe : FrameFlags::None;
 
-    CodedFrame frame { codec_id, timestamp, timestamp, duration, flags, move(status.frames[status.frame_index++]), move(codec_configuration) };
+    CodedFrame frame { codec_id, timestamp, timestamp, duration, flags, move(status.frames[frame_index]), move(codec_configuration) };
+    frame.set_leading_discard(leading_discard);
+    frame.set_trailing_discard(trailing_discard);
     frame.set_maximum_scene_luminance(status.block->maximum_scene_luminance());
     return frame;
 }

@@ -70,6 +70,7 @@ private:
     };
 
     Optional<MediaSegment> m_current_media_segment;
+    Optional<Media::ISOBMFF::FileType> m_initialization_file_type;
 
     Optional<AK::Duration> m_duration;
     OrderedHashMap<u32, NonnullRefPtr<Media::ISOBMFF::TrackEntry>> m_track_entries;

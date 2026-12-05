@@ -89,6 +89,7 @@ public:
 
     void add_coded_frame(Media::Track const&, Media::CodedFrame);
     void carry_codec_configuration_of_dropped_frame(Media::Track const&, Media::CodedFrame const&);
+    void handle_overlapping_coded_frame(Media::Track const&, AK::Duration presentation_timestamp);
     void remove_coded_frames_and_dependants_in_range(Media::Track const&, AK::Duration start, AK::Duration end);
     Optional<AK::Duration> remove_coded_frames_and_dependants_in_range_returning_presentation_timestamp_at(Media::Track const&, AK::Duration start, AK::Duration end, Optional<AK::Duration> last_decode_timestamp);
 
@@ -111,6 +112,7 @@ public:
     virtual Media::DecoderErrorOr<Optional<Media::Track>> get_preferred_track_for_type(Media::TrackType) override;
     virtual Media::DecoderErrorOr<Media::CodedFrame> get_next_sample_for_track(Media::Track const&) override;
     virtual AK::Duration select_fast_seek_target_for_track(Media::Track const&, AK::Duration target, Media::SeekMode) override;
+    virtual Optional<AK::Duration> next_keyframe_timestamp_for_track(Media::Track const&, AK::Duration after_timestamp) override;
     virtual Media::DecoderErrorOr<Media::DemuxerSeekResult> seek_to_most_recent_keyframe(Media::Track const&, AK::Duration, Media::DemuxerSeekOptions) override;
     virtual Media::DecoderErrorOr<AK::Duration> duration_of_track(Media::Track const&) override;
     virtual Media::DecoderErrorOr<AK::Duration> total_duration() override;

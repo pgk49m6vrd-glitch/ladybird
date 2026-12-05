@@ -393,6 +393,9 @@ public:
     // The brightest light in the scene in cd/m², from HDR10+ carried alongside the block.
     Optional<float> maximum_scene_luminance() const { return m_maximum_scene_luminance; }
     void set_maximum_scene_luminance(Optional<float> luminance) { m_maximum_scene_luminance = luminance; }
+    // Duration in nanoseconds to discard from the end (if positive) or start (if negative) of the block.
+    Optional<AK::Duration> discard_padding() const { return m_discard_padding; }
+    void set_discard_padding(Optional<AK::Duration> discard_padding) { m_discard_padding = discard_padding; }
     size_t data_position() const { return m_data_position; }
     size_t data_size() const { return m_data_size; }
     void set_data(size_t position, size_t size)
@@ -410,6 +413,7 @@ private:
     Lacing m_lacing { None };
     bool m_discardable { true };
     Optional<float> m_maximum_scene_luminance;
+    Optional<AK::Duration> m_discard_padding;
     size_t m_data_position { 0 };
     size_t m_data_size { 0 };
 };

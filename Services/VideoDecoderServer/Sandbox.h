@@ -18,6 +18,6 @@ namespace VideoDecoderServer {
 [[nodiscard]] ErrorOr<void> restrict_filesystem(bool allow_gpu_driver);
 #endif
 
-[[nodiscard]] ErrorOr<void> apply_sandbox(StringView mach_server_name);
+[[nodiscard]] ErrorOr<void> apply_sandbox(StringView mach_server_name, bool allow_gpu_driver);
 
 }

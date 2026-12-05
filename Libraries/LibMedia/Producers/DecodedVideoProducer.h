@@ -20,6 +20,7 @@
 #include <LibMedia/Export.h>
 #include <LibMedia/Forward.h>
 #include <LibMedia/IncrementallyPopulatedStream.h>
+#include <LibMedia/MediaTime.h>
 #include <LibMedia/Producers/VideoProducer.h>
 #include <LibMedia/SeekMode.h>
 #include <LibMedia/SynchronizedWakeHandler.h>
@@ -66,6 +67,7 @@ public:
     void set_read_unblocked_handler(Function<void()>);
     // Callable from any thread.
     void set_checkpoint(PipelineCheckpoint);
+    void set_time_reader(MediaTimeReader);
 
     AK::Duration select_fast_seek_target(AK::Duration timestamp, SeekMode);
     virtual void seek(AK::Duration timestamp, InvalidateHeldData = InvalidateHeldData::No) override;
@@ -103,6 +105,7 @@ private:
         AK::Duration select_fast_seek_target(AK::Duration target, SeekMode) const;
         void set_read_unblocked_handler(Function<void()>);
         void set_checkpoint(PipelineCheckpoint);
+        void set_time_reader(MediaTimeReader);
 
         void register_decode_thread();
         void wait_for_start();
@@ -178,6 +181,7 @@ private:
             AK::Duration earliest_target_reachable_without_moving_demuxer;
         };
         Optional<FramePassedByDecoder> m_latest_frame_passed_by_decoder;
+        Optional<MediaTimeReader> m_time_reader;
 
         FrameQueue m_queue;
         RefPtr<VideoFrame> m_last_queued_frame;

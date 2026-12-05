@@ -395,6 +395,16 @@ Media::DecoderErrorOr<ParseMediaSegmentResult> WebMByteStreamParser::parse_media
                         codec_configuration = MUST(FixedArray<u8>::create(codec_initialization_data_for_track(block.track_number())));
 
                     auto frame_timestamp = block.timestamp().value() + AK::Duration::from_nanoseconds(frame_duration.to_nanoseconds() * static_cast<i64>(i));
+                    auto leading_discard = AK::Duration::zero();
+                    auto trailing_discard = AK::Duration::zero();
+                    if (auto discard_padding = block.discard_padding(); discard_padding.has_value()) {
+                        if (*discard_padding > AK::Duration::zero() && i + 1 == frame_count) {
+                            trailing_discard = *discard_padding;
+                        } else if (*discard_padding < AK::Duration::zero() && i == 0) {
+                            leading_discard = AK::Duration::zero() - *discard_padding;
+                            frame_timestamp += leading_discard;
+                        }
+                    }
                     auto coded_frame = Media::CodedFrame(
                         codec_id_for_track(block.track_number()),
                         frame_timestamp,
@@ -403,6 +413,8 @@ Media::DecoderErrorOr<ParseMediaSegmentResult> WebMByteStreamParser::parse_media
                         block.only_keyframes() ? Media::FrameFlags::Keyframe : Media::FrameFlags::None,
                         move(frames[i]),
                         move(codec_configuration));
+                    coded_frame.set_leading_discard(leading_discard);
+                    coded_frame.set_trailing_discard(trailing_discard);
                     coded_frame.set_maximum_scene_luminance(block.maximum_scene_luminance());
                     result.coded_frames.append({
                         .track_number = block.track_number(),

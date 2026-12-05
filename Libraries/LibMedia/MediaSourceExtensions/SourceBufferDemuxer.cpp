@@ -512,6 +512,80 @@ size_t SourceBufferDemuxer::erase_frames_and_dependants(TrackData& data, size_t 
     return saturating_sub(total_bytes_before_erasing, data.total_bytes);
 }
 
+void SourceBufferDemuxer::handle_overlapping_coded_frame(Media::Track const& track, AK::Duration presentation_timestamp)
+{
+    MutexLocker locker { m_mutex };
+    auto& data = track_data(track);
+
+    for (size_t run_index = data.runs.size(); run_index-- > 0;) {
+        auto& run = data.runs[run_index];
+        if (run.presentation_end <= presentation_timestamp || run.presentation_start > presentation_timestamp)
+            continue;
+
+        for (size_t frame_index = 0; frame_index < run.frames.size(); ++frame_index) {
+            auto& frame = run.frames[frame_index];
+            auto frame_start = frame.presentation_timestamp();
+            auto frame_end = frame_start + frame.duration();
+            if (presentation_timestamp < frame_start || presentation_timestamp >= frame_end)
+                continue;
+
+            switch (track.type()) {
+            case Media::TrackType::Audio: {
+                if (presentation_timestamp == frame_start) {
+                    erase_frames_and_dependants(data, run_index, frame_index, 1);
+                } else {
+                    auto trimmed_duration = frame_end - presentation_timestamp;
+                    auto old_duration = frame.duration();
+                    auto new_duration = presentation_timestamp - frame_start;
+                    frame.set_duration(new_duration);
+                    frame.set_trailing_discard(frame.trailing_discard() + trimmed_duration);
+                    if (old_duration == data.maximum_frame_duration)
+                        decrement_frames_with_maximum_duration(data, 1);
+                    count_frame_duration(data, new_duration);
+                    if (data.highest_delivered_presentation_end.has_value() && frame_start < data.highest_delivered_presentation_end.value())
+                        m_frame_intervals_to_invalidate.append({ presentation_timestamp, frame_end });
+                    recalculate_run_bounds(run);
+                    data.track_buffer_ranges_need_rebuild = true;
+                }
+                restore_run_order(data);
+                buffered_data_changed_while_locked();
+                return;
+            }
+            case Media::TrackType::Video: {
+                auto remove_window_timestamp = frame_start + AK::Duration::from_microseconds(1);
+                if (presentation_timestamp >= frame_start && presentation_timestamp < remove_window_timestamp) {
+                    erase_frames_and_dependants(data, run_index, frame_index, 1);
+                    restore_run_order(data);
+                    buffered_data_changed_while_locked();
+                }
+                return;
+            }
+            case Media::TrackType::Subtitles: {
+                if (presentation_timestamp == frame_start) {
+                    erase_frames_and_dependants(data, run_index, frame_index, 1);
+                } else {
+                    auto old_duration = frame.duration();
+                    auto new_duration = presentation_timestamp - frame_start;
+                    frame.set_duration(new_duration);
+                    if (old_duration == data.maximum_frame_duration)
+                        decrement_frames_with_maximum_duration(data, 1);
+                    count_frame_duration(data, new_duration);
+                    if (data.highest_delivered_presentation_end.has_value() && frame_start < data.highest_delivered_presentation_end.value())
+                        m_frame_intervals_to_invalidate.append({ presentation_timestamp, frame_end });
+                    recalculate_run_bounds(run);
+                    data.track_buffer_ranges_need_rebuild = true;
+                }
+                restore_run_order(data);
+                buffered_data_changed_while_locked();
+                return;
+            }
+            default:
+                return;
+            }
+        }
+    }
+}
+
 void SourceBufferDemuxer::remove_coded_frames_and_dependants_in_range(Media::Track const& track, AK::Duration start, AK::Duration end)
 {
     (void)remove_coded_frames_and_dependants_in_range_returning_presentation_timestamp_at(track, start, end, {});
@@ -991,6 +1065,25 @@ AK::Duration SourceBufferDemuxer::select_fast_seek_target_for_track(Media::Track
         }
     }
     return best_timestamp.value_or(target);
+}
+
+Optional<AK::Duration> SourceBufferDemuxer::next_keyframe_timestamp_for_track(Media::Track const& track, AK::Duration after_timestamp)
+{
+    MutexLocker locker { m_mutex };
+
+    Optional<AK::Duration> best_timestamp;
+    for (auto const& run : track_data(track).runs) {
+        if (run.highest_presentation_start <= after_timestamp)
+            continue;
+        for (auto const& frame : run.frames) {
+            if (!frame.is_keyframe())
+                continue;
+            auto timestamp = frame.presentation_timestamp();
+            if (timestamp > after_timestamp && (!best_timestamp.has_value() || timestamp < best_timestamp.value()))
+                best_timestamp = timestamp;
+        }
+    }
+    return best_timestamp;
 }
 
 bool SourceBufferDemuxer::move_cursor_to_presentation_time_while_locked(TrackData const& data, Cursor& cursor, AK::Duration timestamp)

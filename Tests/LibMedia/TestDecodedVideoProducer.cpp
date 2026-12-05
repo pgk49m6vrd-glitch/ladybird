@@ -71,6 +71,7 @@ public:
     }
 
     virtual AK::Duration select_fast_seek_target_for_track(Media::Track const& track, AK::Duration target, Media::SeekMode mode) override { return m_inner->select_fast_seek_target_for_track(track, target, mode); }
+    virtual Optional<AK::Duration> next_keyframe_timestamp_for_track(Media::Track const& track, AK::Duration after_timestamp) override { return m_inner->next_keyframe_timestamp_for_track(track, after_timestamp); }
     virtual Media::DecoderErrorOr<Media::DemuxerSeekResult> seek_to_most_recent_keyframe(Media::Track const& track, AK::Duration timestamp, Media::DemuxerSeekOptions options) override
     {
         m_seek_is_expected.store(false);

@@ -10,7 +10,7 @@
 
 namespace VideoDecoderServer {
 
-ErrorOr<void> apply_sandbox(StringView mach_server_name)
+ErrorOr<void> apply_sandbox(StringView mach_server_name, bool)
 {
     TRY(Sandbox::configure_runtime());
 

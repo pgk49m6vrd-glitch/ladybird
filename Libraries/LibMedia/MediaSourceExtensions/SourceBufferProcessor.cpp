@@ -667,12 +667,21 @@ void SourceBufferProcessor::run_coded_frame_processing(Vector<DemuxedCodedFrame>
             track_buffer.set_need_random_access_point_flag(false);
         }
 
-        // FIXME: 11. Let spliced audio frame be an unset variable for holding audio splice information
+        // 11. Let spliced audio frame be an unset variable for holding audio splice information.
+        // 12. Let spliced timed text frame be an unset variable for holding timed text splice information.
+        // NB: Audio and timed text splicing operate directly on the overlapped frame in track buffer (via
+        //     trailing_discard for audio and duration truncation for timed text) so compressed frames remain
+        //     contiguous without decode-and-reencode.
 
-        // FIXME: 12. Let spliced timed text frame be an unset variable for holding timed text splice information
-
-        // FIXME: 13. If last decode timestamp for track buffer is unset and presentation timestamp falls within
-        //            the presentation interval of a coded frame in track buffer, then run the following steps:
+        // 13. If last decode timestamp for track buffer is unset and presentation timestamp falls within
+        //     the presentation interval of a coded frame in track buffer, then run the following steps:
+        //     1. Let overlapped frame be the coded frame in track buffer that matches the condition above.
+        //     2. If track buffer contains audio coded frames: run the audio splice frame algorithm.
+        //     3. If track buffer contains video coded frames: remove overlapped frame and its dependants if
+        //        presentation timestamp is within 1 microsecond of overlapped frame's presentation timestamp.
+        //     4. If track buffer contains timed text coded frames: run the text splice frame algorithm.
+        if (!track_buffer.last_decode_timestamp().has_value())
+            demuxer.handle_overlapping_coded_frame(track, presentation_timestamp);
 
         // 14. Remove existing coded frames in track buffer:
         auto highest_end_timestamp = track_buffer.highest_end_timestamp();

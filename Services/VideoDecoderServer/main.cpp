@@ -108,11 +108,14 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
         TRY(VideoDecoderServer::restrict_filesystem(gpu_device_identity.has_value()));
 #endif
 
+    bool has_gpu_device = false;
 #ifdef USE_VULKAN_DMABUF_IMAGES
     // The driver loads before the rest of the sandbox applies. Without a device, the GPU's decoders go unused.
     if (gpu_device_identity.has_value()) {
         if (auto result = Media::VulkanVideoDevice::create_for_process(*gpu_device_identity); result.is_error())
             warnln("Could not create a Vulkan device for decoding video: {}", result.error());
+        else
+            has_gpu_device = true;
     }
 #endif
 
@@ -125,7 +128,7 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     }
 
     if (!disable_sandbox)
-        TRY(VideoDecoderServer::apply_sandbox(mach_server_name));
+        TRY(VideoDecoderServer::apply_sandbox(mach_server_name, has_gpu_device));
 
     auto client = TRY(IPC::take_over_accepted_client_from_system_server<VideoDecoderServer::ControlConnection>(mach_server_name, hosted_decoders));
 

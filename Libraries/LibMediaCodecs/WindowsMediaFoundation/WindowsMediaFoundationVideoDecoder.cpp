@@ -22,6 +22,7 @@
 #include <LibMediaCodecs/WindowsMediaFoundation/WindowsMediaFoundation.h>
 #include <LibMediaCodecs/WindowsMediaFoundation/WindowsMediaFoundationVideoDecoder.h>
 #include <LibThreading/Thread.h>
+#include <d3d11.h>
 
 namespace Media::WindowsMediaFoundation {
 
@@ -178,11 +179,49 @@ bool output_subtype_is_usable(GUID const& subtype)
     return subtype == MFVideoFormat_NV12 || subtype == MFVideoFormat_P010;
 }
 
-DecoderErrorOr<void> wait_until_decoded(IMFSample&)
+DecoderErrorOr<void> wait_until_decoded(IMFSample& sample)
 {
-    // FIXME: Software decoding produces output synchronously from ProcessOutput. Hardware will require waiting for
-    //        a signal that the output buffer is ready to consume.
-    return {};
+    // Software decoding produces output synchronously from ProcessOutput. Hardware decoders return samples backed
+    // by an IMFDXGIBuffer on a Direct3D 11 device; synchronize on a D3D11 event query before reading the surface.
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(sample.GetBufferByIndex(0, &buffer)) || !buffer)
+        return {};
+
+    ComPtr<IMFDXGIBuffer> dxgi_buffer;
+    if (FAILED(buffer.As(&dxgi_buffer)) || !dxgi_buffer)
+        return {};
+
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(dxgi_buffer->GetResource(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(texture.GetAddressOf()))) || !texture)
+        return {};
+
+    ComPtr<ID3D11Device> device;
+    texture->GetDevice(&device);
+    if (!device)
+        return {};
+
+    ComPtr<ID3D11DeviceContext> device_context;
+    device->GetImmediateContext(&device_context);
+    if (!device_context)
+        return {};
+
+    D3D11_QUERY_DESC query_description {};
+    query_description.Query = D3D11_QUERY_EVENT;
+    ComPtr<ID3D11Query> query;
+    auto hr = device->CreateQuery(&query_description, &query);
+    if (FAILED(hr) || !query)
+        return DecoderError::format(DecoderErrorCategory::Unknown, "Failed to create D3D11 decode completion query: {:#x}", static_cast<u32>(hr));
+
+    device_context->End(query.Get());
+    device_context->Flush();
+    while (true) {
+        hr = device_context->GetData(query.Get(), nullptr, 0, 0);
+        if (hr == S_OK)
+            return {};
+        if (hr != S_FALSE)
+            return DecoderError::format(DecoderErrorCategory::Unknown, "Failed waiting for Media Foundation hardware decode: {:#x}", static_cast<u32>(hr));
+        Sleep(1);
+    }
 }
 
 DecoderErrorOr<void> append_annex_b_nal_unit(ByteBuffer& buffer, ReadonlyBytes nal_unit)

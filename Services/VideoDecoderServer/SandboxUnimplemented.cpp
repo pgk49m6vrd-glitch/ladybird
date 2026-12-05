@@ -8,7 +8,7 @@
 
 namespace VideoDecoderServer {
 
-ErrorOr<void> apply_sandbox(StringView)
+ErrorOr<void> apply_sandbox(StringView, bool)
 {
     return {};
 }
