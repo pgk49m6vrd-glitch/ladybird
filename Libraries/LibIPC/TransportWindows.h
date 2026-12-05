@@ -47,7 +47,7 @@ public:
     };
     static ErrorOr<Paired> create_paired();
     static ErrorOr<NonnullOwnPtr<TransportWindows>> from_socket(NonnullOwnPtr<Core::LocalSocket>);
-    static ErrorOr<NonnullOwnPtr<TransportWindows>> adopt_fd(int handle);
+    static ErrorOr<NonnullOwnPtr<TransportWindows>> adopt_fd(int handle, ByteBuffer unprocessed_bytes = {}, Vector<Attachment> unprocessed_attachments = {});
 
     ~TransportWindows();
 
@@ -69,11 +69,10 @@ public:
 
     void interrupt_wait_until_readable();
 
-    // Both are no-ops here: post_message() writes to the pipe before it returns, and the read path below reads the
-    // pipe itself, so neither direction has a queue that can lag behind another transport.
-    // FIXME: Once an observer has started an IO thread, the pipe can hold messages that it has not queued yet.
+    // post_message() writes synchronously to the pipe before returning, so flush() is a no-op.
     void flush() { }
-    void wait_until_incoming_is_current() { }
+    // Wait until everything the peer has already sent has been taken into the incoming queue.
+    void wait_until_incoming_is_current();
 
     ErrorOr<void> post_message(MessageDataType, Vector<Attachment>& attachments);
 
@@ -105,12 +104,12 @@ private:
         Failed,
     };
 
-    TransportWindows(int handle, Kind);
+    TransportWindows(int handle, Kind, ByteBuffer unprocessed_bytes);
 
     ErrorOr<void> transfer(ReadonlyBytes);
     ErrorOr<size_t> write_some(ReadonlyBytes);
     ReadOutcome read_some_without_waiting(Bytes, size_t& bytes_read);
-    bool wait_until_readable_or_signaled(void* event, Optional<MonotonicTime> deadline = {});
+    bool wait_until_readable_or_signaled(ReadonlySpan<void*> events, Optional<MonotonicTime> deadline = {});
     ShouldShutdown read_and_parse_messages(Function<void(NonnullOwnPtr<Message>)>&&);
     void stop_watching();
 
@@ -138,10 +137,13 @@ private:
     void* m_interrupt_event { nullptr };
     void* m_incoming_event { nullptr };
     void* m_io_thread_stop_event { nullptr };
+    void* m_drain_request_event { nullptr };
+    void* m_drain_done_event { nullptr };
 
     // Only there once an observer is set. The IO thread is then the only reader of the handle and of m_unprocessed_bytes.
     RefPtr<Threading::Thread> m_io_thread;
     bool m_io_thread_has_stopped { false };
+    Mutex m_drain_mutex;
     RefPtr<Core::WeakEventLoopReference> m_owner_event_loop;
     RefPtr<ReadHookRelay> m_read_hook_relay;
 

@@ -109,7 +109,7 @@ public:
         bool m_is_opaque { false };
     };
 
-    // FIXME: We should get rid of the default constructor, all URLs should be constructed through the Parser.
+    // Constructs an empty sentinel URL for value types and IPC-decoded structs before parsing.
     URL() = default;
 
     StringView scheme() const { return view(0, m_components.scheme_end); }

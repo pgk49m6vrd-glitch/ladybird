@@ -101,7 +101,7 @@ ErrorOr<NonnullOwnPtr<TransportWindows>> TransportWindows::from_socket(NonnullOw
     return adopt_fd(TRY(socket->release_fd()));
 }
 
-ErrorOr<NonnullOwnPtr<TransportWindows>> TransportWindows::adopt_fd(int handle)
+ErrorOr<NonnullOwnPtr<TransportWindows>> TransportWindows::adopt_fd(int handle, ByteBuffer unprocessed_bytes, [[maybe_unused]] Vector<Attachment> unprocessed_attachments)
 {
     if (handle == -1)
         return Error::from_errno(EBADF);
@@ -111,12 +111,13 @@ ErrorOr<NonnullOwnPtr<TransportWindows>> TransportWindows::adopt_fd(int handle)
         if (ioctlsocket(handle, FIONBIO, &non_blocking) == SOCKET_ERROR)
             return Error::from_windows_error();
     }
-    return adopt_own(*new TransportWindows(handle, kind));
+    return adopt_own(*new TransportWindows(handle, kind, move(unprocessed_bytes)));
 }
 
-TransportWindows::TransportWindows(int handle, Kind kind)
+TransportWindows::TransportWindows(int handle, Kind kind, ByteBuffer unprocessed_bytes)
     : m_handle(handle)
     , m_kind(kind)
+    , m_unprocessed_bytes(move(unprocessed_bytes))
     , m_handle_broker_channel(get_random<HandleBrokerChannel>())
     , m_interrupt_event(create_manual_reset_event())
 {
@@ -125,7 +126,7 @@ TransportWindows::TransportWindows(int handle, Kind kind)
 TransportWindows::~TransportWindows()
 {
     close();
-    for (auto* event : { m_interrupt_event, m_incoming_event, m_io_thread_stop_event }) {
+    for (auto* event : { m_interrupt_event, m_incoming_event, m_io_thread_stop_event, m_drain_request_event, m_drain_done_event }) {
         if (event)
             CloseHandle(event);
     }
@@ -193,6 +194,8 @@ void TransportWindows::start_io_thread()
 {
     m_incoming_event = create_manual_reset_event();
     m_io_thread_stop_event = create_manual_reset_event();
+    m_drain_request_event = create_manual_reset_event();
+    m_drain_done_event = create_manual_reset_event();
     m_read_hook_relay = adopt_ref(*new ReadHookRelay);
     m_read_hook_relay->transport = this;
     m_owner_event_loop = Core::EventLoop::current_weak();
@@ -217,32 +220,51 @@ void TransportWindows::stop_io_thread()
 
 intptr_t TransportWindows::io_thread_loop()
 {
+    // Unblock any thread waiting on wait_until_incoming_is_current() when the IO thread exits.
+    ScopeGuard signal_drain_on_exit = [this] {
+        if (m_drain_done_event)
+            SetEvent(m_drain_done_event);
+    };
+
+    void* wake_events[] = { m_io_thread_stop_event, m_drain_request_event };
+
     // NB: A pipe that holds data stays readable while this end is closing, so that alone must end the loop.
     while (m_is_open.load(AK::MemoryOrder::memory_order_relaxed)) {
-        if (!wait_until_readable_or_signaled(m_io_thread_stop_event))
-            return 0;
+        bool const drain_requested_before_wait = WaitForSingleObject(m_drain_request_event, 0) == WAIT_OBJECT_0;
+        if (!drain_requested_before_wait) {
+            (void)wait_until_readable_or_signaled({ wake_events, 2 });
+            if (WaitForSingleObject(m_io_thread_stop_event, 0) == WAIT_OBJECT_0)
+                return 0;
+        }
+
+        bool const drain_requested = drain_requested_before_wait || WaitForSingleObject(m_drain_request_event, 0) == WAIT_OBJECT_0;
 
         Vector<NonnullOwnPtr<Message>> batch;
         auto should_shutdown = read_and_parse_messages([&](NonnullOwnPtr<Message> message) {
             batch.append(move(message));
         });
         bool const has_ended = should_shutdown == ShouldShutdown::Yes;
-        if (batch.is_empty() && !has_ended)
-            continue;
 
-        for (auto const& message : batch)
-            notify_incoming_message_observer(message->bytes.bytes());
-        if (has_ended)
-            notify_incoming_message_observer({});
-
-        {
-            MutexLocker locker(m_incoming_mutex);
-            m_incoming_messages.extend(move(batch));
+        if (!batch.is_empty() || has_ended) {
+            for (auto const& message : batch)
+                notify_incoming_message_observer(message->bytes.bytes());
             if (has_ended)
-                m_incoming_has_ended = true;
-            SetEvent(m_incoming_event);
+                notify_incoming_message_observer({});
+
+            {
+                MutexLocker locker(m_incoming_mutex);
+                m_incoming_messages.extend(move(batch));
+                if (has_ended)
+                    m_incoming_has_ended = true;
+                SetEvent(m_incoming_event);
+            }
+            notify_read_hook();
         }
-        notify_read_hook();
+
+        if (drain_requested) {
+            ResetEvent(m_drain_request_event);
+            SetEvent(m_drain_done_event);
+        }
 
         if (has_ended)
             return 0;
@@ -282,7 +304,7 @@ void TransportWindows::close_after_sending_all_pending_messages()
     close();
 }
 
-// Returns false if the event was signaled first.
+// Returns false if any of the wake events was signaled first.
 static DWORD milliseconds_until(Optional<MonotonicTime> deadline)
 {
     if (!deadline.has_value())
@@ -294,10 +316,22 @@ static DWORD milliseconds_until(Optional<MonotonicTime> deadline)
     return static_cast<DWORD>(min<i64>(remaining.to_milliseconds() + 1, INFINITE - 1));
 }
 
-bool TransportWindows::wait_until_readable_or_signaled(HANDLE event, Optional<MonotonicTime> deadline)
+bool TransportWindows::wait_until_readable_or_signaled(ReadonlySpan<void*> wake_events, Optional<MonotonicTime> deadline)
 {
+    VERIFY(wake_events.size() <= 3);
+
+    auto any_wake_event_signaled = [&] {
+        for (auto* wake_event : wake_events) {
+            if (WaitForSingleObject(wake_event, 0) == WAIT_OBJECT_0)
+                return true;
+        }
+        return false;
+    };
+
     if (m_kind == Kind::Socket) {
         for (;;) {
+            if (any_wake_event_signaled())
+                return false;
             WSAPOLLFD poll_fd {
                 .fd = static_cast<SOCKET>(m_handle),
                 .events = POLLRDNORM,
@@ -307,7 +341,7 @@ bool TransportWindows::wait_until_readable_or_signaled(HANDLE event, Optional<Mo
             VERIFY(result != SOCKET_ERROR);
             if (result > 0)
                 return true;
-            if (WaitForSingleObject(event, 0) == WAIT_OBJECT_0)
+            if (any_wake_event_signaled())
                 return false;
             if (deadline.has_value() && MonotonicTime::now() >= *deadline)
                 return false;
@@ -321,8 +355,14 @@ bool TransportWindows::wait_until_readable_or_signaled(HANDLE event, Optional<Mo
         return true;
     if (GetLastError() != ERROR_IO_PENDING)
         return true;
-    HANDLE events[] = { operation.event(), event };
-    if (WaitForMultipleObjects(2, events, FALSE, milliseconds_until(deadline)) == WAIT_OBJECT_0)
+
+    HANDLE wait_handles[4] {};
+    wait_handles[0] = operation.event();
+    for (size_t i = 0; i < wake_events.size(); ++i)
+        wait_handles[i + 1] = wake_events[i];
+    auto const wait_count = static_cast<DWORD>(1 + wake_events.size());
+
+    if (WaitForMultipleObjects(wait_count, wait_handles, FALSE, milliseconds_until(deadline)) == WAIT_OBJECT_0)
         return true;
 
     // The read must have stopped writing to the OVERLAPPED before it goes away.
@@ -338,9 +378,26 @@ void TransportWindows::wait_until_readable(Optional<MonotonicTime> deadline)
         HANDLE events[] = { m_incoming_event, m_interrupt_event };
         WaitForMultipleObjects(2, events, FALSE, milliseconds_until(deadline));
     } else {
-        (void)wait_until_readable_or_signaled(m_interrupt_event, deadline);
+        void* interrupt_events[] = { m_interrupt_event };
+        (void)wait_until_readable_or_signaled({ interrupt_events, 1 }, deadline);
     }
     ResetEvent(m_interrupt_event);
+}
+
+void TransportWindows::wait_until_incoming_is_current()
+{
+    if (!m_io_thread || m_io_thread_has_stopped)
+        return;
+
+    MutexLocker locker(m_drain_mutex);
+    if (!m_is_open.load(AK::MemoryOrder::memory_order_relaxed))
+        return;
+
+    ResetEvent(m_drain_done_event);
+    SetEvent(m_drain_request_event);
+
+    HANDLE events[] = { m_drain_done_event, m_io_thread_stop_event };
+    WaitForMultipleObjects(2, events, FALSE, INFINITE);
 }
 
 void TransportWindows::interrupt_wait_until_readable()
@@ -659,9 +716,10 @@ ErrorOr<TransportHandle> TransportWindows::release_for_transfer()
     stop_watching();
     if (m_handle == -1)
         return Error::from_errno(ENOTCONN);
-    // FIXME: Hand m_unprocessed_bytes to the new owner, as the transport of other platforms does. It holds the start
-    //        of a message whose rest stays in the pipe. Messages that an IO thread has queued are lost as well.
-    return TransportHandle { File::adopt_fd(exchange(m_handle, -1)) };
+    // Whole messages that the IO thread already queued stay in m_incoming_messages for the old owner to drain via
+    // read_as_many_messages_as_possible_without_blocking(), matching TransportSocket. Any partial message bytes read
+    // off the handle are handed to the new owner via TransportHandle.
+    return TransportHandle { File::adopt_fd(exchange(m_handle, -1)), move(m_unprocessed_bytes), {} };
 }
 
 }
