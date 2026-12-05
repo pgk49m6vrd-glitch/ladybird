@@ -35,10 +35,26 @@ static Response deserialize_as_a_page_load_strategy(JsonValue value)
 }
 
 static InterfaceMode default_interface_mode { InterfaceMode::Graphical };
+static Optional<bool> s_accept_insecure_tls;
 
 void set_default_interface_mode(InterfaceMode interface_mode)
 {
     default_interface_mode = interface_mode;
+}
+
+Optional<bool> accept_insecure_tls()
+{
+    return s_accept_insecure_tls;
+}
+
+void set_accept_insecure_tls(bool accept_insecure_certs)
+{
+    s_accept_insecure_tls = accept_insecure_certs;
+}
+
+void reset_accept_insecure_tls()
+{
+    s_accept_insecure_tls.clear();
 }
 
 static bool is_known_ladybird_capability(StringView name)
@@ -413,7 +429,7 @@ static JsonValue match_capabilities(JsonObject const& capabilities, SessionFlags
         // -> "acceptInsecureCerts"
         else if (name == "acceptInsecureCerts"sv) {
             // If accept insecure TLS flag is set and not equal to value, return success with data null.
-            if (value.as_bool())
+            if (auto flag = accept_insecure_tls(); flag.has_value() && *flag != value.as_bool())
                 return AK::Error::from_string_literal("acceptInsecureCerts");
         }
         // -> "proxy"

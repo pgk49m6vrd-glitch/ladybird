@@ -248,9 +248,35 @@ CURLcode configure_tls_handshake(CURL* handle)
     return set_cipher_suites(CURLOPT_SSL_CIPHER_LIST, CURLOPT_PROXY_SSL_CIPHER_LIST, cipher_suites.tls12);
 }
 
+static bool s_accept_insecure_certificates { false };
+
+bool accept_insecure_certificates()
+{
+    return s_accept_insecure_certificates;
+}
+
+void set_accept_insecure_certificates(bool enabled)
+{
+    s_accept_insecure_certificates = enabled;
+}
+
 CURLcode configure_certificate_verification(CURL* handle, AIACollector& collector)
 {
     if (auto result = configure_tls_handshake(handle); result != CURLE_OK)
+        return result;
+
+    if (s_accept_insecure_certificates) {
+        collector.checks_host_name = false;
+        if (auto result = curl_easy_setopt(handle, CURLOPT_SSL_VERIFYPEER, 0L); result != CURLE_OK)
+            return result;
+        if (auto result = curl_easy_setopt(handle, CURLOPT_SSL_VERIFYHOST, 0L); result != CURLE_OK)
+            return result;
+        if (auto result = curl_easy_setopt(handle, CURLOPT_SSL_CTX_FUNCTION, configure_ssl_context); result != CURLE_OK)
+            return result;
+        return curl_easy_setopt(handle, CURLOPT_SSL_CTX_DATA, nullptr);
+    }
+
+    if (auto result = curl_easy_setopt(handle, CURLOPT_SSL_VERIFYPEER, 1L); result != CURLE_OK)
         return result;
 
     // Exceptions may allow another host name, so our OpenSSL verifier must check names instead of curl.
@@ -276,7 +302,7 @@ CURLcode configure_ssl_context(CURL*, [[maybe_unused]] void* ssl_context, [[mayb
 #endif
 
     // Keep curl's verify mode: it sets SSL_VERIFY_NONE and checks the verification result once the handshake is done.
-    if (uses_openssl) {
+    if (uses_openssl && !s_accept_insecure_certificates) {
         auto* context = static_cast<SSL_CTX*>(ssl_context);
         SSL_CTX_set_verify(context, SSL_CTX_get_verify_mode(context), verify_server_certificate_has_subject_alt_name);
     }

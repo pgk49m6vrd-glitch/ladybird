@@ -100,6 +100,7 @@ public:
 
     // Makes every RequestServer of the session accept the certificate, including those launched later.
     void trust_certificate(BrowsingSession&, BrowsingSession::CertificateException const&);
+    void set_accept_insecure_certificates(BrowsingSession&, bool);
 
     void disk_cache_settings_changed();
     void dns_settings_changed();

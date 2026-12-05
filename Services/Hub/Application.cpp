@@ -127,11 +127,11 @@ Optional<WebView::ViewImplementation&> Application::active_web_view() const
     return WebView::ViewImplementation::find_view_by_id(*m_active_view_id);
 }
 
-Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* related_view) const
+Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML::ActivateTab activate_tab, WebView::ViewImplementation const* related_view, RefPtr<WebView::BrowsingSession> session) const
 {
     auto* ui = ConnectionFromUI::the();
     if (!ui)
-        return WebView::Application::open_blank_new_tab(activate_tab, related_view);
+        return WebView::Application::open_blank_new_tab(activate_tab, related_view, move(session));
 
     // NB: A tab opened for a page starts out like that page's view, with its privacy, whichever view is active by now.
     View::InitialState initial_state;
@@ -139,6 +139,10 @@ Optional<WebView::ViewImplementation&> Application::open_blank_new_tab(Web::HTML
         initial_state = static_cast<View const&>(*related_view).initial_state_for_related_view();
     else if (auto active_view = active_web_view(); active_view.has_value())
         initial_state = static_cast<View&>(*active_view).initial_state_for_related_view();
+    if (session) {
+        initial_state.is_private = session->is_private();
+        initial_state.session = move(session);
+    }
     auto& view = const_cast<Application&>(*this).create_view(move(initial_state));
     Optional<u64> source_view_id;
     if (related_view)

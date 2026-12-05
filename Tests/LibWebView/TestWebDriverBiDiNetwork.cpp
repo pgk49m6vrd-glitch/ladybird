@@ -59,3 +59,30 @@ TEST_CASE(a_network_event_ends_a_routed_block_only_for_the_interception_it_names
     EXPECT(!WebView::network_event_ends_routed_block("network.fetchError"sv, 7, 7));
     EXPECT(!WebView::network_event_ends_routed_block("network.beforeRequestSent"sv, 7, 7));
 }
+
+TEST_CASE(scoped_session_state_filters_user_context_headers_and_preload_scripts)
+{
+    Web::WebDriver::BiDiSessionState state;
+    state.is_active = true;
+    state.network_user_context_headers.set("default"_string, { { "X-Context", "default" } });
+    state.network_user_context_headers.set("ctx-1"_string, { { "X-Context", "ctx-1" } });
+    state.preload_scripts.append({ .id = "global"_string, .function_declaration = "() => {}"_string, .arguments = {}, .contexts = {}, .sandbox = {}, .user_contexts = {} });
+    state.preload_scripts.append({ .id = "default-only"_string, .function_declaration = "() => {}"_string, .arguments = {}, .contexts = {}, .sandbox = {}, .user_contexts = { "default"_string } });
+    state.preload_scripts.append({ .id = "ctx-1-only"_string, .function_declaration = "() => {}"_string, .arguments = {}, .contexts = {}, .sandbox = {}, .user_contexts = { "ctx-1"_string } });
+
+    auto ctx1_state = WebView::session_state_for_hosted_traversables(state, {}, "ctx-1"sv);
+    EXPECT_EQ(ctx1_state.network_user_context_headers.size(), 1u);
+    auto ctx1_headers = ctx1_state.network_user_context_headers.get("default"_string);
+    EXPECT(ctx1_headers.has_value());
+    EXPECT_EQ(ctx1_headers->size(), 1u);
+    EXPECT_EQ(ctx1_headers->first().value, "ctx-1"sv);
+    EXPECT_EQ(ctx1_state.preload_scripts.size(), 2u);
+    EXPECT_EQ(ctx1_state.preload_scripts[0].id, "global"sv);
+    EXPECT_EQ(ctx1_state.preload_scripts[1].id, "ctx-1-only"sv);
+    EXPECT(ctx1_state.preload_scripts[1].user_contexts.is_empty());
+
+    auto ctx2_state = WebView::session_state_for_hosted_traversables(state, {}, "ctx-2"sv);
+    EXPECT(ctx2_state.network_user_context_headers.is_empty());
+    EXPECT_EQ(ctx2_state.preload_scripts.size(), 1u);
+    EXPECT_EQ(ctx2_state.preload_scripts[0].id, "global"sv);
+}

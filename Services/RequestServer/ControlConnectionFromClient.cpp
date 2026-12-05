@@ -208,6 +208,11 @@ void ControlConnectionFromClient::trust_certificate(ByteString host, u16 port, B
     add_certificate_exception(host, port, move(fingerprint), errors, move(error_details));
 }
 
+void ControlConnectionFromClient::set_accept_insecure_certificates(bool enabled)
+{
+    RequestServer::set_accept_insecure_certificates(enabled);
+}
+
 void ControlConnectionFromClient::set_performance_monitor_enabled(bool enabled)
 {
     Request::set_performance_monitor_enabled(enabled);

@@ -36,9 +36,9 @@ private:
     {
     }
 
-    virtual WebView::ViewImplementation* create_view_for_new_tab_or_window(WebView::IsPrivate is_private) override
+    virtual WebView::ViewImplementation* create_view_for_new_tab_or_window(WebView::IsPrivate is_private, RefPtr<WebView::BrowsingSession> session) override
     {
-        auto* view = HeadlessWebView::create_view_for_new_tab_or_window(is_private);
+        auto* view = HeadlessWebView::create_view_for_new_tab_or_window(is_private, move(session));
         view->on_url_change = [this](auto const& url) { m_new_tab_urls.append(url); };
         return view;
     }

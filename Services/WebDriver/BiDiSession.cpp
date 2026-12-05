@@ -180,10 +180,6 @@ static Optional<int> subscribe_priority(StringView event_name)
     return {};
 }
 
-// https://w3c.github.io/webdriver-bidi/#default-user-context
-// FIXME: Support user contexts other than the default user context.
-static constexpr auto DEFAULT_USER_CONTEXT_ID = "default"sv;
-
 // NB: A response of the browser process that does not have the form of the result of its command.
 static Web::WebDriver::Error invalid_browser_response()
 {
@@ -542,6 +538,27 @@ NonnullRefPtr<BiDiSession::WebDriverPromise> BiDiSession::run_command(StringView
         return session_unsubscribe(move(params));
 
     // NB: The browser process runs every command of the other modules.
+    if (method == "browser.removeUserContext"sv) {
+        Optional<String> removed_user_context;
+        if (params.is_object()) {
+            if (auto user_context = params.as_object().get_string("userContext"sv); user_context.has_value())
+                removed_user_context = *user_context;
+        }
+
+        auto promise = WebDriverPromise::construct();
+        auto browser_promise = m_session.perform_bidi_browser_command(method, move(params));
+        promise->add_child(browser_promise);
+        browser_promise->when_resolved([this, promise, removed_user_context = move(removed_user_context)](JsonValue& value) {
+                           if (removed_user_context.has_value())
+                               remove_user_context_from_subscriptions(*removed_user_context);
+                           promise->resolve(move(value));
+                       })
+            .when_rejected([promise](auto& error) {
+                promise->reject(move(error));
+            });
+        return promise;
+    }
+
     return m_session.perform_bidi_browser_command(method, move(params));
 }
 
@@ -666,8 +683,8 @@ HashTable<String> BiDiSession::set_of_top_level_traversables_for_which_an_event_
             // 1. For each traversable in remote end's top-level traversables:
             //     1. Append traversable to result if subscription's user context ids contains traversable's associated
             //        user context's user context id.
-            if (subscription.user_context_ids.contains(DEFAULT_USER_CONTEXT_ID)) {
-                for (auto const& traversable : m_session.top_level_traversable_ids())
+            for (auto const& traversable : m_session.top_level_traversable_ids()) {
+                if (subscription.user_context_ids.contains(m_session.user_context_id_of_window(traversable)))
                     result.set(traversable);
             }
         }
@@ -695,7 +712,7 @@ void BiDiSession::update_enabled_events()
         for (auto const& event_name : subscription.event_names) {
             enabled_events.set(event_name);
             auto& contexts = event_contexts.ensure(event_name, [] { return Optional<Vector<String>> { Vector<String> {} }; });
-            if (subscription.is_global() || subscription.user_context_ids.contains("default"_string)) {
+            if (subscription.is_global() || !subscription.user_context_ids.is_empty()) {
                 contexts.clear();
             } else if (contexts.has_value()) {
                 for (auto const& id : subscription.top_level_traversable_ids) {
@@ -843,6 +860,16 @@ void BiDiSession::remove_destroyed_navigable_from_subscriptions(String const& id
     update_enabled_events();
 }
 
+void BiDiSession::remove_user_context_from_subscriptions(String const& id)
+{
+    m_subscriptions.remove_all_matching([&](auto& subscription) {
+        if (!subscription.user_context_ids.remove(id))
+            return false;
+        return subscription.user_context_ids.is_empty();
+    });
+    update_enabled_events();
+}
+
 // https://w3c.github.io/webdriver-bidi/#readiness-state
 static bool readiness_state()
 {
@@ -982,18 +1009,35 @@ NonnullRefPtr<BiDiSession::WebDriverPromise> BiDiSession::session_subscribe(Json
     // 9. Otherwise, if input user context ids is not empty:
     if (!input_user_context_ids.is_empty()) {
         // 1. For each user context id of input user context ids:
-        for (auto const& user_context_id : input_user_context_ids) {
-            // 1. Let user context be get user context with user context id.
-            // 2. If user context is null, return error with error code no such user context.
-            if (user_context_id != DEFAULT_USER_CONTEXT_ID)
-                return WebDriverPromise::rejected(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+        //     1. Let user context be get user context with user context id.
+        //     2. If user context is null, return error with error code no such user context.
+        //     3. For each top-level traversable in the list of all top-level traversables whose associated user context
+        //        is user context:
+        //         1. Append top-level traversable to subscription navigables.
+        // NB: The browser process holds the user contexts and their top-level traversables.
+        auto promise = WebDriverPromise::construct();
+        auto top_level_traversables_promise = m_session.get_bidi_user_context_top_level_traversables(move(user_contexts));
+        promise->add_child(top_level_traversables_promise);
 
-            // 3. For each top-level traversable in the list of all top-level traversables whose associated user context
-            //    is user context:
-            //     1. Append top-level traversable to subscription navigables.
-            for (auto const& traversable : m_session.top_level_traversable_ids())
-                subscription_navigables.set(traversable);
-        }
+        top_level_traversables_promise->when_resolved([this, promise, event_names = move(event_names), input_user_context_ids = move(input_user_context_ids)](JsonValue& top_level_traversables) mutable {
+                                          if (!top_level_traversables.is_array() || !all_of(top_level_traversables.as_array().values(), [](auto const& id) { return id.is_string(); })) {
+                                              promise->reject(invalid_browser_response());
+                                              return;
+                                          }
+
+                                          HashTable<String> subscription_navigables;
+                                          for (auto const& id : top_level_traversables.as_array().values())
+                                              subscription_navigables.set(id.as_string());
+
+                                          auto subscribe_promise = complete_subscribe(move(event_names), move(subscription_navigables), {}, move(input_user_context_ids));
+                                          promise->add_child(subscribe_promise);
+                                          subscribe_promise->when_resolved([promise](JsonValue& value) { promise->resolve(move(value)); })
+                                              .when_rejected([promise](auto& error) { promise->reject(move(error)); });
+                                      })
+            .when_rejected([promise](auto& error) {
+                promise->reject(move(error));
+            });
+        return promise;
     }
     // 10. Otherwise, set subscription navigables to a set of all top-level traversables in the remote end.
     else {

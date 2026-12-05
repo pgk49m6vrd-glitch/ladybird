@@ -123,9 +123,9 @@ void ViewImplementation::did_leave_owners_tab(Badge<PictureInPictureWindow>)
     });
 }
 
-ViewImplementation::ViewImplementation(IsPrivate is_private)
-    : m_is_private(is_private)
-    , m_session(Application::session_for_new_view(is_private))
+ViewImplementation::ViewImplementation(IsPrivate is_private, RefPtr<BrowsingSession> session)
+    : m_is_private(session ? session->is_private() : is_private)
+    , m_session(session ? session.release_nonnull() : Application::session_for_new_view(is_private))
     , m_document_cookie_version_buffer(Core::create_shared_version_buffer())
     , m_view_id(s_view_count++)
 {

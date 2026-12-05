@@ -51,6 +51,10 @@ struct WEBCOMMON_API LadybirdOptions {
     bool enable_test_hooks { false };
 };
 
+WEBCOMMON_API Optional<bool> accept_insecure_tls();
+WEBCOMMON_API void set_accept_insecure_tls(bool);
+WEBCOMMON_API void reset_accept_insecure_tls();
+
 WEBCOMMON_API Response process_capabilities(JsonValue const& parameters, SessionFlags flags);
 
 }

@@ -66,6 +66,7 @@ public:
 
     struct Window {
         String handle;
+        String user_context_id;
     };
 
     void close();
@@ -110,9 +111,11 @@ public:
     bool is_active() const;
 
     Vector<String> top_level_traversable_ids() const;
+    String user_context_id_of_window(StringView handle) const;
 
     NonnullRefPtr<WebDriverPromise> perform_bidi_browser_command(StringView method, JsonValue params);
     NonnullRefPtr<WebDriverPromise> get_bidi_top_level_traversables(Vector<String> navigable_ids);
+    NonnullRefPtr<WebDriverPromise> get_bidi_user_context_top_level_traversables(Vector<String> user_context_ids);
     NonnullRefPtr<WebDriverPromise> run_bidi_subscribe_steps(String const& event_name, Vector<String> top_level_traversable_ids);
     void set_bidi_enabled_events(Vector<String> event_names, HashMap<String, Optional<Vector<String>>> event_contexts);
 

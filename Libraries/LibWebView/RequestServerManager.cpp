@@ -168,6 +168,8 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
 
     for (auto const& exception : instance.session().trusted_certificates)
         control_client->async_trust_certificate(exception.host, exception.port, exception.fingerprint, exception.errors, exception.error_details);
+    if (instance.session().accept_insecure_certificates)
+        control_client->async_set_accept_insecure_certificates(true);
 
     instance.m_control_client = move(control_client);
     instance.m_ui_client = nullptr;
@@ -342,6 +344,18 @@ void RequestServerManager::trust_certificate(BrowsingSession& session, BrowsingS
     }
 
     session.trusted_certificates.append(certificate);
+}
+
+void RequestServerManager::set_accept_insecure_certificates(BrowsingSession& session, bool enabled)
+{
+    if (session.accept_insecure_certificates == enabled)
+        return;
+
+    session.accept_insecure_certificates = enabled;
+    for (auto& instance : m_instances) {
+        if (&instance->session() == &session)
+            instance->control_client().async_set_accept_insecure_certificates(enabled);
+    }
 }
 
 void RequestServerManager::disk_cache_settings_changed()

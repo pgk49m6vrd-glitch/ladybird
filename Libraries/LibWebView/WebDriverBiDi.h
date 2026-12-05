@@ -22,6 +22,8 @@
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/WebDriver/BiDi.h>
 #include <LibWebCommon/WebDriver/Response.h>
+#include <LibWebCommon/WebDriver/UserPrompt.h>
+#include <LibWebView/BrowsingSession.h>
 #include <LibWebView/Forward.h>
 
 namespace WebView {
@@ -45,8 +47,12 @@ public:
 
     void run_command(u64 command_id, String const& method, JsonValue params);
     void get_top_level_traversables(u64 command_id, Vector<String> const& navigable_ids);
+    void get_user_context_top_level_traversables(u64 command_id, Vector<String> const& user_context_ids);
     void run_subscribe_steps(u64 command_id, String const& event_name, Vector<String> const& top_level_traversable_ids);
     void set_enabled_events(Vector<String> const& event_names, HashMap<String, Optional<Vector<String>>> event_contexts);
+
+    String user_context_id_for_window(StringView handle) const;
+    Optional<Web::WebDriver::UserPromptHandler> user_prompt_handler_for_session(BrowsingSession const&) const;
 
     bool is_event_enabled(StringView event_name) const { return m_enabled_events.contains(event_name); }
     Web::WebDriver::BiDiSessionState const& session_state() const { return m_session_state; }
@@ -113,6 +119,12 @@ private:
     void ensure_session_is_active();
     void push_session_state();
 
+    bool has_user_context(StringView user_context_id) const;
+    ErrorOr<void, Web::WebDriver::Error> validate_user_context(StringView user_context_id) const;
+    String user_context_id_for_session(BrowsingSession const&) const;
+    String user_context_id_for_navigable(CanonicalNavigable const&) const;
+    void apply_user_context_viewport_override(ViewImplementation&, StringView user_context_id);
+
     void run_content_command(CanonicalNavigable const&, String const& method, JsonValue params, CommandResult);
 
     // https://w3c.github.io/webdriver-bidi/#get-the-navigable-info
@@ -141,6 +153,10 @@ private:
     };
     void await_a_navigation(CanonicalNavigable&, URL::URL, WaitCondition, CommandResult);
     void await_navigation_completion(Web::HTML::CrossProcessId navigable_id, Utf16String const& navigation_id, WaitCondition, CommandResult);
+
+    void browser_create_user_context(JsonObject const& params, CommandResult);
+    void browser_get_user_contexts(JsonObject const& params, CommandResult);
+    void browser_remove_user_context(JsonObject const& params, CommandResult);
 
     void browsing_context_activate(JsonObject const& params, CommandResult);
     void browsing_context_close(JsonObject const& params, CommandResult);
@@ -221,8 +237,26 @@ private:
     };
     HashMap<String, ViewportOverride> m_css_viewport_overrides;
 
+    // https://w3c.github.io/webdriver-bidi/#user-context
+    struct UserContext {
+        String id;
+        NonnullRefPtr<BrowsingSession> session;
+        Optional<Web::WebDriver::UserPromptHandler> user_prompt_handler;
+    };
+    OrderedHashMap<String, UserContext> m_user_contexts;
+    HashMap<u64, String> m_session_id_to_user_context;
+    HashMap<String, String> m_traversable_user_contexts;
+
+    // https://w3c.github.io/webdriver-bidi/#viewport-overrides-map
+    struct UserContextViewportOverride {
+        Optional<Gfx::IntSize> viewport;
+        Optional<double> device_pixel_ratio;
+    };
+    HashMap<String, UserContextViewportOverride> m_user_context_viewport_overrides;
+
     // NB: The OS window of each tab created in the OS window of another top-level traversable.
     HashMap<String, String> m_tab_windows;
+    Optional<String> m_pending_tab_window;
 };
 
 }

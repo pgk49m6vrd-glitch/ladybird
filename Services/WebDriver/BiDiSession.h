@@ -68,6 +68,7 @@ private:
     HashTable<String> set_of_top_level_traversables_for_which_an_event_is_enabled(StringView event_name) const;
     void update_enabled_events();
     void remove_destroyed_navigable_from_subscriptions(String const& id);
+    void remove_user_context_from_subscriptions(String const& id);
     void buffer_a_log_event(Vector<String> const& top_level_traversable_ids, JsonValue event);
     void run_log_entry_added_subscribe_steps(HashTable<String> const& navigables, bool include_global);
 

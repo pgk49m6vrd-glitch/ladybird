@@ -11,7 +11,7 @@
 
 namespace WebView {
 
-Web::WebDriver::BiDiSessionState session_state_for_hosted_traversables(Web::WebDriver::BiDiSessionState const& state, HashTable<String> const& hosted_traversables)
+Web::WebDriver::BiDiSessionState session_state_for_hosted_traversables(Web::WebDriver::BiDiSessionState const& state, HashTable<String> const& hosted_traversables, Optional<StringView> user_context_id)
 {
     auto filtered_state = state;
     filtered_state.network_navigable_headers.remove_all_matching([&](auto const& key, auto const&) {
@@ -20,6 +20,24 @@ Web::WebDriver::BiDiSessionState session_state_for_hosted_traversables(Web::WebD
     filtered_state.network_navigable_cache_behavior.remove_all_matching([&](auto const& key, auto const&) {
         return !hosted_traversables.contains(key);
     });
+    if (user_context_id.has_value()) {
+        // NB: Each WebContent process belongs to a single browsing session (user context), so it only receives headers
+        //     and preload scripts scoped to that user context.
+        HashMap<String, Vector<Web::WebDriver::Network::Header>> scoped_headers;
+        if (auto headers = state.network_user_context_headers.get(*user_context_id); headers.has_value())
+            scoped_headers.set("default"_string, *headers);
+        filtered_state.network_user_context_headers = move(scoped_headers);
+
+        Vector<Web::WebDriver::BiDiPreloadScript> scoped_preload_scripts;
+        for (auto const& script : state.preload_scripts) {
+            if (!script.user_contexts.is_empty() && !script.user_contexts.contains_slow(*user_context_id))
+                continue;
+            auto scoped_script = script;
+            scoped_script.user_contexts.clear();
+            scoped_preload_scripts.append(move(scoped_script));
+        }
+        filtered_state.preload_scripts = move(scoped_preload_scripts);
+    }
     return filtered_state;
 }
 
@@ -78,18 +96,15 @@ static ErrorOr<Optional<Vector<String>>, Error> get_optional_string_list(JsonObj
     return TRY(get_string_list(params, name));
 }
 
-static ErrorOr<void, Error> validate_user_contexts(Vector<String> const& ids)
+static ErrorOr<void, Error> validate_user_contexts(Vector<String> const& ids, WebDriverBiDiNetwork::ValidateUserContext const& validate_user_context)
 {
     // https://w3c.github.io/webdriver-bidi/#get-user-context
-    // FIXME: Support user contexts other than the default user context.
-    for (auto const& id : ids) {
-        if (id != "default"sv)
-            return Error::from_code(ErrorCode::NoSuchUserContext, "User context not found"sv);
-    }
+    for (auto const& id : ids)
+        TRY(validate_user_context(id));
     return {};
 }
 
-ErrorOr<JsonValue, Error> WebDriverBiDiNetwork::run_command(StringView method, JsonObject const& params, ValidateContext const& validate_context)
+ErrorOr<JsonValue, Error> WebDriverBiDiNetwork::run_command(StringView method, JsonObject const& params, ValidateContext const& validate_context, ValidateUserContext const& validate_user_context)
 {
     if (method == "network.addIntercept"sv) {
         // https://w3c.github.io/webdriver-bidi/#command-network-addIntercept
@@ -196,7 +211,7 @@ ErrorOr<JsonValue, Error> WebDriverBiDiNetwork::run_command(StringView method, J
         //          1. Let user context be get user context with user context id.
         //          2. If user context is null, return error with error code no such user context.
         else if (user_contexts.has_value()) {
-            TRY(validate_user_contexts(*user_contexts));
+            TRY(validate_user_contexts(*user_contexts, validate_user_context));
         }
         // 13. Let collector be a collector with max encoded item size field set to max encoded item size, data types field set to data types, collector field set to collector id, collector type field set to collector type, contexts field set to input context ids, user contexts field set to input user context ids.
         // 14. Set session's network collectors[collector id] to collector.
@@ -292,7 +307,7 @@ ErrorOr<JsonValue, Error> WebDriverBiDiNetwork::run_command(StringView method, J
             //     1. Let user context be get user context with user context id.
             //     2. If user context is null, return error with error code no such user context.
             //     3. Append user context to user contexts.
-            TRY(validate_user_contexts(*user_contexts));
+            TRY(validate_user_contexts(*user_contexts, validate_user_context));
             // 3. Let target be session's extra headers' user context headers
             // 4. For user context in user contexts:
             //     1. Set target[user context] to headers.
@@ -425,6 +440,13 @@ void WebDriverBiDiNetwork::context_destroyed(String const& id)
     //     them by navigable ID, so we remove the entries of a top-level traversable once it is gone.
     m_navigable_headers.remove(id);
     m_navigable_cache_behavior_map.remove(id);
+}
+
+void WebDriverBiDiNetwork::user_context_destroyed(String const& id)
+{
+    m_user_context_headers.remove(id);
+    for (auto& [_, collector] : m_network_collectors)
+        collector.user_contexts.remove_all_matching([&](auto const& context) { return context == id; });
 }
 
 }

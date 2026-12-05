@@ -234,6 +234,11 @@ void WebDriverBrowserConnection::set_user_prompt_handler(Web::WebDriver::UserPro
     });
 }
 
+void WebDriverBrowserConnection::set_accept_insecure_certs(bool accept_insecure_certs)
+{
+    Application::the().set_webdriver_accept_insecure_certs({}, accept_insecure_certs);
+}
+
 void WebDriverBrowserConnection::set_page_load_strategy(Web::WebDriver::PageLoadStrategy page_load_strategy)
 {
     Application::the().update_webdriver_session_config({}, [page_load_strategy](auto& config) {
@@ -356,6 +361,11 @@ void WebDriverBrowserConnection::bidi_command(u64 command_id, String method, Jso
 void WebDriverBrowserConnection::bidi_get_top_level_traversables(u64 command_id, Vector<String> navigable_ids)
 {
     m_webdriver_bidi->get_top_level_traversables(command_id, navigable_ids);
+}
+
+void WebDriverBrowserConnection::bidi_get_user_context_top_level_traversables(u64 command_id, Vector<String> user_context_ids)
+{
+    m_webdriver_bidi->get_user_context_top_level_traversables(command_id, user_context_ids);
 }
 
 void WebDriverBrowserConnection::bidi_run_subscribe_steps(u64 command_id, String event_name, Vector<String> top_level_traversable_ids)

@@ -646,6 +646,7 @@ Messages::HubServer::CreateViewResponse ConnectionFromUI::create_view(Hub::NewVi
 {
     auto& view = Application::the().create_view({
         .is_private = request.is_private,
+        .session = {},
         .device_pixel_ratio = request.device_pixel_ratio,
         .maximum_frames_per_second = request.maximum_frames_per_second,
         .display_id = request.display_id,

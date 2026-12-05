@@ -21,10 +21,10 @@ void BrowserConnection::die()
         on_close();
 }
 
-void BrowserConnection::did_create_window(String handle)
+void BrowserConnection::did_create_window(String handle, String user_context_id)
 {
     if (on_did_create_window)
-        on_did_create_window(move(handle));
+        on_did_create_window(move(handle), move(user_context_id));
 }
 
 void BrowserConnection::did_close_window(String handle)

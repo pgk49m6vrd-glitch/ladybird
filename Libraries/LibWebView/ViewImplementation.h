@@ -893,7 +893,9 @@ protected:
     virtual Optional<ScreenRects> screen_rects() const { return {}; }
     void update_compositor_display_metadata(WebContentPage&);
 
-    explicit ViewImplementation(IsPrivate = IsPrivate::No);
+    friend class WebDriverBiDi;
+
+    explicit ViewImplementation(IsPrivate = IsPrivate::No, RefPtr<BrowsingSession> = nullptr);
 
     void set_owner_view(ViewImplementation& owner_view);
 
@@ -942,7 +944,7 @@ protected:
     virtual void update_zoom();
 
     // The view to show a tab or window opened from this view in, or null for the application to open one of its own.
-    virtual ViewImplementation* create_view_for_new_tab_or_window(IsPrivate) { return nullptr; }
+    virtual ViewImplementation* create_view_for_new_tab_or_window(IsPrivate, RefPtr<BrowsingSession> = nullptr) { return nullptr; }
     void apply_zoom_for_current_host();
     void send_force_dark_to_embedded_page(WebContentPage&) const;
     void send_force_dark_to_embedded_pages() const;

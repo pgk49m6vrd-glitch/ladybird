@@ -15,6 +15,8 @@
 #include <LibCore/EventLoop.h>
 #include <LibRequests/RequestTimingInfo.h>
 #include <LibURL/Parser.h>
+#include <LibWebCommon/WebDriver/Proxy.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalNavigation.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -53,7 +55,6 @@ WebDriverBiDi* WebDriverBiDi::s_the { nullptr };
 static constexpr u64 FIRST_CONTENT_COMMAND_ID = 1ull << 62;
 
 // https://w3c.github.io/webdriver-bidi/#default-user-context
-// FIXME: Support user contexts other than the default user context.
 static constexpr auto DEFAULT_USER_CONTEXT_ID = "default"sv;
 
 static Web::WebDriver::Error invalid_argument(StringView message)
@@ -152,6 +153,55 @@ void WebDriverBiDi::ensure_session_is_active()
 
 static ErrorOr<CanonicalTraversable*, Web::WebDriver::Error> get_a_top_level_traversable(StringView);
 
+bool WebDriverBiDi::has_user_context(StringView user_context_id) const
+{
+    return user_context_id == DEFAULT_USER_CONTEXT_ID || m_user_contexts.contains(user_context_id);
+}
+
+ErrorOr<void, Web::WebDriver::Error> WebDriverBiDi::validate_user_context(StringView user_context_id) const
+{
+    if (!has_user_context(user_context_id))
+        return Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv);
+    return {};
+}
+
+String WebDriverBiDi::user_context_id_for_session(BrowsingSession const& session) const
+{
+    if (auto id = m_session_id_to_user_context.get(session.id()); id.has_value())
+        return *id;
+    return MUST(String::from_utf8(DEFAULT_USER_CONTEXT_ID));
+}
+
+String WebDriverBiDi::user_context_id_for_navigable(CanonicalNavigable const& navigable) const
+{
+    auto const& top_level = navigable.top_level_traversable();
+    if (auto view = top_level.view(); view.has_value())
+        return user_context_id_for_session(view->session());
+    if (auto cached = m_traversable_user_contexts.get(navigable_id(top_level)); cached.has_value())
+        return *cached;
+    return MUST(String::from_utf8(DEFAULT_USER_CONTEXT_ID));
+}
+
+String WebDriverBiDi::user_context_id_for_window(StringView handle) const
+{
+    if (auto view = ViewImplementation::find_view_by_handle(handle); view.has_value())
+        return user_context_id_for_session(view->session());
+    if (auto cached = m_traversable_user_contexts.get(handle); cached.has_value())
+        return *cached;
+    return MUST(String::from_utf8(DEFAULT_USER_CONTEXT_ID));
+}
+
+Optional<Web::WebDriver::UserPromptHandler> WebDriverBiDi::user_prompt_handler_for_session(BrowsingSession const& session) const
+{
+    auto id = m_session_id_to_user_context.get(session.id());
+    if (!id.has_value())
+        return {};
+    auto user_context = m_user_contexts.get(*id);
+    if (!user_context.has_value())
+        return {};
+    return user_context->user_prompt_handler;
+}
+
 void WebDriverBiDi::push_session_state_for_client(WebContentClient& client) const
 {
     if (!m_session_state.is_active)
@@ -166,7 +216,8 @@ void WebDriverBiDi::push_session_state_for_client(WebContentClient& client) cons
         }
         return IterationDecision::Continue;
     });
-    client.async_set_webdriver_bidi_session_state(session_state_for_hosted_traversables(m_session_state, hosted_traversables));
+    auto user_context_id = user_context_id_for_session(client.session());
+    client.async_set_webdriver_bidi_session_state(session_state_for_hosted_traversables(m_session_state, hosted_traversables, user_context_id));
 }
 
 void WebDriverBiDi::push_session_state()
@@ -290,7 +341,17 @@ static ErrorOr<CanonicalTraversable*, Web::WebDriver::Error> get_a_top_level_tra
 
 void WebDriverBiDi::emit_event(StringView name, JsonValue params, Vector<String> top_level_traversable_ids)
 {
-    m_connection.async_bidi_event(MUST(String::from_utf8(name)), move(params), move(top_level_traversable_ids), { MUST(String::from_utf8(DEFAULT_USER_CONTEXT_ID)) });
+    Vector<String> user_context_ids;
+    HashTable<String> seen_user_contexts;
+    for (auto const& id : top_level_traversable_ids) {
+        auto user_context_id = user_context_id_for_window(id);
+        if (seen_user_contexts.set(user_context_id) == HashSetResult::InsertedNewEntry)
+            user_context_ids.append(move(user_context_id));
+    }
+    if (user_context_ids.is_empty())
+        user_context_ids.append(MUST(String::from_utf8(DEFAULT_USER_CONTEXT_ID)));
+
+    m_connection.async_bidi_event(MUST(String::from_utf8(name)), move(params), move(top_level_traversable_ids), move(user_context_ids));
 }
 
 void WebDriverBiDi::emit_event_for_navigable(StringView name, JsonValue params, CanonicalNavigable const& navigable)
@@ -341,6 +402,7 @@ JsonObject WebDriverBiDi::get_the_navigable_info(CanonicalNavigable const& navig
     }
 
     // 8. Let user context be navigable's associated user context.
+    auto user_context_id = user_context_id_for_navigable(navigable);
 
     // 9. Let opener id be the navigable id for navigable's original opener, if navigable's original opener is not null,
     //    and null otherwise.
@@ -350,8 +412,7 @@ JsonObject WebDriverBiDi::get_the_navigable_info(CanonicalNavigable const& navig
 
     // 10. Let top-level traversable be navigable's top-level traversable.
     // 11. Let client window id be the client window id for top-level traversable's associated client window.
-    // FIXME: Name the OS window a tab is in, rather than the tab.
-    auto client_window_id = navigable_id(navigable.top_level_traversable());
+    auto client_window_id = os_window_of(navigable_id(navigable.top_level_traversable()));
 
     // 12. Let navigable info be a map matching the browsingContext.Info production with the context field set to
     //     navigable id, the parent field set to parent id if include parent id is true, or unset otherwise, the url
@@ -362,7 +423,7 @@ JsonObject WebDriverBiDi::get_the_navigable_info(CanonicalNavigable const& navig
     if (include_parent_id)
         navigable_info.set("parent"sv, move(parent_id));
     navigable_info.set("url"sv, move(url));
-    navigable_info.set("userContext"sv, DEFAULT_USER_CONTEXT_ID);
+    navigable_info.set("userContext"sv, move(user_context_id));
     navigable_info.set("originalOpener"sv, move(opener_id));
     navigable_info.set("children"sv, move(child_infos));
     navigable_info.set("clientWindow"sv, move(client_window_id));
@@ -390,7 +451,7 @@ JsonObject WebDriverBiDi::get_the_navigation_info(CanonicalNavigable const& navi
         info.set("navigation"sv, JsonValue {});
     info.set("timestamp"sv, UnixDateTime::now().milliseconds_since_epoch());
     info.set("url"sv, navigation_status.url.serialize());
-    info.set("userContext"sv, DEFAULT_USER_CONTEXT_ID);
+    info.set("userContext"sv, user_context_id_for_navigable(navigable));
     return info;
 }
 
@@ -521,6 +582,14 @@ void WebDriverBiDi::navigable_created(CanonicalNavigable const& navigable, Optio
 
 void WebDriverBiDi::top_level_traversable_did_get_window_handle(CanonicalTraversable const& traversable)
 {
+    auto handle = navigable_id(traversable);
+    auto user_context_id = user_context_id_for_navigable(traversable);
+    m_traversable_user_contexts.set(handle, user_context_id);
+    if (m_pending_tab_window.has_value())
+        m_tab_windows.set(handle, *m_pending_tab_window);
+    if (auto view = traversable.view(); view.has_value())
+        apply_user_context_viewport_override(*view, user_context_id);
+
     if (!is_event_enabled("browsingContext.contextCreated"sv))
         return;
 
@@ -586,6 +655,7 @@ void WebDriverBiDi::top_level_traversable_did_close(String const& window_handle)
 
     auto os_window = os_window_of(window_handle);
     m_tab_windows.remove(window_handle);
+    m_traversable_user_contexts.remove(window_handle);
     m_viewport_defaults.remove(window_handle);
     m_css_viewport_overrides.remove(window_handle);
     remove_state_of_removed_navigables();
@@ -708,7 +778,7 @@ void WebDriverBiDi::did_receive_navigation_event(WebContentPage& page, Web::HTML
         params.set("context"sv, WebDriverBiDi::navigable_id(*navigable));
         params.set("timestamp"sv, UnixDateTime::now().milliseconds_since_epoch());
         params.set("url"sv, url.serialize());
-        params.set("userContext"sv, DEFAULT_USER_CONTEXT_ID);
+        params.set("userContext"sv, user_context_id_for_navigable(*navigable));
 
         // 5. Let body be a map matching the browsingContext.HistoryUpdated production, with the params field set to
         //    params.
@@ -965,6 +1035,26 @@ void WebDriverBiDi::get_top_level_traversables(u64 command_id, Vector<String> co
     complete_command(command_id, JsonValue { move(result) });
 }
 
+void WebDriverBiDi::get_user_context_top_level_traversables(u64 command_id, Vector<String> const& user_context_ids)
+{
+    HashTable<String> requested_user_contexts;
+    for (auto const& user_context_id : user_context_ids) {
+        if (auto validation = validate_user_context(user_context_id); validation.is_error()) {
+            complete_command(command_id, validation.release_error());
+            return;
+        }
+        requested_user_contexts.set(user_context_id);
+    }
+
+    JsonArray result;
+    for (auto const& traversable : all_top_level_traversables()) {
+        if (requested_user_contexts.contains(user_context_id_for_navigable(traversable)))
+            result.must_append(navigable_id(traversable));
+    }
+
+    complete_command(command_id, JsonValue { move(result) });
+}
+
 void WebDriverBiDi::run_subscribe_steps(u64 command_id, String const& event_name, Vector<String> const& top_level_traversable_ids)
 {
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-contextCreated
@@ -1138,10 +1228,16 @@ void WebDriverBiDi::run_command(u64 command_id, String const& method, JsonValue 
                 return;
             }
         }
-        auto result = m_network->run_command(method, params, [](String const& id) -> ErrorOr<void, Web::WebDriver::Error> {
-            TRY(get_a_top_level_traversable(id));
-            return {};
-        });
+        auto result = m_network->run_command(
+            method,
+            params,
+            [](String const& id) -> ErrorOr<void, Web::WebDriver::Error> {
+                TRY(get_a_top_level_traversable(id));
+                return {};
+            },
+            [this](String const& id) -> ErrorOr<void, Web::WebDriver::Error> {
+                return validate_user_context(id);
+            });
         if (result.is_error())
             on_complete(result.release_error());
         else {
@@ -1150,6 +1246,13 @@ void WebDriverBiDi::run_command(u64 command_id, String const& method, JsonValue 
         }
         return;
     }
+
+    if (method == "browser.createUserContext"sv)
+        return browser_create_user_context(params, move(on_complete));
+    if (method == "browser.getUserContexts"sv)
+        return browser_get_user_contexts(params, move(on_complete));
+    if (method == "browser.removeUserContext"sv)
+        return browser_remove_user_context(params, move(on_complete));
 
     if (method == "browsingContext.activate"sv)
         return browsing_context_activate(params, move(on_complete));
@@ -1180,6 +1283,155 @@ void WebDriverBiDi::run_command(u64 command_id, String const& method, JsonValue 
         return route_to_script_target(method, params, move(on_complete));
 
     on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownCommand, "Command is not supported"sv));
+}
+
+static Optional<Web::WebDriver::PromptType> prompt_type_from_string(StringView type)
+{
+    if (type == "alert"sv)
+        return Web::WebDriver::PromptType::Alert;
+    if (type == "beforeUnload"sv)
+        return Web::WebDriver::PromptType::BeforeUnload;
+    if (type == "confirm"sv)
+        return Web::WebDriver::PromptType::Confirm;
+    if (type == "default"sv)
+        return Web::WebDriver::PromptType::Default;
+    if (type == "file"sv)
+        return Web::WebDriver::PromptType::File;
+    if (type == "prompt"sv)
+        return Web::WebDriver::PromptType::Prompt;
+    if (type == "fallbackDefault"sv)
+        return Web::WebDriver::PromptType::FallbackDefault;
+    return {};
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browser-createUserContext
+void WebDriverBiDi::browser_create_user_context(JsonObject const& params, CommandResult on_complete)
+{
+    // browser.CreateUserContextParameters = {
+    //   ? acceptInsecureCerts: bool,
+    //   ? proxy: session.ProxyConfiguration,
+    //   ? unhandledPromptBehavior: session.UserPromptHandler,
+    // }
+    auto accept_insecure_certs = TRY_OR_COMPLETE(get_optional_bool(params, "acceptInsecureCerts"sv));
+
+    if (auto proxy = params.get("proxy"sv); proxy.has_value()) {
+        auto deserialized_proxy = TRY_OR_COMPLETE(Web::WebDriver::deserialize_as_a_proxy(*proxy));
+        if (!Web::WebDriver::is_supported_proxy_configuration(deserialized_proxy))
+            return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "Per-user-context proxy configuration is not supported"sv));
+    }
+
+    Optional<Web::WebDriver::UserPromptHandler> prompt_handler;
+    if (auto unhandled_prompt_behavior = params.get("unhandledPromptBehavior"sv); unhandled_prompt_behavior.has_value()) {
+        if (!unhandled_prompt_behavior->is_object())
+            return on_complete(invalid_argument("Parameter 'unhandledPromptBehavior' must be an object"sv));
+        auto deserialized = TRY_OR_COMPLETE(Web::WebDriver::deserialize_as_an_unhandled_prompt_behavior(*unhandled_prompt_behavior));
+        Web::WebDriver::UserPromptHandler::ValueType handlers;
+        deserialized.as_object().for_each_member([&](String const& type, JsonValue const& handler) {
+            if (auto prompt_type = prompt_type_from_string(type); prompt_type.has_value())
+                handlers.set(*prompt_type, Web::WebDriver::PromptHandlerConfiguration::deserialize(handler));
+        });
+        prompt_handler = Web::WebDriver::UserPromptHandler { move(handlers) };
+    }
+
+    auto user_context_id = generate_random_uuid();
+    auto session = Application::create_isolated_session();
+    if (accept_insecure_certs.has_value())
+        session->accept_insecure_certificates = *accept_insecure_certs;
+
+    auto session_id = session->id();
+    m_session_id_to_user_context.set(session_id, user_context_id);
+    m_user_contexts.set(user_context_id, UserContext {
+        .id = user_context_id,
+        .session = move(session),
+        .user_prompt_handler = move(prompt_handler),
+    });
+
+    JsonObject body;
+    body.set("userContext"sv, move(user_context_id));
+    on_complete(JsonValue { move(body) });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browser-getUserContexts
+void WebDriverBiDi::browser_get_user_contexts(JsonObject const&, CommandResult on_complete)
+{
+    JsonArray user_contexts;
+
+    JsonObject default_context;
+    default_context.set("userContext"sv, DEFAULT_USER_CONTEXT_ID);
+    user_contexts.must_append(move(default_context));
+
+    for (auto const& [id, _] : m_user_contexts) {
+        JsonObject context;
+        context.set("userContext"sv, id);
+        user_contexts.must_append(move(context));
+    }
+
+    JsonObject body;
+    body.set("userContexts"sv, move(user_contexts));
+    on_complete(JsonValue { move(body) });
+}
+
+// https://w3c.github.io/webdriver-bidi/#command-browser-removeUserContext
+void WebDriverBiDi::browser_remove_user_context(JsonObject const& params, CommandResult on_complete)
+{
+    auto user_context_id = TRY_OR_COMPLETE(get_string(params, "userContext"sv));
+    if (user_context_id == DEFAULT_USER_CONTEXT_ID)
+        return on_complete(invalid_argument("Cannot remove the default user context"sv));
+
+    auto removed = m_user_contexts.take(user_context_id);
+    if (!removed.has_value())
+        return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+
+    Vector<WeakPtr<ViewImplementation>> views_to_close;
+    Vector<String> handles_to_close;
+    for (auto& traversable : all_top_level_traversables()) {
+        if (user_context_id_for_navigable(traversable) != user_context_id)
+            continue;
+        if (auto view = traversable.view(); view.has_value()) {
+            auto handle = view->handle();
+            m_traversable_user_contexts.set(handle, user_context_id);
+            handles_to_close.append(move(handle));
+            views_to_close.append(view->make_weak_ptr());
+        }
+    }
+
+    m_session_id_to_user_context.remove(removed->session->id());
+    m_user_context_viewport_overrides.remove(user_context_id);
+    m_session_state.preload_scripts.remove_all_matching([&](auto& script) {
+        if (script.user_contexts.is_empty())
+            return false;
+        script.user_contexts.remove_all_matching([&](auto const& id) { return id == user_context_id; });
+        return script.user_contexts.is_empty();
+    });
+    if (m_network)
+        m_network->user_context_destroyed(user_context_id);
+    push_session_state();
+
+    if (views_to_close.is_empty()) {
+        on_complete(JsonValue {});
+        return;
+    }
+
+    struct PendingRemove : RefCounted<PendingRemove> {
+        size_t remaining { 0 };
+        CommandResult on_complete;
+    };
+    auto pending = adopt_ref(*new PendingRemove);
+    pending->remaining = views_to_close.size();
+    pending->on_complete = move(on_complete);
+
+    for (auto const& handle : handles_to_close) {
+        m_pending_close_commands.ensure(handle).append([pending](Web::WebDriver::Response) {
+            if (--pending->remaining == 0 && pending->on_complete) {
+                auto complete = move(pending->on_complete);
+                complete(JsonValue {});
+            }
+        });
+    }
+    for (auto& weak_view : views_to_close) {
+        if (auto* view = weak_view.ptr())
+            view->prepare_for_close_without_prompting()();
+    }
 }
 
 // NB: Every top-level traversable that is not a tab created in the OS window of another one has an OS window of its
@@ -1288,16 +1540,22 @@ void WebDriverBiDi::browsing_context_create(JsonObject const& params, CommandRes
     // 5. If the implementation is unable to create a new top-level traversable for any reason then return error with
     //    error code unsupported operation.
 
-    // 6. Let user context be the default user context if reference navigable is null, and reference navigable'
+    // 6. Let user context be the default user context if reference navigable is null, and reference navigable's
     //    associated user context otherwise.
+    auto target_user_context_id = reference_navigable
+        ? user_context_id_for_navigable(*reference_navigable)
+        : MUST(String::from_utf8(DEFAULT_USER_CONTEXT_ID));
+
     // 7. Let user context id be the value of the userContext field of command parameters if present, or null otherwise.
     auto user_context_id = TRY_OR_COMPLETE(get_optional_string(params, "userContext"sv));
 
     // 8. If user context id is not null, set user context to the result of trying to get user context with user
     //    context id.
     // 9. If user context is null, return error with error code no such user context.
-    if (user_context_id.has_value() && *user_context_id != DEFAULT_USER_CONTEXT_ID)
-        return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+    if (user_context_id.has_value()) {
+        TRY_OR_COMPLETE(validate_user_context(*user_context_id));
+        target_user_context_id = *user_context_id;
+    }
 
     // 10. If the implementation is unable to create a new top-level traversable with associated user context user
     //     context for any reason, return error with error code unsupported operation.
@@ -1305,13 +1563,101 @@ void WebDriverBiDi::browsing_context_create(JsonObject const& params, CommandRes
     // 11. Let traversable be the result of trying to create a new top-level traversable steps with null, empty string,
     //     null, and false, and setting the associated user context for the newly created top-level traversable to user
     //     context.
-    // NB: The process hosting the reference navigable's document, or any top-level traversable's, opens the new
-    //     top-level traversable the way the browser opens a window for a page.
+    bool is_tab = type == "tab"sv;
+    auto traversables = all_top_level_traversables();
     if (!reference_navigable) {
-        auto traversables = all_top_level_traversables();
-        if (traversables.is_empty())
-            return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "No browsing context to create a new one from"sv));
-        reference_navigable = &traversables.first();
+        for (auto& candidate : traversables) {
+            if (user_context_id_for_navigable(candidate) == target_user_context_id) {
+                reference_navigable = &candidate;
+                break;
+            }
+        }
+        if (!reference_navigable && !traversables.is_empty())
+            reference_navigable = &traversables.first();
+    }
+
+    auto finalize_created_traversable = [this, background, is_tab, target_user_context_id](String handle, Optional<String> reference_handle, CommandResult complete) mutable {
+        // NB: A tab shares the OS window of the reference navigable, which only shows its active tab.
+        if (is_tab && reference_handle.has_value())
+            m_tab_windows.set(handle, os_window_of(*reference_handle));
+
+        // NB: Opening the traversable activated it.
+        if (background) {
+            if (auto new_traversable = get_a_top_level_traversable(handle); !new_traversable.is_error()) {
+                if (auto new_view = new_traversable.value()->view(); new_view.has_value()) {
+                    new_view->traversable().set_has_system_focus(false, nullptr);
+                    if (is_tab)
+                        new_view->set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
+                }
+            }
+            if (reference_handle.has_value()) {
+                JsonObject reference_params;
+                reference_params.set("context"sv, *reference_handle);
+                browsing_context_activate(reference_params, [](auto) { });
+            }
+        }
+
+        // 12. If the value of the command parameters' background field is false:
+        if (!background) {
+            // 1. Let activate result be the result of activate a navigable with the newly created navigable.
+            // 2. If activate result is an error, return activate result.
+            JsonObject activate_params;
+            activate_params.set("context"sv, handle);
+            browsing_context_activate(activate_params, [](auto) { });
+        }
+
+        // 13. Let body be a map matching the browsingContext.CreateResult production, with the context field set to
+        //     traversable's navigable id and the userContext property set to the user context id of traversable's
+        //     associated user context.
+        JsonObject body;
+        body.set("context"sv, move(handle));
+        body.set("userContext"sv, move(target_user_context_id));
+
+        // 14. Return success with data body.
+        complete(JsonValue { move(body) });
+    };
+
+    // NB: Creating a top-level traversable in a different user context (or when no reference traversable exists) must
+    //     open a view bound to that user context's isolated BrowsingSession directly in the browser process so it never
+    //     shares a WebContent process or storage with another user context.
+    if (!reference_navigable || user_context_id_for_navigable(*reference_navigable) != target_user_context_id) {
+        RefPtr<BrowsingSession> target_session;
+        if (target_user_context_id == DEFAULT_USER_CONTEXT_ID) {
+            target_session = &Application::default_session();
+        } else if (auto user_context = m_user_contexts.get(target_user_context_id); user_context.has_value()) {
+            target_session = user_context->session;
+        }
+        if (!target_session)
+            return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+
+        Optional<String> reference_handle;
+        ViewImplementation* reference_view = nullptr;
+        if (reference_navigable) {
+            reference_handle = navigable_id(*reference_navigable);
+            if (auto view = reference_navigable->view(); view.has_value())
+                reference_view = &*view;
+        }
+
+        ScopeGuard clear_pending_tab_window = [&] { m_pending_tab_window.clear(); };
+        if (is_tab && reference_handle.has_value())
+            m_pending_tab_window = os_window_of(*reference_handle);
+
+        ViewImplementation* new_view = nullptr;
+        if (reference_view)
+            new_view = reference_view->create_view_for_new_tab_or_window(target_session->is_private(), target_session);
+        if (!new_view) {
+            auto activate_tab = background ? Web::HTML::ActivateTab::No : Web::HTML::ActivateTab::Yes;
+            if (auto opened = Application::the().open_blank_new_tab(activate_tab, reference_view, target_session); opened.has_value())
+                new_view = &*opened;
+        }
+
+        if (!new_view || new_view->handle().is_empty())
+            return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "Unable to create a top-level traversable"sv));
+
+        auto handle = new_view->handle();
+        m_traversable_user_contexts.set(handle, target_user_context_id);
+        finalize_created_traversable(move(handle), move(reference_handle), move(on_complete));
+        return;
     }
 
     JsonObject create_params;
@@ -1320,10 +1666,14 @@ void WebDriverBiDi::browsing_context_create(JsonObject const& params, CommandRes
 
     // NB: The process names the top-level traversable it created, which is not one of those that exist now.
     HashTable<String> existing_handles;
-    for (auto& traversable : all_top_level_traversables())
+    for (auto& traversable : traversables)
         existing_handles.set(navigable_id(traversable));
 
-    run_content_command(*reference_navigable, "browsingContext.create"_string, move(create_params), [this, background, is_tab = type == "tab"sv, reference_handle = move(reference_handle), existing_handles = move(existing_handles), on_complete = move(on_complete)](Web::WebDriver::Response response) mutable {
+    if (is_tab)
+        m_pending_tab_window = os_window_of(reference_handle);
+
+    run_content_command(*reference_navigable, "browsingContext.create"_string, move(create_params), [this, reference_handle = move(reference_handle), existing_handles = move(existing_handles), finalize_created_traversable = move(finalize_created_traversable), on_complete = move(on_complete)](Web::WebDriver::Response response) mutable {
+        m_pending_tab_window.clear();
         if (response.is_error())
             return on_complete(move(response));
 
@@ -1335,40 +1685,7 @@ void WebDriverBiDi::browsing_context_create(JsonObject const& params, CommandRes
         if (!handle.has_value() || existing_handles.contains(*handle) || get_a_top_level_traversable(*handle).is_error())
             return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnknownError, "Unable to create a top-level traversable"sv));
 
-        // NB: A tab shares the OS window of the reference navigable, which only shows its active tab.
-        if (is_tab)
-            m_tab_windows.set(*handle, os_window_of(reference_handle));
-
-        // NB: Opening the traversable activated it.
-        if (background) {
-            if (auto new_view = get_a_top_level_traversable(*handle).value()->view(); new_view.has_value()) {
-                new_view->traversable().set_has_system_focus(false, nullptr);
-                if (is_tab)
-                    new_view->set_system_visibility_state(Web::HTML::VisibilityState::Hidden);
-            }
-            JsonObject reference_params;
-            reference_params.set("context"sv, reference_handle);
-            browsing_context_activate(reference_params, [](auto) { });
-        }
-
-        // 12. If the value of the command parameters' background field is false:
-        if (!background) {
-            // 1. Let activate result be the result of activate a navigable with the newly created navigable.
-            // 2. If activate result is an error, return activate result.
-            JsonObject activate_params;
-            activate_params.set("context"sv, *handle);
-            browsing_context_activate(activate_params, [](auto) { });
-        }
-
-        // 13. Let body be a map matching the browsingContext.CreateResult production, with the context field set to
-        //     traversable's navigable id and the userContext property set to the user context id of traversable's
-        //     associated user context.
-        JsonObject body;
-        body.set("context"sv, *handle);
-        body.set("userContext"sv, DEFAULT_USER_CONTEXT_ID);
-
-        // 14. Return success with data body.
-        on_complete(JsonValue { move(body) });
+        finalize_created_traversable(move(*handle), move(reference_handle), move(on_complete));
     });
 }
 
@@ -1614,6 +1931,38 @@ static Gfx::IntSize device_viewport_size(ViewImplementation const& view)
     return { size.width().value(), size.height().value() };
 }
 
+void WebDriverBiDi::apply_user_context_viewport_override(ViewImplementation& view, StringView user_context_id)
+{
+    auto override = m_user_context_viewport_overrides.get(user_context_id);
+    if (!override.has_value() || (!override->viewport.has_value() && !override->device_pixel_ratio.has_value()))
+        return;
+
+    auto handle = view.handle();
+    if (handle.is_empty())
+        return;
+
+    auto defaults = m_viewport_defaults.ensure(handle, [&] {
+        return ViewportDefaults { .viewport_size = device_viewport_size(view), .device_pixel_ratio = view.device_pixel_ratio() };
+    });
+
+    auto ratio = override->device_pixel_ratio.value_or(defaults.device_pixel_ratio);
+    auto css_viewport = override->viewport.value_or(defaults.viewport_size.to_type<double>().scaled(1.0 / defaults.device_pixel_ratio).to_type<int>());
+    auto device_viewport = css_viewport.to_type<double>().scaled(ratio);
+    if (!(device_viewport.width() <= MAXIMUM_DEVICE_VIEWPORT_DIMENSION) || !(device_viewport.height() <= MAXIMUM_DEVICE_VIEWPORT_DIMENSION))
+        return;
+
+    Gfx::IntSize rounded_device_viewport { static_cast<int>(ceil(device_viewport.width())), static_cast<int>(ceil(device_viewport.height())) };
+    if (override->viewport.has_value())
+        m_css_viewport_overrides.set(handle, { *override->viewport, rounded_device_viewport });
+    else
+        m_css_viewport_overrides.remove(handle);
+
+    if (ratio != view.device_pixel_ratio())
+        view.set_device_pixel_ratio_for_testing(view.page(), ratio);
+    if (view.on_resize_window)
+        view.on_resize_window(rounded_device_viewport);
+}
+
 // https://w3c.github.io/webdriver-bidi/#command-browsingContext-setViewport
 void WebDriverBiDi::browsing_context_set_viewport(JsonObject const& params, CommandResult on_complete)
 {
@@ -1671,6 +2020,7 @@ void WebDriverBiDi::browsing_context_set_viewport(JsonObject const& params, Comm
 
     // 3. Let navigables be a set.
     Vector<CanonicalTraversable*> navigables;
+    HashTable<String> target_user_contexts;
 
     // 4. If the context field of command parameters is present:
     if (context.has_value()) {
@@ -1685,22 +2035,30 @@ void WebDriverBiDi::browsing_context_set_viewport(JsonObject const& params, Comm
         // 1. Let user contexts be the result of trying to get valid user contexts with command
         //    parameters["userContexts"].
         for (auto const& user_context_id : *user_contexts) {
-            if (user_context_id != DEFAULT_USER_CONTEXT_ID)
-                return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+            TRY_OR_COMPLETE(validate_user_context(user_context_id));
+            target_user_contexts.set(user_context_id);
         }
 
         // 2. For each user context of user contexts:
-        //     1. Set viewport overrides map[user context] to a struct.
-        //     2. If command parameters contains "viewport":
-        //         1. Set viewport overrides map[user context]'s viewport to command parameters["viewport"].
-        //     3. If command parameters contains "devicePixelRatio":
-        //         1. Set viewport overrides map[user context]'s devicePixelRatio to command parameters["devicePixelRatio"].
         //     4. For each top-level traversable of the list of all top-level traversables whose associated user context
         //        is user context:
         //         1. Append top-level traversable to navigables.
-        // FIXME: Apply the overrides of a user context to the top-level traversables created after this.
-        for (auto& traversable : all_top_level_traversables())
-            navigables.append(&traversable);
+        for (auto& traversable : all_top_level_traversables()) {
+            if (target_user_contexts.contains(user_context_id_for_navigable(traversable)))
+                navigables.append(&traversable);
+        }
+
+        // Validate the combined override dimensions even if no top-level traversable exists in the user context yet.
+        for (auto const& user_context_id : target_user_contexts) {
+            auto existing = m_user_context_viewport_overrides.get(user_context_id).value_or({});
+            auto effective_viewport = viewport.has_value() ? *viewport : existing.viewport;
+            auto effective_ratio = (device_pixel_ratio.has_value() ? *device_pixel_ratio : existing.device_pixel_ratio).value_or(1.0);
+            if (effective_viewport.has_value()) {
+                auto device_viewport = effective_viewport->to_type<double>().scaled(effective_ratio);
+                if (!(device_viewport.width() <= MAXIMUM_DEVICE_VIEWPORT_DIMENSION) || !(device_viewport.height() <= MAXIMUM_DEVICE_VIEWPORT_DIMENSION))
+                    return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::UnsupportedOperation, "The viewport is too large"sv));
+            }
+        }
     }
     // 6. Otherwise, return error with error code invalid argument.
     else {
@@ -1759,6 +2117,19 @@ void WebDriverBiDi::browsing_context_set_viewport(JsonObject const& params, Comm
         // NB: Round up so conversion back to CSS pixels does not reduce the requested integer viewport.
         Gfx::IntSize rounded_device_viewport { static_cast<int>(ceil(device_viewport.width())), static_cast<int>(ceil(device_viewport.height())) };
         changes.append({ view->make_weak_ptr(), view->handle(), defaults, ratio, rounded_device_viewport, css_override });
+    }
+
+    // Store per-user-context overrides so top-level traversables created later in these user contexts inherit them.
+    for (auto const& user_context_id : target_user_contexts) {
+        auto override = m_user_context_viewport_overrides.get(user_context_id).value_or({});
+        if (viewport.has_value())
+            override.viewport = *viewport;
+        if (device_pixel_ratio.has_value())
+            override.device_pixel_ratio = *device_pixel_ratio;
+        if (override.viewport.has_value() || override.device_pixel_ratio.has_value())
+            m_user_context_viewport_overrides.set(user_context_id, override);
+        else
+            m_user_context_viewport_overrides.remove(user_context_id);
     }
 
     // NB: A failed command must leave both the views and their remembered defaults unchanged. Cache all defaults
@@ -1826,7 +2197,7 @@ void WebDriverBiDi::browsing_context_traverse_history(JsonObject const& params, 
         return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchHistoryEntry, "No history entry at the given delta"sv));
 
     // 9. Traverse the history by a delta given delta and navigable.
-    // 10. TODO: Support waiting for the history traversal to complete.
+    // 10. Wait for the history traversal to complete.
     // 11. Let body be a map matching the browsingContext.TraverseHistoryResult production.
     // 12. Return success with data body.
     // NB: The command completes once the traversal is applied.
@@ -2129,8 +2500,7 @@ void WebDriverBiDi::script_add_preload_script(JsonObject const& params, CommandR
         for (auto const& user_context_id : user_contexts) {
             // 1. Set user context to get user context with user context id.
             // 2. If user context is null, return error with error code no such user context.
-            if (user_context_id != DEFAULT_USER_CONTEXT_ID)
-                return on_complete(Web::WebDriver::Error::from_code(Web::WebDriver::ErrorCode::NoSuchUserContext, "User context not found"sv));
+            TRY_OR_COMPLETE(validate_user_context(user_context_id));
         }
     }
 

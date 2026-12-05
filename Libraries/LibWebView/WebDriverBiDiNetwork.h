@@ -14,7 +14,7 @@
 
 namespace WebView {
 
-WEBVIEW_API Web::WebDriver::BiDiSessionState session_state_for_hosted_traversables(Web::WebDriver::BiDiSessionState const&, HashTable<String> const&);
+WEBVIEW_API Web::WebDriver::BiDiSessionState session_state_for_hosted_traversables(Web::WebDriver::BiDiSessionState const&, HashTable<String> const&, Optional<StringView> user_context_id = {});
 
 WEBVIEW_API Optional<u64> take_network_interception(JsonObject& parameters);
 
@@ -26,9 +26,11 @@ class WebDriverBiDiNetwork {
 
 public:
     using ValidateContext = Function<ErrorOr<void, Web::WebDriver::Error>(String const&)>;
-    ErrorOr<JsonValue, Web::WebDriver::Error> run_command(StringView method, JsonObject const&, ValidateContext const&);
+    using ValidateUserContext = Function<ErrorOr<void, Web::WebDriver::Error>(String const&)>;
+    ErrorOr<JsonValue, Web::WebDriver::Error> run_command(StringView method, JsonObject const&, ValidateContext const&, ValidateUserContext const&);
     void update_session_state(Web::WebDriver::BiDiSessionState&, Function<String(String const&)> const& context_id) const;
     void context_destroyed(String const&);
+    void user_context_destroyed(String const&);
 
 private:
     // https://w3c.github.io/webdriver-bidi/#intercept-map

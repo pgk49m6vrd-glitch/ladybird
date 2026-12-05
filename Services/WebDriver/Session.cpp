@@ -103,8 +103,12 @@ ErrorOr<NonnullRefPtr<Session::NewSessionPromise>> Session::create(NonnullRefPtr
                          capabilities.set("proxy"sv, JsonObject {});
                      }
 
-                     // FIXME: 4. If capabilites has a property named "acceptInsecureCerts", set the endpoint node's accept insecure TLS flag
-                     //           to the result of getting a property named "acceptInsecureCerts" from capabilities.
+                     // 4. If capabilities has a property named "acceptInsecureCerts", set the endpoint node's accept insecure TLS flag
+                     //    to the result of getting a property named "acceptInsecureCerts" from capabilities.
+                     if (auto accept_insecure_certs = capabilities.get_bool("acceptInsecureCerts"sv); accept_insecure_certs.has_value()) {
+                         Web::WebDriver::set_accept_insecure_tls(*accept_insecure_certs);
+                         session->m_browser_connection->async_set_accept_insecure_certs(*accept_insecure_certs);
+                     }
 
                      // 5. Let user prompt handler capability be the result of getting property "unhandledPromptBehavior" from capabilities.
                      auto user_prompt_handler_capability = capabilities.get_object("unhandledPromptBehavior"sv);
@@ -159,7 +163,10 @@ ErrorOr<NonnullRefPtr<Session::NewSessionPromise>> Session::create(NonnullRefPtr
                          }));
                      }
 
-                     // FIXME: 10. Process any extension capabilities in capabilities in an implementation-defined manner.
+                     // 10. Process any extension capabilities in capabilities in an implementation-defined manner.
+                     // NB: Ladybird extension capabilities ("ladybird:headless" and "ladybird:enableTestHooks") are parsed into
+                     //     session->m_options on construction; headless mode is applied when launching the browser, and test hooks
+                     //     are queried via session->test_hooks_enabled().
 
                      // 11. Run any WebDriver new session algorithm defined in external specifications, with arguments session, capabilities, and flags.
                      // https://w3c.github.io/webdriver-bidi/#establishing
@@ -404,7 +411,8 @@ void Session::close()
         // 2. Set the user prompt handler to null.
         Web::WebDriver::set_user_prompt_handler({});
 
-        // FIXME: 3. Unset the accept insecure TLS flag.
+        // 3. Unset the accept insecure TLS flag.
+        Web::WebDriver::reset_accept_insecure_tls();
 
         // 4. Reset the has proxy configuration flag to its default value.
         Web::WebDriver::reset_has_proxy_configuration();
@@ -473,13 +481,13 @@ ErrorOr<void> Session::accept_browser_transport(NonnullOwnPtr<IPC::Transport> tr
         session->reject_pending_browser_commands();
         session->close();
     };
-    browser_connection->on_did_create_window = [weak_session = make_weak_ref()](String window_handle) {
+    browser_connection->on_did_create_window = [weak_session = make_weak_ref()](String window_handle, String user_context_id) {
         auto session = weak_session.strong_ref();
         if (!session)
             return;
         session->cancel_browser_startup_timeout();
         if (!session->m_windows.contains(window_handle))
-            session->m_windows.set(window_handle, Session::Window { window_handle });
+            session->m_windows.set(window_handle, Session::Window { window_handle, move(user_context_id) });
         if (session->m_current_window_handle.is_empty())
             session->m_current_window_handle = window_handle;
 
@@ -916,6 +924,13 @@ Vector<String> Session::top_level_traversable_ids() const
     return ids;
 }
 
+String Session::user_context_id_of_window(StringView handle) const
+{
+    if (auto window = m_windows.get(handle); window.has_value() && !window->user_context_id.is_empty())
+        return window->user_context_id;
+    return "default"_string;
+}
+
 NonnullRefPtr<Session::WebDriverPromise> Session::perform_bidi_browser_command(StringView method, JsonValue params)
 {
     return perform_browser_command([this, method = MUST(String::from_utf8(method)), params = move(params)](u64 command_id) mutable {
@@ -927,6 +942,13 @@ NonnullRefPtr<Session::WebDriverPromise> Session::get_bidi_top_level_traversable
 {
     return perform_browser_command([this, navigable_ids = move(navigable_ids)](u64 command_id) mutable {
         m_browser_connection->async_bidi_get_top_level_traversables(command_id, move(navigable_ids));
+    });
+}
+
+NonnullRefPtr<Session::WebDriverPromise> Session::get_bidi_user_context_top_level_traversables(Vector<String> user_context_ids)
+{
+    return perform_browser_command([this, user_context_ids = move(user_context_ids)](u64 command_id) mutable {
+        m_browser_connection->async_bidi_get_user_context_top_level_traversables(command_id, move(user_context_ids));
     });
 }
 

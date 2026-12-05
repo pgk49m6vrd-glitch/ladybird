@@ -1292,6 +1292,15 @@ Web::HTML::CrossProcessId Application::allocate_ui_process_cross_process_id()
     return m_ui_process_cross_process_id_allocator.allocate();
 }
 
+NonnullRefPtr<BrowsingSession> Application::create_isolated_session()
+{
+    auto session = BrowsingSession::create(IsPrivate::Yes);
+    session->permission_manager = PermissionManager::create_for_private_session(*the().m_default_session->permission_manager);
+    session->permission_manager->register_observer(*the().m_permission_manager_observer);
+    session->permission_manager->on_deadlines_changed = [] { the().schedule_permission_expiry(); };
+    return session;
+}
+
 NonnullRefPtr<BrowsingSession> Application::session_for_new_view(IsPrivate is_private)
 {
     if (is_private == IsPrivate::No)
@@ -1300,10 +1309,7 @@ NonnullRefPtr<BrowsingSession> Application::session_for_new_view(IsPrivate is_pr
     if (auto session = the().m_private_session.strong_ref())
         return *session;
 
-    auto session = BrowsingSession::create(IsPrivate::Yes);
-    session->permission_manager = PermissionManager::create_for_private_session(*the().m_default_session->permission_manager);
-    session->permission_manager->register_observer(*the().m_permission_manager_observer);
-    session->permission_manager->on_deadlines_changed = [] { the().schedule_permission_expiry(); };
+    auto session = create_isolated_session();
     the().m_private_session = session;
     return session;
 }
@@ -1389,8 +1395,12 @@ WebDriverBrowserConnection* Application::webdriver_browser_connection()
 
 void Application::notify_webdriver_window_created(String const& handle)
 {
-    if (auto* connection = webdriver_browser_connection())
-        connection->async_did_create_window(handle);
+    if (auto* connection = webdriver_browser_connection()) {
+        auto user_context_id = "default"_string;
+        if (auto* webdriver_bidi = WebDriverBiDi::the())
+            user_context_id = webdriver_bidi->user_context_id_for_window(handle);
+        connection->async_did_create_window(handle, move(user_context_id));
+    }
 }
 
 void Application::notify_webdriver_window_closed(String const& handle)
@@ -1415,7 +1425,12 @@ void Application::push_webdriver_session_config(ViewImplementation& view)
 void Application::push_webdriver_session_config(WebContentPage& page)
 {
     auto const& config = m_webdriver_session_config;
-    page.async_set_webdriver_session_config(config.user_prompt_handler, config.page_load_strategy, config.strict_file_interactability, config.timeouts);
+    auto user_prompt_handler = config.user_prompt_handler;
+    if (auto* webdriver_bidi = WebDriverBiDi::the()) {
+        if (auto override_handler = webdriver_bidi->user_prompt_handler_for_session(page.view().session()); override_handler.has_value())
+            user_prompt_handler = *override_handler;
+    }
+    page.async_set_webdriver_session_config(user_prompt_handler, config.page_load_strategy, config.strict_file_interactability, config.timeouts);
 }
 
 void Application::update_webdriver_session_config(Badge<WebDriverBrowserConnection>, Function<void(WebDriverSessionConfig&)> update)
@@ -1426,6 +1441,11 @@ void Application::update_webdriver_session_config(Badge<WebDriverBrowserConnecti
         push_webdriver_session_config(view);
         return IterationDecision::Continue;
     });
+}
+
+void Application::set_webdriver_accept_insecure_certs(Badge<WebDriverBrowserConnection>, bool accept_insecure_certs)
+{
+    request_server_manager().set_accept_insecure_certificates(*m_default_session, accept_insecure_certs);
 }
 
 Optional<u64> Application::webdriver_page_load_timeout() const

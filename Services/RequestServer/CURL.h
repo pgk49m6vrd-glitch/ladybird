@@ -44,6 +44,9 @@ CURLcode configure_tls_handshake(CURL*);
 // Applies one or more custom root certificate PEM files to a curl easy handle.
 CURLcode apply_custom_root_certificates(CURL*, ReadonlySpan<ByteString> certificate_paths);
 
+bool accept_insecure_certificates();
+void set_accept_insecure_certificates(bool);
+
 // The caller keeps the collector alive until the handle is cleaned up, including if the TLS handshake fails.
 CURLcode configure_certificate_verification(CURL*, AIACollector&);
 

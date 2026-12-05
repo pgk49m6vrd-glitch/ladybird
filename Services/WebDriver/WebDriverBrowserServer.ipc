@@ -1,7 +1,7 @@
 #include <LibWebCommon/WebDriver/Response.h>
 
 endpoint WebDriverBrowserServer {
-    did_create_window(String handle) =|
+    did_create_window(String handle, String user_context_id) =|
     did_close_window(String handle) =|
     command_complete(u64 command_id, Web::WebDriver::Response response) =|
 

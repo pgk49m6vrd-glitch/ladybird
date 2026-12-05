@@ -188,3 +188,44 @@ TEST_CASE(webdriver_response_ipc_roundtrip)
     EXPECT_EQ(decoded_err.error().error, "invalid argument"sv);
     EXPECT_EQ(decoded_err.error().message, "bad input"sv);
 }
+
+TEST_CASE(webdriver_accept_insecure_certs_capability)
+{
+    Web::WebDriver::reset_accept_insecure_tls();
+    EXPECT(!Web::WebDriver::accept_insecure_tls().has_value());
+
+    // When unset, both acceptInsecureCerts=true and acceptInsecureCerts=false match.
+    auto allow_true = Web::WebDriver::process_capabilities(
+        parse(R"({"capabilities":{"alwaysMatch":{"acceptInsecureCerts":true}}})"sv),
+        Web::WebDriver::SessionFlags::Http);
+    EXPECT(!allow_true.is_error());
+    EXPECT(allow_true.value().is_object());
+    EXPECT_EQ(allow_true.value().as_object().get_bool("acceptInsecureCerts"sv), true);
+
+    auto allow_false = Web::WebDriver::process_capabilities(
+        parse(R"({"capabilities":{"alwaysMatch":{"acceptInsecureCerts":false}}})"sv),
+        Web::WebDriver::SessionFlags::Http);
+    EXPECT(!allow_false.is_error());
+    EXPECT(allow_false.value().is_object());
+    EXPECT_EQ(allow_false.value().as_object().get_bool("acceptInsecureCerts"sv), false);
+
+    // When set on the endpoint node, mismatched requests fail to match while matching requests succeed.
+    Web::WebDriver::set_accept_insecure_tls(true);
+    EXPECT_EQ(Web::WebDriver::accept_insecure_tls(), true);
+
+    auto mismatch = Web::WebDriver::process_capabilities(
+        parse(R"({"capabilities":{"alwaysMatch":{"acceptInsecureCerts":false}}})"sv),
+        Web::WebDriver::SessionFlags::Http);
+    EXPECT(!mismatch.is_error());
+    EXPECT(mismatch.value().is_null());
+
+    auto match = Web::WebDriver::process_capabilities(
+        parse(R"({"capabilities":{"alwaysMatch":{"acceptInsecureCerts":true}}})"sv),
+        Web::WebDriver::SessionFlags::Http);
+    EXPECT(!match.is_error());
+    EXPECT(match.value().is_object());
+    EXPECT_EQ(match.value().as_object().get_bool("acceptInsecureCerts"sv), true);
+
+    Web::WebDriver::reset_accept_insecure_tls();
+    EXPECT(!Web::WebDriver::accept_insecure_tls().has_value());
+}

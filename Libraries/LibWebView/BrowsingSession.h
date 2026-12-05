@@ -69,6 +69,9 @@ public:
     // Every RequestServer of the session accepts these, including those launched after the user trusted them.
     Vector<CertificateException> trusted_certificates;
 
+    // When true (e.g. WebDriver acceptInsecureCerts), every RequestServer of the session skips TLS certificate verification.
+    bool accept_insecure_certificates { false };
+
 private:
     explicit BrowsingSession(IsPrivate);
 

@@ -21,7 +21,7 @@ class WEBVIEW_API HeadlessWebView : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    static NonnullOwnPtr<HeadlessWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No);
+    static NonnullOwnPtr<HeadlessWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize window_size, IsPrivate = IsPrivate::No, RefPtr<BrowsingSession> = nullptr);
     enum class IsOwnedByParent : bool {
         No,
         Yes,
@@ -52,7 +52,7 @@ public:
     }
 
 protected:
-    HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, IsPrivate = IsPrivate::No);
+    HeadlessWebView(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, IsPrivate = IsPrivate::No, RefPtr<BrowsingSession> = nullptr);
 
     void propagate_web_content_crash(WebContentCrashReason);
     HeadlessWebView& adopt_child_web_view(NonnullOwnPtr<HeadlessWebView>);
@@ -61,7 +61,7 @@ protected:
     virtual Core::AnonymousBuffer system_theme() override { return m_theme; }
     virtual Optional<ScreenRects> screen_rects() const override;
     void update_zoom() override;
-    ViewImplementation* create_view_for_new_tab_or_window(IsPrivate) override;
+    ViewImplementation* create_view_for_new_tab_or_window(IsPrivate, RefPtr<BrowsingSession> = nullptr) override;
 
     virtual Web::DevicePixelSize viewport_size() const override { return m_viewport_size; }
     virtual Gfx::IntPoint to_content_position(Gfx::IntPoint widget_position) const override { return widget_position; }
