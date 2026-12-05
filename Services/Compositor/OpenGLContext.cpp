@@ -21,6 +21,7 @@ extern "C" {
 #include <EGL/eglext_angle.h>
 }
 
+#include <AK/Array.h>
 #include <AK/HashMap.h>
 #include <AK/OwnPtr.h>
 #include <AK/String.h>
@@ -29,6 +30,10 @@ extern "C" {
 #include <LibGfx/SharedImageBuffer.h>
 #ifdef USE_VULKAN_DMABUF_IMAGES
 #    include <LibGfx/VulkanImage.h>
+#    include <gpu/ganesh/GrBackendSemaphore.h>
+#    include <gpu/ganesh/GrDirectContext.h>
+#    include <gpu/ganesh/vk/GrVkBackendSemaphore.h>
+#    include <unistd.h>
 #endif
 #include <Compositor/OpenGLContext.h>
 #include <Compositor/SkiaBackendContext.h>
@@ -102,6 +107,7 @@ struct OpenGLContext::Impl {
     struct {
         PFNEGLQUERYDMABUFFORMATSEXTPROC query_dma_buf_formats { nullptr };
         PFNEGLQUERYDMABUFMODIFIERSEXTPROC query_dma_buf_modifiers { nullptr };
+        PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence_fd { nullptr };
     } ext_procs;
 #endif
 };
@@ -336,6 +342,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
 #    ifdef USE_VULKAN_DMABUF_IMAGES
     PFNEGLQUERYDMABUFFORMATSEXTPROC pfn_egl_query_dma_buf_formats_ext = nullptr;
     PFNEGLQUERYDMABUFMODIFIERSEXTPROC pfn_egl_query_dma_buf_modifiers_ext = nullptr;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC pfn_egl_dup_native_fence_fd_android = nullptr;
 
     if (!use_cpu_painting_surface) {
         pfn_egl_query_dma_buf_formats_ext = reinterpret_cast<PFNEGLQUERYDMABUFFORMATSEXTPROC>(eglGetProcAddress("eglQueryDmaBufFormatsEXT"));
@@ -349,6 +356,10 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
             dbgln("eglQueryDmaBufModifiersEXT unavailable");
             return {};
         }
+
+        auto const* egl_extensions = eglQueryString(display, EGL_EXTENSIONS);
+        if (egl_extensions && StringView { egl_extensions, strlen(egl_extensions) }.split_view(' ').contains_slow("EGL_ANDROID_native_fence_sync"sv))
+            pfn_egl_dup_native_fence_fd_android = reinterpret_cast<PFNEGLDUPNATIVEFENCEFDANDROIDPROC>(eglGetProcAddress("eglDupNativeFenceFDANDROID"));
     }
 #    endif
 
@@ -375,6 +386,7 @@ OwnPtr<OpenGLContext> OpenGLContext::create(RefPtr<Gfx::SkiaBackendContext> skia
                                                          .ext_procs = {
                                                              .query_dma_buf_formats = pfn_egl_query_dma_buf_formats_ext,
                                                              .query_dma_buf_modifiers = pfn_egl_query_dma_buf_modifiers_ext,
+                                                             .dup_native_fence_fd = pfn_egl_dup_native_fence_fd_android,
                                                          },
 #    endif
                                                      },
@@ -503,71 +515,75 @@ bool OpenGLContext::allocate_vkimage_color_buffer(ColorBuffer& color_buffer, Gfx
 {
     VERIFY(m_skia_backend_context);
 
-    VkFormat vulkan_format = VK_FORMAT_B8G8R8A8_UNORM;
-    uint32_t drm_format = Gfx::vk_format_to_drm_format(vulkan_format);
-
-    // Ensure that our format is supported by the implementation.
-    // FIXME: try other formats if not?
     EGLint num_formats = 0;
     m_impl->ext_procs.query_dma_buf_formats(m_impl->display, 0, nullptr, &num_formats);
     Vector<EGLint> egl_formats;
     egl_formats.resize(num_formats);
     m_impl->ext_procs.query_dma_buf_formats(m_impl->display, num_formats, egl_formats.data(), &num_formats);
-    if (egl_formats.find(drm_format) == egl_formats.end()) {
-        dbgln("Compositor: DMABUF format {:#x} is not supported by this driver; falling back to a CPU painting surface", drm_format);
-        return false;
-    }
 
-    EGLint num_modifiers = 0;
-    m_impl->ext_procs.query_dma_buf_modifiers(m_impl->display, drm_format, 0, nullptr, nullptr, &num_modifiers);
-    Vector<uint64_t> egl_modifiers;
-    egl_modifiers.resize(num_modifiers);
-    Vector<EGLBoolean> external_only;
-    external_only.resize(num_modifiers);
-    m_impl->ext_procs.query_dma_buf_modifiers(m_impl->display, drm_format, num_modifiers, egl_modifiers.data(), external_only.data(), &num_modifiers);
-    Vector<uint64_t> renderable_modifiers;
-    for (int i = 0; i < num_modifiers; ++i) {
-        if (!external_only[i]) {
-            renderable_modifiers.append(egl_modifiers[i]);
-        }
-    }
-
-    auto vulkan_image_or_error = Gfx::create_shared_vulkan_image(m_skia_backend_context->vulkan_context(), size.width(), size.height(), vulkan_format, renderable_modifiers);
-    if (vulkan_image_or_error.is_error()) {
-        dbgln("Compositor: create_shared_vulkan_image failed ({}); falling back to a CPU painting surface", vulkan_image_or_error.error());
-        return false;
-    }
-    auto vulkan_image = vulkan_image_or_error.release_value();
-    color_buffer.painting_surface = Gfx::PaintingSurface::create_from_vkimage(*m_skia_backend_context, vulkan_image, origin);
-
-    EGLAttrib attribs[] = {
-        EGL_WIDTH,
-        size.width(),
-        EGL_HEIGHT,
-        size.height(),
-        EGL_LINUX_DRM_FOURCC_EXT,
-        drm_format,
-        EGL_DMA_BUF_PLANE0_FD_EXT,
-        vulkan_image->get_dma_buf_fd(), // EGL takes ownership of the fd
-        EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-        0,
-        EGL_DMA_BUF_PLANE0_PITCH_EXT,
-        static_cast<uint32_t>(vulkan_image->info.row_pitch),
-        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-        static_cast<uint32_t>(vulkan_image->info.modifier & 0xffffffff),
-        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-        static_cast<uint32_t>(vulkan_image->info.modifier >> 32),
-        EGL_NONE,
+    static constexpr Array<VkFormat, 2> candidate_formats = {
+        VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_R8G8B8A8_UNORM,
     };
-    color_buffer.egl_image = eglCreateImage(m_impl->display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
-    if (color_buffer.egl_image == EGL_NO_IMAGE) {
-        dbgln("Compositor: eglCreateImage for the DMABUF failed; falling back to a CPU painting surface");
-        free_color_buffer(color_buffer);
-        return false;
+
+    for (auto vulkan_format : candidate_formats) {
+        uint32_t drm_format = Gfx::vk_format_to_drm_format(vulkan_format);
+        if (egl_formats.find(drm_format) == egl_formats.end())
+            continue;
+
+        EGLint num_modifiers = 0;
+        m_impl->ext_procs.query_dma_buf_modifiers(m_impl->display, drm_format, 0, nullptr, nullptr, &num_modifiers);
+        Vector<uint64_t> egl_modifiers;
+        egl_modifiers.resize(num_modifiers);
+        Vector<EGLBoolean> external_only;
+        external_only.resize(num_modifiers);
+        m_impl->ext_procs.query_dma_buf_modifiers(m_impl->display, drm_format, num_modifiers, egl_modifiers.data(), external_only.data(), &num_modifiers);
+        Vector<uint64_t> renderable_modifiers;
+        for (int i = 0; i < num_modifiers; ++i) {
+            if (!external_only[i])
+                renderable_modifiers.append(egl_modifiers[i]);
+        }
+
+        auto vulkan_image_or_error = Gfx::create_shared_vulkan_image(m_skia_backend_context->vulkan_context(), size.width(), size.height(), vulkan_format, renderable_modifiers);
+        if (vulkan_image_or_error.is_error()) {
+            dbgln("Compositor: create_shared_vulkan_image failed for format {:#x} ({})", drm_format, vulkan_image_or_error.error());
+            continue;
+        }
+        auto vulkan_image = vulkan_image_or_error.release_value();
+
+        EGLAttrib attribs[] = {
+            EGL_WIDTH,
+            size.width(),
+            EGL_HEIGHT,
+            size.height(),
+            EGL_LINUX_DRM_FOURCC_EXT,
+            drm_format,
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            vulkan_image->get_dma_buf_fd(), // EGL takes ownership of the fd
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            0,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            static_cast<uint32_t>(vulkan_image->info.row_pitch),
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            static_cast<uint32_t>(vulkan_image->info.modifier & 0xffffffff),
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+            static_cast<uint32_t>(vulkan_image->info.modifier >> 32),
+            EGL_NONE,
+        };
+        color_buffer.egl_image = eglCreateImage(m_impl->display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
+        if (color_buffer.egl_image == EGL_NO_IMAGE) {
+            dbgln("Compositor: eglCreateImage for DMABUF format {:#x} failed", drm_format);
+            free_color_buffer(color_buffer);
+            continue;
+        }
+
+        color_buffer.painting_surface = Gfx::PaintingSurface::create_from_vkimage(*m_skia_backend_context, vulkan_image, origin);
+        create_texture_from_egl_image(color_buffer);
+        return true;
     }
 
-    create_texture_from_egl_image(color_buffer);
-    return true;
+    dbgln("Compositor: No supported DMABUF format available; falling back to a CPU painting surface");
+    return false;
 }
 #endif
 
@@ -764,9 +780,48 @@ void OpenGLContext::flush_drawing_buffer()
         glFinish();
     else
         eglWaitUntilWorkScheduledANGLE(m_impl->display);
+#    elif defined(USE_VULKAN_DMABUF_IMAGES)
+    bool synced_with_fence = false;
+    if (!m_impl->uses_cpu_painting_surface && m_skia_backend_context && m_impl->ext_procs.dup_native_fence_fd) {
+        auto const& vulkan_context = m_skia_backend_context->vulkan_context();
+        if (vulkan_context.ext_procs.import_semaphore_fd) {
+            auto sync = eglCreateSync(m_impl->display, EGL_SYNC_NATIVE_FENCE_ANDROID, nullptr);
+            if (sync != EGL_NO_SYNC) {
+                glFlush();
+                int fence_fd = m_impl->ext_procs.dup_native_fence_fd(m_impl->display, sync);
+                eglDestroySync(m_impl->display, sync);
+                if (fence_fd != EGL_NO_NATIVE_FENCE_FD_ANDROID) {
+                    VkSemaphoreCreateInfo semaphore_create_info {};
+                    semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+                    VkSemaphore vk_semaphore = VK_NULL_HANDLE;
+                    if (vkCreateSemaphore(vulkan_context.logical_device, &semaphore_create_info, nullptr, &vk_semaphore) == VK_SUCCESS) {
+                        VkImportSemaphoreFdInfoKHR import_info {};
+                        import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+                        import_info.semaphore = vk_semaphore;
+                        import_info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+                        import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+                        import_info.fd = fence_fd;
+                        if (vulkan_context.ext_procs.import_semaphore_fd(vulkan_context.logical_device, &import_info) == VK_SUCCESS) {
+                            // Vulkan takes ownership of fence_fd on a successful import.
+                            auto backend_semaphore = GrBackendSemaphores::MakeVk(vk_semaphore);
+                            if (m_skia_backend_context->sk_context()->wait(1, &backend_semaphore, true))
+                                synced_with_fence = true;
+                            else
+                                vkDestroySemaphore(vulkan_context.logical_device, vk_semaphore, nullptr);
+                        } else {
+                            close(fence_fd);
+                            vkDestroySemaphore(vulkan_context.logical_device, vk_semaphore, nullptr);
+                        }
+                    } else {
+                        close(fence_fd);
+                    }
+                }
+            }
+        }
+    }
+    if (!synced_with_fence)
+        glFinish();
 #    else
-    // FIXME: CPU sync for now, but it would be better to export a fence and have Skia wait for it before reading from a
-    //        shared surface
     glFinish();
 #    endif
 
@@ -903,11 +958,9 @@ bool OpenGLContext::supports_pack_subimage_parameters() const
 
 bool OpenGLContext::can_copy_images_into_textures()
 {
-#if defined(AK_OS_MACOS) || defined(USE_VULKAN_DMABUF_IMAGES)
+#if defined(AK_OS_MACOS) || defined(USE_VULKAN_DMABUF_IMAGES) || defined(USE_DIRECTX)
     return m_skia_backend_context && !m_impl->uses_cpu_painting_surface && supports_copy_texture();
 #else
-    // FIXME: Windows shares color buffers too, but ANGLE's Direct3D 11 device may not have run a copy out of the upload
-    //        buffer yet when Skia's Direct3D 12 device draws the next upload into it.
     return false;
 #endif
 }
@@ -956,6 +1009,11 @@ bool OpenGLContext::copy_image_into_bound_texture([[maybe_unused]] SkImage const
     GLint destination_texture = 0;
     glGetIntegerv(destination_binding.value(), &destination_texture);
     glCopySubTextureCHROMIUM(upload_color_buffer.texture, 0, target, destination_texture, level, xoffset, yoffset, 0, 0, size.width(), size.height(), flip_y, premultiply_alpha, GL_FALSE);
+#    ifdef USE_DIRECTX
+    // Wait for ANGLE's Direct3D 11 device to finish copying out of the shared upload buffer before
+    // Skia's Direct3D 12 device can draw the next upload into it.
+    glFinish();
+#    endif
     return true;
 #else
     return false;

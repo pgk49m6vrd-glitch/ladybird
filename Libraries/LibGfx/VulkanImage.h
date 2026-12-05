@@ -51,7 +51,8 @@ static inline uint32_t vk_format_to_drm_format(VkFormat format)
     switch (format) {
     case VK_FORMAT_B8G8R8A8_UNORM:
         return DRM_FORMAT_ARGB8888;
-    // add more as needed
+    case VK_FORMAT_R8G8B8A8_UNORM:
+        return DRM_FORMAT_ABGR8888;
     default:
         VERIFY_NOT_REACHED();
         return DRM_FORMAT_INVALID;

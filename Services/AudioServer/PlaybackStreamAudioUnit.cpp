@@ -7,6 +7,7 @@
  */
 
 #include <AK/Atomic.h>
+#include <AK/AtomicRefCounted.h>
 #include <AK/Math.h>
 #include <AK/Mutex.h>
 #include <AK/SourceLocation.h>
@@ -15,7 +16,9 @@
 #include <AudioServer/PlatformAudio.h>
 #include <AudioServer/PlaybackStreamAudioUnit.h>
 #include <LibAudio/CoreAudioChannelLayout.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/ThreadedPromise.h>
+#include <LibThreading/Thread.h>
 
 #include <AudioToolbox/AudioFormat.h>
 #include <AudioUnit/AudioUnit.h>
@@ -166,7 +169,7 @@ static Optional<ChannelMap> channel_map_of_device_layout_if_every_channel_is_nam
     return channel_map.release_value();
 }
 
-class AudioState : public RefCounted<AudioState> {
+class AudioState : public AtomicRefCounted<AudioState> {
 public:
     static ErrorOr<NonnullRefPtr<AudioState>> create(PlaybackStream::AudioDataRequestCallback data_request_callback, OutputState initial_output_state)
     {
@@ -374,16 +377,26 @@ NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(Out
 NonnullRefPtr<PlaybackStream::CreatePromise> PlaybackStreamAudioUnit::create(OutputState initial_output_state, u32, AudioDataRequestCallback&& data_request_callback)
 {
     auto promise = CreatePromise::construct();
-    // FIXME: Create the AudioState off this thread. It sets up the audio output synchronously, which can take up to
-    //        50ms under normal circumstances.
-    auto state_or_error = AudioState::create(move(data_request_callback), initial_output_state);
-    if (state_or_error.is_error()) {
-        promise->reject(state_or_error.release_error());
-        return promise;
-    }
-    auto state = state_or_error.release_value();
-    auto stream = adopt_ref(*new PlaybackStreamAudioUnit(move(state)));
-    promise->resolve(stream);
+    auto& main_thread_event_loop = Core::EventLoop::current();
+
+    auto thread = MUST(Threading::Thread::try_create("AudioUnit Init"sv, [promise, &main_thread_event_loop, initial_output_state, data_request_callback = move(data_request_callback)]() mutable {
+        auto state_or_error = AudioState::create(move(data_request_callback), initial_output_state);
+        if (state_or_error.is_error()) {
+            main_thread_event_loop.deferred_invoke([promise = move(promise), error = state_or_error.release_error()] mutable {
+                promise->reject(move(error));
+            });
+            return 1;
+        }
+        auto state = state_or_error.release_value();
+        main_thread_event_loop.deferred_invoke([promise = move(promise), state = move(state)] mutable {
+            auto stream = adopt_ref(*new PlaybackStreamAudioUnit(move(state)));
+            promise->resolve(move(stream));
+        });
+        return 0;
+    }));
+
+    thread->start();
+    thread->detach();
     return promise;
 }
 

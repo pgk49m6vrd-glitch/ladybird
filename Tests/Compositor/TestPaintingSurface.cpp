@@ -118,6 +118,42 @@ TEST_CASE(surface_too_wide_for_a_bitmap_is_an_error)
     EXPECT(surface.is_error());
 }
 
+TEST_CASE(bgrx8888_garbage_alpha_treated_as_opaque_by_skia)
+{
+    auto bgrx = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRx8888, Gfx::AlphaType::Premultiplied, { 2, 1 }));
+    // Write pixels whose unused 'x' byte is not 0xFF (0x00 and 0x22).
+    bgrx->scanline(0)[0] = 0x000000FFu; // Blue with garbage alpha 0x00
+    bgrx->scanline(0)[1] = 0x2200FF00u; // Green with garbage alpha 0x22
+    EXPECT(!Gfx::bgrx8888_pixels_have_opaque_alpha(bgrx->size(), bgrx->scanline(0), bgrx->pitch()));
+
+    auto verify_image = [](sk_sp<SkImage> const& image) {
+        auto dst = Gfx::PaintingSurface::create_with_size({ 2, 1 }, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied);
+        dst->canvas().clear(SK_ColorWHITE);
+        dst->canvas().drawImage(image, 0, 0);
+        auto readback = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 2, 1 }));
+        dst->read_into_bitmap(*readback);
+        EXPECT_EQ(readback->get_pixel(0, 0), Gfx::Color(0, 0, 255, 255));
+        EXPECT_EQ(readback->get_pixel(1, 0), Gfx::Color(0, 255, 0, 255));
+    };
+
+    verify_image(Gfx::sk_image_from_bitmap(*bgrx, Gfx::ColorSpace {}));
+
+    auto bgrx_for_adopt = MUST(bgrx->clone());
+    verify_image(Gfx::sk_image_adopting_bitmap(bgrx_for_adopt, Gfx::ColorSpace {}));
+
+    auto dst_write = Gfx::PaintingSurface::create_with_size({ 2, 1 }, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied);
+    dst_write->canvas().clear(SK_ColorWHITE);
+    dst_write->write_from_bitmap(*bgrx);
+    auto write_readback = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, { 2, 1 }));
+    dst_write->read_into_bitmap(*write_readback);
+    EXPECT_EQ(write_readback->get_pixel(0, 0), Gfx::Color(0, 0, 255, 255));
+    EXPECT_EQ(write_readback->get_pixel(1, 0), Gfx::Color(0, 255, 0, 255));
+
+    auto wrapped = Gfx::PaintingSurface::wrap_bitmap(*bgrx);
+    EXPECT(Gfx::bgrx8888_pixels_have_opaque_alpha(bgrx->size(), bgrx->scanline(0), bgrx->pitch()));
+    (void)wrapped;
+}
+
 #if !defined(AK_OS_WINDOWS)
 static constexpr auto lost_gpu_context_variable = "LADYBIRD_TEST_LOST_GPU_CONTEXT"sv;
 

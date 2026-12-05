@@ -86,7 +86,8 @@ static SkColorType vk_format_to_sk_color_type(VkFormat format)
     switch (format) {
     case VK_FORMAT_B8G8R8A8_UNORM:
         return kBGRA_8888_SkColorType;
-    // add more as needed
+    case VK_FORMAT_R8G8B8A8_UNORM:
+        return kRGBA_8888_SkColorType;
     default:
         VERIFY_NOT_REACHED();
         return kUnknown_SkColorType;
@@ -222,6 +223,8 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
     }
 
     auto bitmap = TRY(Bitmap::create(color_type, alpha_type, size));
+    if (color_type == BitmapFormat::BGRx8888)
+        set_opaque_alpha_for_bgrx8888_in_place(*bitmap);
     auto properties = Compositor::skia_text_surface_properties(SkSurfaceProps::kDefault_Flag, text_antialiasing == TextAntialiasing::LCD);
     auto surface = SkSurfaces::WrapPixels(image_info, bitmap->begin(), bitmap->pitch(), &properties);
     if (!surface)
@@ -231,6 +234,8 @@ ErrorOr<NonnullRefPtr<PaintingSurface>> PaintingSurface::try_create_with_size(In
 
 NonnullRefPtr<PaintingSurface> PaintingSurface::wrap_bitmap(Bitmap& bitmap, TextAntialiasing text_antialiasing)
 {
+    if (bitmap.format() == BitmapFormat::BGRx8888)
+        set_opaque_alpha_for_bgrx8888_in_place(bitmap);
     auto color_type = to_skia_color_type(bitmap.format());
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto size = bitmap.size();
@@ -302,6 +307,22 @@ void PaintingSurface::write_from_bitmap(Bitmap const& bitmap, IntPoint destinati
     auto color_type = to_skia_color_type(bitmap.format());
     auto alpha_type = to_skia_alpha_type(bitmap.format(), bitmap.alpha_type());
     auto image_info = SkImageInfo::Make(bitmap.width(), bitmap.height(), color_type, alpha_type, skia_color_space_of_pixels(color_space));
+    if (bitmap.format() == BitmapFormat::BGRx8888 && !bgrx8888_pixels_have_opaque_alpha(bitmap.size(), bitmap.begin(), bitmap.pitch())) {
+        auto tight_row_bytes = static_cast<size_t>(bitmap.width()) * sizeof(u32);
+        auto opaque_pixels = ByteBuffer::create_uninitialized(tight_row_bytes * static_cast<size_t>(bitmap.height()));
+        if (!opaque_pixels.is_error()) {
+            auto* dst_bytes = opaque_pixels.value().data();
+            for (int y = 0; y < bitmap.height(); ++y) {
+                auto const* src_row = bitmap.scanline(y);
+                auto* dst_row = reinterpret_cast<u32*>(dst_bytes + static_cast<size_t>(y) * tight_row_bytes);
+                for (int x = 0; x < bitmap.width(); ++x)
+                    dst_row[x] = src_row[x] | 0xFF000000u;
+            }
+            SkPixmap const pixmap(image_info, dst_bytes, tight_row_bytes);
+            impl().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
+            return;
+        }
+    }
     SkPixmap const pixmap(image_info, bitmap.begin(), bitmap.pitch());
     impl().surface->writePixels(pixmap, destination_position.x(), destination_position.y());
 }

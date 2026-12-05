@@ -10,7 +10,8 @@ namespace Gfx {
 
 bool font_format_is_supported(FontFormat const format)
 {
-    // FIXME: Determine these automatically.
+    // Reflects the font format decoders compiled into LibGfx (HarfBuzz OpenType/TrueType/TTC plus
+    // LibGfx/Font/WOFF and LibGfx/Font/WOFF2). Keep in sync with FONT_FORMAT_SUPPORT in fonts_parser.rs.
     switch (format) {
     case FontFormat::EmbeddedOpenType:
         return false;

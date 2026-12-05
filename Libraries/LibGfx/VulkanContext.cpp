@@ -96,13 +96,16 @@ ErrorOr<VkPhysicalDevice> pick_physical_device(VkInstance instance, Optional<Gpu
 }
 
 #ifdef USE_VULKAN_DMABUF_IMAGES
-// NB: The last one is optional, and is only enabled on devices that have it.
-static constexpr Array<char const*, 5> s_enabled_device_extensions = {
+static constexpr Array<char const*, 4> s_required_device_extensions = {
     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
     VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
     VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,
     VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+};
+
+static constexpr Array<char const*, 2> s_optional_device_extensions = {
     VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+    VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
 };
 
 static bool device_has_extension(VkPhysicalDevice physical_device, char const* extension_name)
@@ -115,12 +118,17 @@ static bool device_has_extension(VkPhysicalDevice physical_device, char const* e
     return any_of(extensions, [&](auto const& extension) { return strcmp(extension.extensionName, extension_name) == 0; });
 }
 
-static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice physical_device)
+static Vector<char const*> device_extensions_to_enable(VkPhysicalDevice physical_device)
 {
-    ReadonlySpan<char const*> enabled_extensions = s_enabled_device_extensions;
-    if (device_has_extension(physical_device, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME))
-        return enabled_extensions;
-    return enabled_extensions.trim(enabled_extensions.size() - 1);
+    Vector<char const*> enabled_extensions;
+    enabled_extensions.ensure_capacity(s_required_device_extensions.size() + s_optional_device_extensions.size());
+    for (auto const* extension : s_required_device_extensions)
+        enabled_extensions.unchecked_append(extension);
+    for (auto const* extension : s_optional_device_extensions) {
+        if (device_has_extension(physical_device, extension))
+            enabled_extensions.unchecked_append(extension);
+    }
+    return enabled_extensions;
 }
 
 static Optional<dev_t> render_node_of(VkPhysicalDevice physical_device)
@@ -139,7 +147,7 @@ static Optional<dev_t> render_node_of(VkPhysicalDevice physical_device)
     return makedev(drm_properties.renderMajor, drm_properties.renderMinor);
 }
 #else
-static ReadonlySpan<char const*> device_extensions_to_enable(VkPhysicalDevice)
+static Vector<char const*> device_extensions_to_enable(VkPhysicalDevice)
 {
     return {};
 }
@@ -156,7 +164,7 @@ bool device_can_sample_through_ycbcr_conversion(VkPhysicalDevice physical_device
     return ycbcr_conversion_features.samplerYcbcrConversion == VK_TRUE;
 }
 
-static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device, uint32_t* graphics_queue_family, bool enable_sampling_through_ycbcr_conversion)
+static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device, uint32_t* graphics_queue_family, bool enable_sampling_through_ycbcr_conversion, ReadonlySpan<char const*> enabled_extensions)
 {
     VkDevice device;
 
@@ -202,7 +210,6 @@ static ErrorOr<VkDevice> create_logical_device(VkPhysicalDevice physical_device,
     create_device_info.pNext = &features;
     create_device_info.pQueueCreateInfos = &queue_create_info;
     create_device_info.queueCreateInfoCount = 1;
-    auto enabled_extensions = device_extensions_to_enable(physical_device);
     create_device_info.enabledExtensionCount = enabled_extensions.size();
     create_device_info.ppEnabledExtensionNames = enabled_extensions.data();
 
@@ -274,7 +281,8 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
 
     uint32_t graphics_queue_family = 0;
     auto can_sample_through_ycbcr_conversion = device_can_sample_through_ycbcr_conversion(physical_device);
-    auto* logical_device = TRY(create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion));
+    auto enabled_extensions = device_extensions_to_enable(physical_device);
+    auto* logical_device = TRY(create_logical_device(physical_device, &graphics_queue_family, can_sample_through_ycbcr_conversion, enabled_extensions));
     VkQueue graphics_queue;
     vkGetDeviceQueue(logical_device, graphics_queue_family, 0, &graphics_queue);
 
@@ -294,6 +302,9 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
     if (pfn_vk_get_image_drm_format_modifier_properties_khr == nullptr) {
         return Error::from_string_literal("vkGetImageDrmFormatModifierPropertiesEXT unavailable");
     }
+    PFN_vkImportSemaphoreFdKHR pfn_vk_import_semaphore_fd_khr = nullptr;
+    if (any_of(enabled_extensions, [](char const* extension) { return strcmp(extension, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0; }))
+        pfn_vk_import_semaphore_fd_khr = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(vkGetDeviceProcAddr(logical_device, "vkImportSemaphoreFdKHR"));
 #endif
 
     return VulkanContext {
@@ -305,7 +316,7 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
         .logical_device = logical_device,
         .graphics_queue = graphics_queue,
         .graphics_queue_family = graphics_queue_family,
-        .enabled_device_extensions = device_extensions_to_enable(physical_device),
+        .enabled_device_extensions = move(enabled_extensions),
         .can_sample_through_ycbcr_conversion = can_sample_through_ycbcr_conversion,
 #ifdef USE_VULKAN_DMABUF_IMAGES
         .command_pool = command_pool,
@@ -315,6 +326,7 @@ ErrorOr<VulkanContext> create_vulkan_context(Optional<GpuDeviceIdentity> const& 
             .get_memory_fd = pfn_vk_get_memory_fd_khr,
             .get_memory_fd_properties = pfn_vk_get_memory_fd_properties_khr,
             .get_image_drm_format_modifier_properties = pfn_vk_get_image_drm_format_modifier_properties_khr,
+            .import_semaphore_fd = pfn_vk_import_semaphore_fd_khr,
         },
 #endif
     };

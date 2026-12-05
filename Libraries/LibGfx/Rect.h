@@ -442,9 +442,8 @@ public:
     template<FloatingPoint U>
     [[nodiscard]] ALWAYS_INLINE Rect<U> to_rounded() const
     {
-        // FIXME: We may get away with `rint[lf]?()` here.
-        //        This would even give us some more control of these internals,
-        //        while the break-tie algorithm does not really matter
+        // Use round[fl]() rather than rint[fl]() so half-way tie-breaking is deterministic regardless of the
+        // thread's floating-point rounding mode.
         if constexpr (IsSame<T, float>) {
             return {
                 static_cast<U>(roundf(x())),

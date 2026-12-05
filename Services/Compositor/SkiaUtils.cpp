@@ -491,9 +491,55 @@ sk_sp<SkImageFilter> to_skia_image_filter(ReadonlyBytes serialized_filter, Funct
     return SkiaFilterReader { serialized_filter, image_frame, blur_edge }.read_graph();
 }
 
+bool bgrx8888_pixels_have_opaque_alpha(IntSize size, void const* pixels, size_t pitch)
+{
+    if (size.is_empty())
+        return true;
+    auto const* row_bytes = static_cast<u8 const*>(pixels);
+    for (int y = 0; y < size.height(); ++y) {
+        auto const* row = reinterpret_cast<u32 const*>(row_bytes + static_cast<size_t>(y) * pitch);
+        u32 alpha_bits = 0xFF000000u;
+        for (int x = 0; x < size.width(); ++x)
+            alpha_bits &= row[x];
+        if ((alpha_bits & 0xFF000000u) != 0xFF000000u)
+            return false;
+    }
+    return true;
+}
+
+void set_opaque_alpha_for_bgrx8888_in_place(Bitmap& bitmap)
+{
+    VERIFY(bitmap.format() == BitmapFormat::BGRx8888);
+    if (bitmap.size().is_empty())
+        return;
+    for (int y = 0; y < bitmap.height(); ++y) {
+        auto* row = bitmap.scanline(y);
+        for (int x = 0; x < bitmap.width(); ++x)
+            row[x] |= 0xFF000000u;
+    }
+}
+
+static sk_sp<SkImage> sk_image_copying_bgrx8888_with_opaque_alpha(SkImageInfo const& info, IntSize size, void const* pixels, size_t pitch)
+{
+    auto tight_row_bytes = static_cast<size_t>(size.width()) * sizeof(u32);
+    auto total_bytes = tight_row_bytes * static_cast<size_t>(size.height());
+    auto data = SkData::MakeUninitialized(total_bytes);
+    auto* dst_bytes = static_cast<u8*>(data->writable_data());
+    auto const* src_bytes = static_cast<u8 const*>(pixels);
+    for (int y = 0; y < size.height(); ++y) {
+        auto const* src_row = reinterpret_cast<u32 const*>(src_bytes + static_cast<size_t>(y) * pitch);
+        auto* dst_row = reinterpret_cast<u32*>(dst_bytes + static_cast<size_t>(y) * tight_row_bytes);
+        for (int x = 0; x < size.width(); ++x)
+            dst_row[x] = src_row[x] | 0xFF000000u;
+    }
+    return SkImages::RasterFromData(info, move(data), tight_row_bytes);
+}
+
 static sk_sp<SkImage> sk_image_borrowing_pixels(IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace const& color_space, void const* pixels, size_t pitch)
 {
     auto info = SkImageInfo::Make(size.width(), size.height(), to_skia_color_type(format), to_skia_alpha_type(format, alpha_type), to_skia_color_space(color_space));
+    if (format == BitmapFormat::BGRx8888 && !bgrx8888_pixels_have_opaque_alpha(size, pixels, pitch))
+        return sk_image_copying_bgrx8888_with_opaque_alpha(info, size, pixels, pitch);
     SkBitmap sk_bitmap;
     sk_bitmap.installPixels(info, const_cast<void*>(pixels), pitch);
     sk_bitmap.setImmutable();
@@ -516,6 +562,8 @@ sk_sp<SkImage> sk_texture_image_sharing_pixels_of_decoded_image_frame([[maybe_un
     auto const* iosurface = frame.iosurface();
     auto* gr_context = skia_backend_context.sk_context();
     if (!iosurface || !gr_context)
+        return nullptr;
+    if (frame.format() == BitmapFormat::BGRx8888 && !bgrx8888_pixels_have_opaque_alpha(frame.size(), frame.pixels().data(), frame.pitch()))
         return nullptr;
     // NB: Metal aborts when asked for a texture larger than the GPU supports, so such a frame is drawn from its pixels
     //     in memory instead.
@@ -547,8 +595,10 @@ sk_sp<SkImage> sk_image_adopting_bitmap(NonnullRefPtr<Bitmap const> bitmap, Colo
 {
     auto info = SkImageInfo::Make(bitmap->width(), bitmap->height(), to_skia_color_type(bitmap->format()), to_skia_alpha_type(bitmap->format(), bitmap->alpha_type()), to_skia_color_space(color_space));
     auto row_bytes = bitmap->pitch();
-    auto byte_count = bitmap->size_in_bytes();
     auto* pixels = bitmap->scanline_u8(0);
+    if (bitmap->format() == BitmapFormat::BGRx8888 && !bgrx8888_pixels_have_opaque_alpha(bitmap->size(), pixels, row_bytes))
+        return sk_image_copying_bgrx8888_with_opaque_alpha(info, bitmap->size(), pixels, row_bytes);
+    auto byte_count = bitmap->size_in_bytes();
     auto data = SkData::MakeWithProc(pixels, byte_count, [](void const*, void* context) { static_cast<Bitmap const*>(context)->unref(); }, const_cast<Bitmap*>(&bitmap.leak_ref()));
     return SkImages::RasterFromData(info, move(data), row_bytes);
 }
@@ -614,7 +664,8 @@ sk_sp<SkBlender> to_skia_blender(Gfx::CompositingAndBlendingOperator compositing
         return SkBlender::Mode(SkBlendMode::kPlus);
     case CompositingAndBlendingOperator::PlusDarker:
         // https://drafts.fxtf.org/compositing/#porterduffcompositingoperators_plus_darker
-        // FIXME: This does not match the spec, however it looks like Safari, the only popular browser supporting this operator.
+        // INTEROP: The FXTF draft formula has a known spec error (https://github.com/w3c/fxtf-drafts/issues/447);
+        // CoreGraphics, WebKit, and WPT use this Porter-Duff dual of plus-lighter.
         return SkRuntimeEffect::MakeForBlender(SkString(R"(
             vec4 main(vec4 source, vec4 destination) {
                 return saturate(saturate(destination.a + source.a) - saturate(destination.a - destination) - saturate(source.a - source));

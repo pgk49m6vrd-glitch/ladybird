@@ -43,8 +43,9 @@ constexpr SkColorType to_skia_color_type(Gfx::BitmapFormat format)
     case Gfx::BitmapFormat::BGRA8888:
         return kBGRA_8888_SkColorType;
     case Gfx::BitmapFormat::BGRx8888:
-        // FIXME: This is not fully correct, since our bitmap's alpha component might contain garbage data.
-        // If the alpha component does not contain 0xFF, Skia might wrongly use that value as alpha.
+        // Skia has no kBGR_888x_SkColorType, so BGRx8888 uses kBGRA_8888_SkColorType with
+        // kOpaque_SkAlphaType. Callers crossing into Skia must ensure the unused alpha byte
+        // is 0xFF (see bgrx8888_pixels_have_opaque_alpha / set_opaque_alpha_for_bgrx8888_in_place).
         return kBGRA_8888_SkColorType;
     case Gfx::BitmapFormat::RGBA8888:
         return kRGBA_8888_SkColorType;
@@ -172,5 +173,10 @@ sk_sp<SkImage> sk_texture_image_sharing_pixels_of_decoded_image_frame(DecodedIma
 // Hands the source bitmap's pixel storage to the returned SkImage without copying: the image
 // holds a reference to the bitmap and drops it on destruction.
 sk_sp<SkImage> sk_image_adopting_bitmap(NonnullRefPtr<Bitmap const> bitmap, ColorSpace const& color_space);
+
+// Checks whether every pixel in a BGRx8888 buffer already has 0xFF in its unused alpha byte,
+// which Skia requires when treating BGRx8888 as kBGRA_8888_SkColorType + kOpaque_SkAlphaType.
+bool bgrx8888_pixels_have_opaque_alpha(IntSize size, void const* pixels, size_t pitch);
+void set_opaque_alpha_for_bgrx8888_in_place(Bitmap& bitmap);
 
 }

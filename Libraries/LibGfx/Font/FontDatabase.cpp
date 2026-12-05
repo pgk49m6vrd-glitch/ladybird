@@ -6,6 +6,8 @@
  */
 
 #include <AK/FlyString.h>
+#include <AK/HashTable.h>
+#include <AK/LexicalPath.h>
 #include <LibCore/StandardPaths.h>
 #include <LibGfx/Font/Font.h>
 #include <LibGfx/Font/FontDatabase.h>
@@ -14,6 +16,12 @@
 
 #if defined(AK_OS_HAIKU)
 #    include <FindDirectory.h>
+#endif
+
+#if defined(AK_OS_ANDROID) && __ANDROID_API__ >= 29
+#    include <android/font.h>
+#    include <android/system_fonts.h>
+#    include <string.h>
 #endif
 
 #ifdef USE_FONTCONFIG
@@ -137,9 +145,27 @@ ErrorOr<Vector<String>> FontDatabase::font_directories()
     } };
 
 #    elif defined(AK_OS_ANDROID)
+#        if __ANDROID_API__ >= 29
+    Vector<String> paths;
+    HashTable<String> seen_paths;
+    if (auto* iterator = ASystemFontIterator_open()) {
+        while (auto* font = ASystemFontIterator_next(iterator)) {
+            if (auto const* file_path = AFont_getFontFilePath(font)) {
+                auto directory = LexicalPath::dirname(StringView { file_path, strlen(file_path) });
+                if (!directory.is_empty()) {
+                    auto directory_string = TRY(String::from_utf8(directory));
+                    if (seen_paths.set(directory_string) == HashSetResult::InsertedNewEntry)
+                        paths.append(move(directory_string));
+                }
+            }
+            AFont_close(font);
+        }
+        ASystemFontIterator_close(iterator);
+    }
+    if (!paths.is_empty())
+        return paths;
+#        endif
     return Vector<String> { {
-        // FIXME: We should be using the ASystemFontIterator NDK API here.
-        // There is no guarantee that this will continue to exist on future versions of Android.
         "/system/fonts"_string,
     } };
 
