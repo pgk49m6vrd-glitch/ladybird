@@ -226,3 +226,129 @@ fn text_is_inserted_as_one_node_however_the_tokenizer_emits_it() {
         [FakeNodeKind::Text("a\u{fffd}b".to_string())]
     );
 }
+
+#[test]
+fn self_closing_flag_acknowledgment_only_reports_non_void_html_start_tags() {
+    let mut parser = ScriptCreatedParser::open();
+    test_host::set_parse_errors_enabled(true);
+    parser.append_and_close(
+        "<!doctype html><head><base/><link/><meta/></head><body><br/><hr/><img/><input/><param/><source/><track/><svg><rect/></svg><math><mi/></math><table><colgroup><col/></colgroup></table></body>",
+    );
+    assert!(
+        !test_host::parse_errors()
+            .iter()
+            .any(|error| error == "non-void-html-element-start-tag-with-trailing-solidus"),
+        "{:?}",
+        test_host::parse_errors()
+    );
+
+    let mut parser = ScriptCreatedParser::open();
+    test_host::set_parse_errors_enabled(true);
+    parser.append_and_close("<!doctype html><html><frameset><frame/></frameset></html>");
+    assert!(
+        !test_host::parse_errors()
+            .iter()
+            .any(|error| error == "non-void-html-element-start-tag-with-trailing-solidus"),
+        "{:?}",
+        test_host::parse_errors()
+    );
+
+    let mut parser = ScriptCreatedParser::open();
+    test_host::set_parse_errors_enabled(true);
+    parser.append_and_close("<!doctype html><div/>");
+    assert!(
+        test_host::parse_errors()
+            .iter()
+            .any(|error| error == "non-void-html-element-start-tag-with-trailing-solidus"),
+        "{:?}",
+        test_host::parse_errors()
+    );
+}
+
+#[test]
+fn implicit_body_after_head_restores_frameset_ok() {
+    let mut parser = ScriptCreatedParser::open();
+    parser.append_and_close("<!doctype html><head><template>x</template></head><a><frameset></frameset>");
+
+    let html_element = *test_host::children(test_host::DOCUMENT).last().unwrap();
+    let html_children = test_host::children(html_element);
+    assert_eq!(html_children.len(), 2);
+    // The frameset replaced the implicit body and has no children (unlike body which had <a>).
+    assert!(test_host::children(html_children[1]).is_empty());
+}
+
+#[test]
+fn ruby_start_tag_does_not_close_open_paragraph() {
+    let mut parser = ScriptCreatedParser::open();
+    parser.append_and_close("<!doctype html><p><ruby>base<rt>text</rt></ruby></p>");
+
+    let body_children = test_host::children(body_element());
+    assert_eq!(body_children.len(), 1);
+    let p_children = test_host::children(body_children[0]);
+    assert_eq!(kinds_of(&p_children), [HTML_ELEMENT]);
+    assert_eq!(
+        kinds_of(&test_host::children(p_children[0])),
+        [FakeNodeKind::Text("base".to_string()), HTML_ELEMENT]
+    );
+}
+
+#[test]
+fn template_fragment_context_parses_form_in_body_and_table_as_template_contents() {
+    let mut parser = ScriptCreatedParser::open();
+    let root = test_host::create_html_element();
+    let template_context = test_host::create_html_element();
+    let outer_form = test_host::create_html_element();
+    unsafe {
+        (*parser.parser).state.begin_fragment(super::FragmentParsingContext {
+            root,
+            root_insertion_target: 0,
+            context_element: super::StackNode {
+                handle: template_context,
+                local_name: crate::token::HtmlName::from_utf8("template"),
+                namespace_: RustFfiHtmlNamespace::Html,
+                namespace_uri: None,
+                attributes: super::OwnedAttributes::default(),
+                template_content: None,
+            },
+            document_quirks_mode: super::RustFfiHtmlQuirksMode::No,
+            allow_declarative_shadow_roots: false,
+            form_element: outer_form,
+        });
+    }
+    parser.append_and_close("<form><span>a</span></form><table><form></table>");
+
+    let root_children = test_host::children(root);
+    // Both <form> (in body) and <table> (containing its own <form>) must be parsed despite outer_form.
+    assert_eq!(kinds_of(&root_children), [HTML_ELEMENT, HTML_ELEMENT]);
+    assert_eq!(kinds_of(&test_host::children(root_children[0])), [HTML_ELEMENT]);
+    assert_eq!(kinds_of(&test_host::children(root_children[1])), [HTML_ELEMENT]);
+}
+
+#[test]
+fn foreign_mismatched_end_tag_reports_parse_error() {
+    let mut parser = ScriptCreatedParser::open();
+    test_host::set_parse_errors_enabled(true);
+    parser.append_and_close("<!doctype html><svg><g></svg>");
+    assert!(
+        test_host::parse_errors()
+            .iter()
+            .any(|error| error == "mismatched end tag in foreign content"),
+        "{:?}",
+        test_host::parse_errors()
+    );
+}
+
+#[test]
+fn aborting_tokenizer_during_formatting_reconstruction_does_not_panic() {
+    let mut parser = ScriptCreatedParser::open();
+    let tokenizer_ptr = parser.tokenizer;
+    let mut insertions_seen = 0usize;
+    test_host::set_on_insert_node(move || {
+        insertions_seen += 1;
+        // Abort when reconstructing <b> inside the second <p> before its fast data run is consumed.
+        if insertions_seen == 6 {
+            unsafe { (*tokenizer_ptr).tokenizer.abort() };
+        }
+    });
+    parser.append_and_close("<!doctype html><b><p>a</p><p>b</p>");
+}

@@ -371,14 +371,13 @@ fn script_type_from_attributes(attributes: &[Attribute]) -> Option<ScriptType> {
     //    Otherwise, if el has a type attribute, then let the script block's type string be the value of that attribute.
     //    Otherwise, el has a non-empty language attribute; let the script block's type string be the concatenation of
     //    "text/" and the value of el's language attribute.
-    // FIXME: Preserve whitespace in the type string; only the classic JavaScript MIME comparison strips it.
     let type_attribute = type_attribute.map(keyword_bytes);
     let language_attribute = language_attribute.map(keyword_bytes);
     let type_string: Cow<'_, [u8]> = match (&type_attribute, &language_attribute) {
         (Some(type_attribute), _) if type_attribute.is_empty() => Cow::Borrowed(b"text/javascript"),
         (None, Some(language)) if language.is_empty() => Cow::Borrowed(b"text/javascript"),
         (None, None) => Cow::Borrowed(b"text/javascript"),
-        (Some(type_attribute), _) => Cow::Borrowed(type_attribute.trim_ascii()),
+        (Some(type_attribute), _) => Cow::Borrowed(type_attribute.as_ref()),
         (None, Some(language)) => Cow::Owned([b"text/".as_slice(), language].concat()),
     };
 
@@ -388,6 +387,12 @@ fn script_type_from_attributes(attributes: &[Attribute]) -> Option<ScriptType> {
     if JAVASCRIPT_MIME_TYPE_ESSENCES
         .iter()
         .any(|essence| type_string.eq_ignore_ascii_case(essence))
+        || type_attribute.as_ref().is_some_and(|type_attribute| {
+            let trimmed = type_attribute.trim_ascii();
+            JAVASCRIPT_MIME_TYPE_ESSENCES
+                .iter()
+                .any(|essence| trimmed.eq_ignore_ascii_case(essence))
+        })
     {
         return Some(ScriptType::Classic);
     }
@@ -933,8 +938,10 @@ mod tests {
                 <script type="" src="./empty-type.js"></script>
                 <script type=" Text/JavaScript " src="./javascript-mime-type.js"></script>
                 <script language="javascript1.5" src="./language.js"></script>
+                <script language=" javascript1.5 " src="./language-whitespace.js"></script>
                 <script type="module" src="./module.js"></script>
-                <script type=" MODULE " src="./module-uppercase.js"></script>
+                <script type="MODULE" src="./module-uppercase.js"></script>
+                <script type=" module " src="./module-whitespace.js"></script>
                 <script type="module" crossorigin src="./module-anonymous.js"></script>
                 <script type="module" crossorigin="use-credentials" src="./module-credentialed.js"></script>
                 <script type="module" nomodule src="./module-nomodule.js"></script>

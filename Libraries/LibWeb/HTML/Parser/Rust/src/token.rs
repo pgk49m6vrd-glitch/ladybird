@@ -477,6 +477,7 @@ pub enum TokenPayload {
         tag_name: HtmlName,
         tag_id: TagId,
         self_closing: bool,
+        self_closing_acknowledged: bool,
         // AD-HOC: See AD-HOC comment on Element.m_had_duplicate_attribute_during_tokenization about why this is tracked.
         had_duplicate_attribute: bool,
         attributes: AttributeList,
@@ -549,6 +550,30 @@ impl Token {
     pub fn is_self_closing(&self) -> bool {
         match &self.payload {
             TokenPayload::Tag { self_closing, .. } => *self_closing,
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn acknowledge_self_closing_flag(&mut self) {
+        if let TokenPayload::Tag {
+            self_closing,
+            self_closing_acknowledged,
+            ..
+        } = &mut self.payload
+            && *self_closing
+        {
+            *self_closing_acknowledged = true;
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_self_closing_acknowledged(&self) -> bool {
+        match &self.payload {
+            TokenPayload::Tag {
+                self_closing_acknowledged,
+                ..
+            } => *self_closing_acknowledged,
             _ => false,
         }
     }

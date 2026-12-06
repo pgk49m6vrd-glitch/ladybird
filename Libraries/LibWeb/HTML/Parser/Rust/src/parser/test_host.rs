@@ -56,6 +56,9 @@ struct FakeNode {
 struct FakeDom {
     nodes: Vec<FakeNode>,
     insertions: Vec<FakeInsertion>,
+    parse_errors_enabled: bool,
+    parse_errors: Vec<String>,
+    on_insert_node: Option<Box<dyn FnMut()>>,
 }
 
 impl FakeDom {
@@ -63,6 +66,9 @@ impl FakeDom {
         let mut dom = Self {
             nodes: Vec::new(),
             insertions: Vec::new(),
+            parse_errors_enabled: false,
+            parse_errors: Vec::new(),
+            on_insert_node: None,
         };
         let document = dom.create_node(FakeNodeKind::Document);
         assert_eq!(document, DOCUMENT);
@@ -186,6 +192,22 @@ pub(super) fn reset() {
     with_fake_dom(|dom| *dom = FakeDom::new());
 }
 
+pub(super) fn set_parse_errors_enabled(enabled: bool) {
+    with_fake_dom(|dom| dom.parse_errors_enabled = enabled);
+}
+
+pub(super) fn parse_errors() -> Vec<String> {
+    with_fake_dom(|dom| dom.parse_errors.clone())
+}
+
+pub(super) fn set_on_insert_node(callback: impl FnMut() + 'static) {
+    with_fake_dom(|dom| dom.on_insert_node = Some(Box::new(callback)));
+}
+
+pub(super) fn create_html_element() -> usize {
+    with_fake_dom(|dom| dom.create_node(FakeNodeKind::Element(RustFfiHtmlNamespace::Html)))
+}
+
 pub(super) fn insertions() -> Vec<FakeInsertion> {
     with_fake_dom(|dom| dom.insertions.clone())
 }
@@ -228,7 +250,10 @@ extern "C" fn ladybird_html_parser_document_is_iframe_srcdoc_document(_parser: *
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn ladybird_html_parser_log_parse_error(_parser: *mut c_void, _message_ptr: *const u8, _message_len: usize) {
+extern "C" fn ladybird_html_parser_log_parse_error(_parser: *mut c_void, message_ptr: *const u8, message_len: usize) {
+    let bytes = unsafe { ak::slice_from_raw_parts(message_ptr, message_len) };
+    let message = String::from_utf8_lossy(bytes).into_owned();
+    with_fake_dom(|dom| dom.parse_errors.push(message));
 }
 
 #[unsafe(no_mangle)]
@@ -236,7 +261,7 @@ extern "C" fn ladybird_html_parser_stop_parsing(_parser: *mut c_void) {}
 
 #[unsafe(no_mangle)]
 extern "C" fn ladybird_html_parser_parse_errors_enabled() -> bool {
-    false
+    with_fake_dom(|dom| dom.parse_errors_enabled)
 }
 
 #[unsafe(no_mangle)]
@@ -366,11 +391,22 @@ extern "C" fn ladybird_html_parser_insert_node(
     child: usize,
     _queue_custom_element_reactions: bool,
 ) {
-    with_fake_dom(|dom| {
+    let mut callback = with_fake_dom(|dom| {
         dom.record_insertion(FakeInsertionCall::InsertNode, parent, offset);
         let reference_child = dom.child_at_offset(parent, offset);
         dom.insert_before(parent, child, reference_child);
-    })
+        dom.on_insert_node.take()
+    });
+    if let Some(callback) = callback.as_mut() {
+        callback();
+    }
+    if let Some(callback) = callback {
+        with_fake_dom(|dom| {
+            if dom.on_insert_node.is_none() {
+                dom.on_insert_node = Some(callback);
+            }
+        });
+    }
 }
 
 #[unsafe(no_mangle)]

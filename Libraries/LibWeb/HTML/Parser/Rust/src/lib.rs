@@ -237,6 +237,7 @@ fn next_token_slow(
             tag_name,
             tag_id: _,
             self_closing,
+            self_closing_acknowledged: _,
             had_duplicate_attribute,
             attributes,
         } => {
