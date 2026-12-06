@@ -82,9 +82,8 @@ Utf8View Utf8View::unicode_substring_view(size_t code_point_offset, size_t code_
 
 size_t Utf8View::calculate_length() const
 {
-    // FIXME: simdutf's code point length method assumes valid UTF-8, whereas Utf8View uses U+FFFD as a replacement
-    //        for invalid code points. If we change Utf8View to only accept valid encodings as an invariant, we can
-    //        remove this branch.
+    // NOTE: simdutf::count_utf8 requires valid UTF-8, whereas Utf8View also permits invalid byte sequences
+    //       and decodes each invalid byte as U+FFFD. Use the SIMD fast path when valid and fall back otherwise.
     if (validate()) [[likely]]
         return simdutf::count_utf8(m_string.characters_without_null_termination(), m_string.length());
 

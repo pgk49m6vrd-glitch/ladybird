@@ -92,7 +92,7 @@ constexpr unsigned int iso8061_weeks_in_year(int year)
 namespace Detail {
 
 // Integer division rounding towards negative infinity.
-// TODO: This feels like there should be an easier way to do this.
+// NOTE: Adding (dividend < 0) before dividing avoids signed overflow at INT64_MIN.
 template<int divisor>
 constexpr i64 floor_div_by(i64 dividend)
 {

@@ -228,17 +228,28 @@ ErrorOr<JsonValue> JsonParser::parse_number()
     }
 
     auto fallback_to_double_parse = [&]() -> ErrorOr<JsonValue> {
-        // FIXME: Since we know all the characters so far are ascii digits (and one . or e) we could
-        //        use that in the floating point parser.
+        // Consume the remainder of the validated JSON number token (fraction and/or exponent)
+        // so the floating-point parser sees the exact bounded number slice.
+        if (peek() == '.') {
+            ++m_index;
+            while (is_ascii_digit(peek()))
+                ++m_index;
+        }
+        if (peek() == 'e' || peek() == 'E') {
+            ++m_index;
+            if (peek() == '+' || peek() == '-')
+                ++m_index;
+            if (!is_ascii_digit(peek()))
+                return Error::from_string_literal("JsonParser: Must have digits after exponent with an optional sign inbetween");
+            while (is_ascii_digit(peek()))
+                ++m_index;
+        }
 
-        // The first part should be just ascii digits
-        auto view = m_input.substring_view(start_index);
-
+        auto view = m_input.substring_view(start_index, m_index - start_index);
         auto parse_result = parse_first_number<double>(view, TrimWhitespace::No);
-        if (!parse_result.has_value())
+        if (!parse_result.has_value() || parse_result->characters_parsed != view.length())
             return Error::from_string_literal("JsonParser: Invalid floating point");
 
-        m_index = start_index + parse_result->characters_parsed;
         return JsonValue { parse_result->value };
     };
 

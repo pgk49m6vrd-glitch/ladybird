@@ -399,8 +399,7 @@ private:
     }
 
     union {
-        // FIXME: GCC seems to have an issue with uninitialized unions and non trivial types, which forces us to have an
-        //        equally sized trivial null member in the union to pseudo-initialize the union.
+        // NOTE: GCC requires an equally sized trivial null member to initialize the union in constexpr contexts for non-trivial T.
         struct {
             u8 _[sizeof(T)];
         } m_null;

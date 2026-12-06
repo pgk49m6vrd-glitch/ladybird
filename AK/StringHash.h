@@ -11,10 +11,8 @@
 
 namespace AK {
 
-// FIXME: This hashing algorithm isn't well-known and may not be good at all.
-//        We can't use SipHash since that depends on runtime parameters,
-//        but some string hashes like IPC endpoint magic numbers need to be deterministic.
-//        Maybe use a SipHash with a statically-known key?
+// NOTE: Jenkins one-at-a-time (joaat) hash. Must remain deterministic across processes and
+//       matches the IPC endpoint magic-number calculation in Rust and Python code generators.
 template<OneOf<char, u8, char16_t> T>
 constexpr u32 string_hash(T const* characters, size_t length, u32 seed = 0)
 {

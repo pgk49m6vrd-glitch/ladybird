@@ -453,8 +453,6 @@ public:
             return end();
         return find(TraitsForT::hash(value), [&](auto& entry) { return TraitsForT::equals(entry, value); });
     }
-    // FIXME: Support for predicates, while guaranteeing that the predicate call
-    //        does not call a non trivial constructor each time invoked
     template<Concepts::HashCompatible<T> K>
     requires(IsSame<TraitsForT, Traits<T>>) [[nodiscard]] Iterator find(K const& value)
     {

@@ -35,7 +35,7 @@ bool FixedMemoryStream::is_open() const
 
 void FixedMemoryStream::close()
 {
-    // FIXME: It doesn't make sense to close a memory stream. Therefore, we don't do anything here. Is that fine?
+    // A fixed memory view has no underlying OS resource to release and remains open.
 }
 
 ErrorOr<void> FixedMemoryStream::truncate(size_t)
@@ -87,7 +87,8 @@ ErrorOr<size_t> FixedMemoryStream::write_some(ReadonlyBytes bytes)
     if (!m_writing_enabled)
         return Error::from_errno(EBADF);
 
-    // FIXME: Can this not error?
+    // Partial writes (including 0 bytes at end-of-buffer) satisfy Stream::write_some;
+    // write_until_depleted() reports out-of-space errors when the entire buffer must fit.
     auto const nwritten = bytes.copy_trimmed_to(m_bytes.slice(m_offset));
     m_offset += nwritten;
     return nwritten;

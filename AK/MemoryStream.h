@@ -52,7 +52,8 @@ public:
 
     /// Read a value, but referring to the stream's underlying data instead of copying it.
     /// Of course, only use this if you know the lifetime of the data will exceed the value's.
-    // FIXME: Would be nicer to be able to return T& but Variant (and thus ErrorOr) can't hold references.
+    // NOTE: Returns T* rather than T& because TRY()/MUST() statement expressions cannot return
+    //       lvalue references without silently copying (see AK/Try.h).
     template<typename T>
     requires(Traits<T>::is_trivially_serializable())
     ErrorOr<T*> read_in_place()

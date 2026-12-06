@@ -151,9 +151,8 @@ static inline bool atomic_is_lock_free(T volatile* ptr = nullptr) noexcept
 
 template<typename T, MemoryOrder DefaultMemoryOrder = AK::MemoryOrder::memory_order_seq_cst>
 class Atomic {
-    // FIXME: This should work through concepts/requires clauses, but according to the compiler,
-    //        "IsIntegral is not more specialized than IsFundamental".
-    //        Additionally, Enums are not fundamental types except that they behave like them in every observable way.
+    // NOTE: Constrained via static_assert rather than a requires-clause so partial specializations (e.g. integral/pointer)
+    //       remain unambiguous, while still permitting enum types alongside fundamentals.
     static_assert(IsFundamental<T> | IsEnum<T>, "Atomic doesn't support non-primitive types, because it relies on compiler intrinsics. If you put non-primitives into it, you'll get linker errors like \"undefined reference to __atomic_store\".");
     T m_value { 0 };
 
@@ -293,7 +292,7 @@ public:
     ALWAYS_INLINE T fetch_sub(T val, MemoryOrder order = DefaultMemoryOrder) volatile noexcept
     {
         T volatile* ptr = &m_value;
-        // FIXME: GCC > 12 will wrongly warn on -Wstringop-overflow here with ASAN+UBSAN
+        // NOTE: Work around false-positive -Wstringop-overflow on GCC > 12 under ASAN+UBSAN.
 #if defined(AK_COMPILER_GCC) && defined(HAS_ADDRESS_SANITIZER)
         if (!ptr)
             __builtin_unreachable();

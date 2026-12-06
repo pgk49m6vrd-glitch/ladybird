@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <AK/Concepts.h>
+#include <AK/MutexPolicy.h>
 #include <AK/Noncopyable.h>
 #include <AK/Platform.h>
 #include <AK/Types.h>
@@ -16,19 +18,22 @@
 #endif
 namespace AK {
 
-// TODO: Implement interprocess RWLocks. This needs a hand-rolled implementation for win32.
-class RWLock {
-    AK_MAKE_NONCOPYABLE(RWLock);
-    AK_MAKE_NONMOVABLE(RWLock);
+enum class RWLockMode : u8 {
+    Read,
+    Write,
+};
+
+template<typename InterprocessPolicy>
+class RWLockBase {
+    AK_MAKE_NONCOPYABLE(RWLockBase);
+    AK_MAKE_NONMOVABLE(RWLockBase);
 
 public:
-    enum class Mode : u8 {
-        Read,
-        Write,
-    };
+    using Mode = RWLockMode;
+    using InterprocessPolicyType = InterprocessPolicy;
 
-    RWLock();
-    ~RWLock();
+    RWLockBase();
+    ~RWLockBase();
 
     bool try_lock_read();
     bool try_lock_write();
@@ -42,22 +47,41 @@ public:
     void unlock_write();
 
 private:
+    static consteval size_t storage_size()
+    {
 #ifdef AK_OS_WINDOWS
-    using StorageType = void*;
+        if constexpr (IsSame<InterprocessPolicy, PolicyInterprocess>) {
+            // Mutex handle, writer semaphore handle, and shared reader count handle/mapping.
+            return sizeof(void*) * 4;
+        }
+        return sizeof(void*);
 #else
-    using StorageType = pthread_rwlock_t;
+        return sizeof(pthread_rwlock_t);
 #endif
+    }
 
-    alignas(StorageType) unsigned char m_storage[sizeof(StorageType)];
+    static consteval size_t storage_alignment()
+    {
+#ifdef AK_OS_WINDOWS
+        return alignof(void*);
+#else
+        return alignof(pthread_rwlock_t);
+#endif
+    }
+
+    alignas(storage_alignment()) unsigned char m_storage[storage_size()];
 };
 
-template<RWLock::Mode mode>
+using RWLock = RWLockBase<PolicyIntraprocess>;
+using IPCRWLock = RWLockBase<PolicyInterprocess>;
+
+template<RWLockMode mode, typename RWLockType = RWLock>
 class RWLockLocker {
     AK_MAKE_NONCOPYABLE(RWLockLocker);
     AK_MAKE_NONMOVABLE(RWLockLocker);
 
 public:
-    ALWAYS_INLINE explicit RWLockLocker(RWLock& l)
+    ALWAYS_INLINE explicit RWLockLocker(RWLockType& l)
         : m_lock(l)
     {
         lock();
@@ -70,7 +94,7 @@ public:
 
     ALWAYS_INLINE void unlock()
     {
-        if constexpr (mode == RWLock::Mode::Read)
+        if constexpr (mode == RWLockMode::Read)
             m_lock.unlock_read();
         else
             m_lock.unlock_write();
@@ -78,19 +102,21 @@ public:
 
     ALWAYS_INLINE void lock()
     {
-        if constexpr (mode == RWLock::Mode::Read)
+        if constexpr (mode == RWLockMode::Read)
             m_lock.lock_read();
         else
             m_lock.lock_write();
     }
 
 private:
-    RWLock& m_lock;
+    RWLockType& m_lock;
 };
 
 }
 
 #if USING_AK_GLOBALLY
+using AK::IPCRWLock;
 using AK::RWLock;
 using AK::RWLockLocker;
+using AK::RWLockMode;
 #endif

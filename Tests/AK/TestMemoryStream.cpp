@@ -263,6 +263,19 @@ TEST_CASE(fixed_memory_read_in_place)
     EXPECT_EQ(huge_stream.offset(), 0u);
     EXPECT(huge_stream.read_in_place<u64 const>(NumericLimits<size_t>::max()).is_error());
     EXPECT_EQ(huge_stream.offset(), 0u);
+
+    // Single-element read_in_place<T>() returns ErrorOr<T*> pointing directly into the backing buffer.
+    Array<u32, 2> values { 0x11223344u, 0x55667788u };
+    FixedMemoryStream mutable_value_stream { values.span().reinterpret<u8>() };
+    auto* first_value = TRY_OR_FAIL(mutable_value_stream.read_in_place<u32>());
+    EXPECT_EQ(*first_value, 0x11223344u);
+    *first_value = 0xAABBCCDDu;
+    EXPECT_EQ(values[0], 0xAABBCCDDu);
+
+    auto const* second_value = TRY_OR_FAIL(mutable_value_stream.read_in_place<u32 const>());
+    EXPECT_EQ(*second_value, 0x55667788u);
+    EXPECT(mutable_value_stream.is_eof());
+    EXPECT(mutable_value_stream.read_in_place<u32>().is_error());
 }
 
 TEST_CASE(buffered_memory_stream_read_line)

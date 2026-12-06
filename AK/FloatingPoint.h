@@ -80,13 +80,8 @@ union FloatExtractor<f64> {
     static constexpr int exponent_bits = 11;
     static constexpr unsigned exponent_max = 2047;
     struct [[gnu::packed]] {
-        // FIXME: These types have to all be the same, otherwise this struct
-        //        goes from being a bitfield describing the layout of an f64
-        //        into being a multibyte mess on windows.
-        //        Technically, '-mno-ms-bitfields' is supposed to disable this
-        //        very intuitive and portable behaviour on windows, but it doesn't
-        //        work with the msvc ABI.
-        //        See <https://github.com/llvm/llvm-project/issues/24757>
+        // NOTE: All bitfields must share the same underlying ComponentType so MSVC ABI packs them
+        //       into a single 64-bit unit matching IEEE 754 f64 layout (see llvm-project#24757).
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         ComponentType sign : 1;
         ComponentType exponent : 11;

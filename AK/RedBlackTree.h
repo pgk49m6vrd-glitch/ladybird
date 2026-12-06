@@ -240,9 +240,9 @@ protected:
         if (m_minimum == node)
             m_minimum = successor(node);
 
-        // removal assumes the node has 0 or 1 child, so if we have 2, relink with the successor first (by definition the successor has no left child)
-        // FIXME: since we dont know how a value is represented in the node, we can't simply swap the values and keys, and instead we relink the nodes
-        //  in place, this is quite a bit more expensive, as well as much less readable, is there a better way?
+        // Removal assumes the node has 0 or 1 child, so if we have 2, relink with the successor first
+        // (by definition the successor has no left child). Relinking nodes in place rather than swapping
+        // values preserves external pointers/iterators to intrusive tree nodes.
         if (node->left_child && node->right_child) {
             auto* successor_node = successor(node); // this is always non-null as all nodes besides the maximum node have a successor, and the maximum node has no right child
             auto neighbor_swap = successor_node->parent == node;

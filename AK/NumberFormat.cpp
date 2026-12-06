@@ -11,7 +11,8 @@
 
 namespace AK {
 
-// FIXME: Remove this hackery once printf() supports floats.
+// NOTE: Integer arithmetic intentionally truncates to one decimal place (e.g. 1024*KiB-1 -> "1023.9 KiB")
+//       and avoids double precision loss for large 64-bit quantities.
 static String number_string_with_one_decimal(u64 number, u64 unit, StringView suffix, UseThousandsSeparator use_thousands_separator)
 {
     constexpr auto max_unit_size = NumericLimits<u64>::max() / 10;

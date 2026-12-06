@@ -184,7 +184,7 @@ ALWAYS_INLINE constexpr Word extend_sign(bool sign)
     return sign ? NumericLimits<Word>::max() : 0;
 }
 
-// FIXME: If available, we might try to use AVX2 and AVX512.
+// NOTE: Uses compiler carry-addition intrinsics (__builtin_addc / x86-64 ADC) for single-word addition.
 template<typename WordType>
 ALWAYS_INLINE constexpr WordType add_words(WordType word1, WordType word2, bool& carry)
 {
@@ -346,9 +346,8 @@ struct StorageOperations {
         if (differ_in_high_bits)
             return (size1 > size2) ^ sign1 ? 1 : -1;
 
-        // FIXME: Using min(size1, size2) in the next line triggers -Warray-bounds on GCC with -O2 and
-        //        -fsanitize=address. I have not reported this.
-        //        Reduced testcase: https://godbolt.org/z/TE3MbfhnE
+        // NOTE: Using ternary instead of min(size1, size2) avoids a false-positive -Warray-bounds
+        //       warning on GCC with -O2 -fsanitize=address (https://godbolt.org/z/TE3MbfhnE).
         for (size_t i = (size1 > size2 ? size2 : size1); i--;) {
             auto word1 = operand1[i], word2 = operand2[i];
 
@@ -606,9 +605,8 @@ struct StorageOperations {
     {
         // Knuth's algorithm D
         // D1. Normalize
-        // FIXME: Investigate GCC producing bogus -Warray-bounds when dividing u128 by u32. This code
-        //        should not be reachable at all in this case because fast paths above cover all cases
-        //        when `operand2.size() == 1`.
+        // NOTE: Suppress false-positive GCC -Warray-bounds when dividing u128 by u32; fast paths above
+        //       handle all single-word divisors (operand2.size() == 1).
         AK_IGNORE_DIAGNOSTIC("-Warray-bounds", size_t shift = count_leading_zeroes(divisor[divisor_len - 1]);)
         shift_left(dividend, shift, dividend);
         shift_left(divisor, shift, divisor);

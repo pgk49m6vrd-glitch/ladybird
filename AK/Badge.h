@@ -44,8 +44,7 @@ private:
     constexpr Badge() = default;
 };
 
-// FIXME: These overloads are all because compiler support for `friend Ts...;` is limited.
-//        Once compilers can do that, we should only need a single variadic template.
+// NOTE: Explicit arity specializations are required in C++23 because variadic `friend Ts...;` is a C++26 feature.
 template<typename T, typename U>
 class Badge<T, U> {
     AK_MAKE_NONCOPYABLE(Badge);

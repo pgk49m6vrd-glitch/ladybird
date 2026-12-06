@@ -492,8 +492,7 @@ private:
     Storage m_data;
 };
 
-// FIXME: There is a bug in LLVM (https://github.com/llvm/llvm-project/issues/59783) which doesn't
-//        allow to use the following comparisons.
+// NOTE: Explicit reversed comparisons work around LLVM issue #59783 for constrained member operators.
 bool operator==(BuiltInUFixedInt auto const& a, NotBuiltInUFixedInt auto const& b) { return b.operator==(a); }
 int operator<=>(BuiltInUFixedInt auto const& a, NotBuiltInUFixedInt auto const& b) { return -b.operator<=>(a); }
 bool operator==(IntegerWrapper const& a, NotBuiltInUFixedInt auto const& b) { return b.operator==(a); }

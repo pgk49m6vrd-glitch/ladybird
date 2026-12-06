@@ -121,10 +121,10 @@ Optional<Utf16String> LocaleData::canonicalize(StringView locale)
 
     UErrorCode status = U_ZERO_ERROR;
 
-    // FIXME: ICU's canonicalize() and toLanguageTag() incorrectly convert the Unicode extension value "yes" to "true"
-    //        for all keywords (and then remove "true" per UTS 35). Per CLDR BCP47 data, only specific keys define "yes"
-    //        as an alias for "true" (kb, kc, kh, kk, kn). For other keys, "yes" must be preserved. See:
-    //        https://unicode-org.atlassian.net/browse/ICU-21367
+    // NOTE: Workaround for upstream ICU bug ICU-21367: ICU's canonicalize() and toLanguageTag() convert the Unicode
+    //       extension value "yes" to "true" for all keywords (and then remove "true" per UTS 35). Per CLDR BCP47 data,
+    //       only specific keys define "yes" as an alias for "true" (kb, kc, kh, kk, kn); for other keys, "yes" must be
+    //       preserved. See: https://unicode-org.atlassian.net/browse/ICU-21367
     HashTable<Utf16String> keywords_with_yes;
 
     if (auto parsed = parse_unicode_locale_id(locale); parsed.has_value()) {

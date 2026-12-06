@@ -12,13 +12,26 @@ function(get_clang_resource_dir result_dir)
     set(${result_dir} "${CLANG_RESOURCE_DIR}" PARENT_SCOPE)
 endfunction()
 
+if (WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang$")
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64|AARCH64)$")
+        set(LADYBIRD_WINDOWS_CLANG_RT_ARCH "aarch64")
+    else()
+        set(LADYBIRD_WINDOWS_CLANG_RT_ARCH "x86_64")
+    endif()
+endif()
+
 if (ENABLE_ADDRESS_SANITIZER)
     if (WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang$")
         add_cxx_compile_options(-fsanitize=address /clang:-fno-omit-frame-pointer)
-        # FIXME: Windows on ARM
-        link_libraries(clang_rt.asan_dynamic-x86_64.lib -wholearchive:clang_rt.asan_dynamic_runtime_thunk-x86_64.lib)
+        # Prevent MSVC STL /failifmismatch errors on annotate_string/annotate_vector when linking against
+        # non-ASAN vcpkg libraries (e.g. ICU, Skia) across AK, LibUnicode, and LibGfx.
+        add_compile_definitions(_DISABLE_STRING_ANNOTATION _DISABLE_VECTOR_ANNOTATION)
+        link_libraries(
+            "clang_rt.asan_dynamic-${LADYBIRD_WINDOWS_CLANG_RT_ARCH}.lib"
+            "-wholearchive:clang_rt.asan_dynamic_runtime_thunk-${LADYBIRD_WINDOWS_CLANG_RT_ARCH}.lib"
+        )
         get_clang_resource_dir(CLANG_RESOURCE_DIR)
-        file(COPY "${CLANG_RESOURCE_DIR}/lib/windows/clang_rt.asan_dynamic-x86_64.dll" DESTINATION "${CMAKE_BINARY_DIR}/bin")
+        file(COPY "${CLANG_RESOURCE_DIR}/lib/windows/clang_rt.asan_dynamic-${LADYBIRD_WINDOWS_CLANG_RT_ARCH}.dll" DESTINATION "${CMAKE_BINARY_DIR}/bin")
     else()
         add_cxx_compile_options(-fsanitize=address -fno-omit-frame-pointer)
         add_cxx_link_options(-fsanitize=address)
@@ -38,8 +51,10 @@ endif()
 if (ENABLE_UNDEFINED_SANITIZER)
     if (WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang$")
         add_cxx_compile_options(-fsanitize=undefined)
-        # FIXME: Windows on ARM
-        link_libraries(clang_rt.ubsan_standalone-x86_64.lib clang_rt.ubsan_standalone_cxx-x86_64.lib)
+        link_libraries(
+            "clang_rt.ubsan_standalone-${LADYBIRD_WINDOWS_CLANG_RT_ARCH}.lib"
+            "clang_rt.ubsan_standalone_cxx-${LADYBIRD_WINDOWS_CLANG_RT_ARCH}.lib"
+        )
     else()
         add_cxx_compile_options(-fsanitize=undefined -fno-omit-frame-pointer)
         if (UNDEFINED_BEHAVIOR_IS_FATAL)

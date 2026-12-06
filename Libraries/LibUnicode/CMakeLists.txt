@@ -38,11 +38,3 @@ target_link_libraries(LibUnicode PRIVATE ICU::i18n ICU::uc ICU::data)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libunicode_rust FEATURES allocator idna FFI_HEADER RustFFI.h)
 target_link_libraries(LibUnicode PRIVATE libunicode_rust)
-
-# FIXME: Add support for building LibGfx in sanitize
-#   lld-link: error: /failifmismatch: mismatch detected for 'annotate_string':
-#   >>> lagom-unicode.lib(TimeZone.cpp.obj) has value 1
-#   >>> lagom-gfx.lib(PaintingSurface.cpp.obj) has value 0
-if (WIN32 AND ENABLE_ADDRESS_SANITIZER)
-    target_compile_options(LibUnicode PRIVATE -fno-sanitize=address)
-endif()

@@ -44,12 +44,24 @@ public:
     MutexBase();
     ~MutexBase();
 
+#ifdef AK_OS_WINDOWS
+    static MutexBase adopt_native_handle(void* handle)
+    requires(IsSame<InterprocessPolicy, PolicyInterprocess>);
+
+    void* native_handle() const
+    requires(IsSame<InterprocessPolicy, PolicyInterprocess>);
+#endif
+
     bool try_lock();
 
     void lock();
     void unlock();
 
 private:
+#ifdef AK_OS_WINDOWS
+    explicit MutexBase(void* native_handle)
+    requires(IsSame<InterprocessPolicy, PolicyInterprocess>);
+#endif
     static consteval u64 storage_size()
     {
 #ifdef AK_OS_WINDOWS

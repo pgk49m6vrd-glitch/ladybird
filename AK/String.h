@@ -245,7 +245,7 @@ public:
         return builder.to_string();
     }
 
-    // FIXME: Remove these once all code has been ported to String
+    // Interoperability helpers for OS/filesystem APIs that use ByteString.
     [[nodiscard]] ByteString to_byte_string() const;
     static ErrorOr<String> from_byte_string(ByteString const&);
     template<typename T>

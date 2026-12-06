@@ -164,15 +164,10 @@ public:
     auto for_each_split_view(StringView separator, SplitBehavior split_behavior, Callback callback) const
     {
         VERIFY(!separator.is_empty());
-        // FIXME: This can't go in the template header since declval won't allow the incomplete StringView type.
         using CallbackReturn = InvokeResult<Callback, StringView>;
-        constexpr auto ReturnsErrorOr = FallibleFunction<Callback, StringView>;
-        // FIXME: We might need a concept for this...
-        constexpr auto ReturnsIterationDecision = []() -> bool {
-            if constexpr (ReturnsErrorOr)
-                return IsSame<typename CallbackReturn::ResultType, IterationDecision>;
-            return IsSame<CallbackReturn, IterationDecision>;
-        }();
+        constexpr bool ReturnsErrorOr = FallibleFunction<Callback, StringView>;
+        constexpr bool ReturnsIterationDecision = IsSame<CallbackReturn, IterationDecision>
+            || IsSame<CallbackReturn, ErrorOr<IterationDecision>>;
         using ReturnType = Conditional<ReturnsErrorOr, ErrorOr<void>, void>;
         return [&]() -> ReturnType {
             if (is_empty())

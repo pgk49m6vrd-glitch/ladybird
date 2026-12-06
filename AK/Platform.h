@@ -290,8 +290,8 @@
 
 #ifndef AK_OS_SERENITY
 #    ifdef AK_OS_WINDOWS
-// FIXME: No idea where to get this, but it's 4096 anyway :^)
-#        define PAGE_SIZE 4096
+extern "C" long ak_windows_page_size();
+#        define PAGE_SIZE ak_windows_page_size()
 #    else
 #        include <unistd.h>
 #        undef PAGE_SIZE

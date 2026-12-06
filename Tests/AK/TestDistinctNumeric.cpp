@@ -170,6 +170,11 @@ TEST_CASE(operator_shift)
     EXPECT_EQ(a, ShiftNumeric(0x800));
     EXPECT_EQ(a >>= ShiftNumeric(8), ShiftNumeric(0x008));
     EXPECT_EQ(a, ShiftNumeric(0x008));
+
+    EXPECT_EQ(a << 2, ShiftNumeric(0x020));
+    EXPECT_EQ(a >> 1, ShiftNumeric(0x004));
+    EXPECT_EQ(a <<= 3, ShiftNumeric(0x040));
+    EXPECT_EQ(a >>= 2, ShiftNumeric(0x010));
 }
 
 TEST_CASE(operator_arith)

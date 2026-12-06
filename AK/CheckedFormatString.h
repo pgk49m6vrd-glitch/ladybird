@@ -55,13 +55,13 @@ consteval auto extract_used_argument_index(char const (&fmt)[N], size_t specifie
     return state.index_value;
 }
 
-// FIXME: We should rather parse these format strings at compile-time if possible.
 template<size_t N>
 consteval auto count_fmt_params(char const (&fmt)[N])
 {
+    // A format string of length N (including the trailing NUL) can contain at most N / 2 '{}' specifiers.
+    constexpr size_t max_argument_references = N / 2 > 0 ? N / 2 : 1;
     struct {
-        // FIXME: Switch to variable-sized storage whenever we can come up with one :)
-        Array<size_t, 128> used_arguments { 0 };
+        Array<size_t, max_argument_references> used_arguments { 0 };
         size_t total_used_argument_count { 0 };
         size_t next_implicit_argument_index { 0 };
         bool has_explicit_argument_references { false };

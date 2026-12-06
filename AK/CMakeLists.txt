@@ -46,6 +46,7 @@ if (WIN32)
         DemangleWindows.cpp
         ConditionVariableWindows.cpp
         MutexWindows.cpp
+        PlatformWindows.cpp
         RWLockWindows.cpp
     )
 else()
@@ -87,21 +88,15 @@ if (NOT BUILD_SHARED_LIBS)
 endif()
 target_link_libraries(AK ${MIMALLOC_VISIBILITY} mimalloc)
 
-# FIXME: Make this generic for all imported shared library dependencies and apply globally
-if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
-    install(IMPORTED_RUNTIME_ARTIFACTS simdutf::simdutf
-            LIBRARY COMPONENT Lagom_Runtime NAMELINK_COMPONENT Lagom_Development
-            FRAMEWORK COMPONENT Lagom_Runtime
-    )
-    install(IMPORTED_RUNTIME_ARTIFACTS mimalloc
-            LIBRARY COMPONENT Lagom_Runtime NAMELINK_COMPONENT Lagom_Development
-            FRAMEWORK COMPONENT Lagom_Runtime
-    )
-endif()
+include(install_vcpkg_libraries)
+ladybird_install_imported_runtime_artifacts(simdutf::simdutf mimalloc)
 
 if (WIN32)
-    # FIXME: Windows on ARM
-    target_link_libraries(AK PRIVATE clang_rt.builtins-x86_64.lib)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64|AARCH64)$")
+        target_link_libraries(AK PRIVATE clang_rt.builtins-aarch64.lib)
+    else()
+        target_link_libraries(AK PRIVATE clang_rt.builtins-x86_64.lib)
+    endif()
     target_link_libraries(AK PRIVATE Bcrypt.lib)
     target_link_libraries(AK PRIVATE delayimp.lib)
     set(DELAYLOAD_DBGHLP_VISIBILITY PRIVATE)
@@ -109,13 +104,6 @@ if (WIN32)
         set(DELAYLOAD_DBGHLP_VISIBILITY INTERFACE)
     endif()
     target_link_options(AK ${DELAYLOAD_DBGHLP_VISIBILITY} /DELAYLOAD:dbghelp.dll)
-    # FIXME: Add support for building LibUnicode in sanitize
-    #   lld-link: error: /failifmismatch: mismatch detected for 'annotate_string':
-    #   >>> lagom-ak.lib(Utf16View.cpp.obj) has value 1
-    #   >>> lagom-unicode.lib(IDNA.cpp.obj) has value 0
-    if (ENABLE_ADDRESS_SANITIZER)
-        target_compile_options(AK PRIVATE -fno-sanitize=address)
-    endif()
 elseif (APPLE)
     set(ASSERTION_HANDLER_VISIBILITY PRIVATE)
     if (NOT BUILD_SHARED_LIBS)

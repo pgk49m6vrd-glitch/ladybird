@@ -5,6 +5,7 @@
  */
 
 #include <AK/Atomic.h>
+#include <AK/RWLock.h>
 #include <AK/SeqLock.h>
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
@@ -112,4 +113,41 @@ TEST_CASE(weak_read_returns_the_last_written_value)
     auto snapshot = lock.weak_read();
     for (auto value : snapshot.values)
         EXPECT_EQ(value, 67u);
+}
+
+TEST_CASE(rwlock_and_ipcrwlock_basic_operations)
+{
+    auto verify_lock = []<typename LockType>(LockType& lock) {
+        {
+            RWLockLocker<RWLockMode::Read, LockType> read_guard(lock);
+            EXPECT(lock.try_lock_read());
+            lock.unlock_read();
+            EXPECT(!lock.try_lock_write());
+        }
+
+        EXPECT(lock.try_lock_write());
+        EXPECT(!lock.try_lock_read());
+        EXPECT(!lock.try_lock_write());
+        lock.unlock_write();
+
+        {
+            RWLockLocker<RWLockMode::Write, LockType> write_guard(lock);
+            EXPECT(!lock.try_lock_read());
+        }
+
+        EXPECT(lock.try_lock_read());
+        lock.unlock_read();
+    };
+
+    RWLock intraprocess_lock;
+    verify_lock(intraprocess_lock);
+
+    // Ensure default RWLockLocker<RWLock::Mode::Read> keeps working without specifying LockType.
+    {
+        RWLockLocker<RWLock::Mode::Read> default_read_guard(intraprocess_lock);
+        EXPECT(!intraprocess_lock.try_lock_write());
+    }
+
+    IPCRWLock interprocess_lock;
+    verify_lock(interprocess_lock);
 }

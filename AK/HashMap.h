@@ -46,9 +46,10 @@ public:
             set(key, value);
     }
 
-    HashMap(HashMap const&) = default; // FIXME: Not OOM-safe! Use clone() instead.
+    // NOTE: Copy construction and copy assignment abort on OOM; use clone() for fallible copies.
+    HashMap(HashMap const&) = default;
     HashMap(HashMap&& other) noexcept = default;
-    HashMap& operator=(HashMap const& other) = default; // FIXME: Not OOM-safe! Use clone() instead.
+    HashMap& operator=(HashMap const& other) = default;
     HashMap& operator=(HashMap&& other) noexcept = default;
 
     [[nodiscard]] bool is_empty() const

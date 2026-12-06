@@ -46,8 +46,9 @@ RecursiveMutex::MutexBase()
 {
     static_assert(sizeof(m_storage) == sizeof(CRITICAL_SECTION));
     LPCRITICAL_SECTION pCS = new (m_storage) CRITICAL_SECTION;
-    // TODO: Optimize this for our use case
-    InitializeCriticalSectionAndSpinCount(pCS, 4000);
+    // Skip per-mutex Win32 debug-info allocations while keeping the standard 4000-cycle spin count.
+    if (!InitializeCriticalSectionEx(pCS, 4000, CRITICAL_SECTION_NO_DEBUG_INFO))
+        InitializeCriticalSectionAndSpinCount(pCS, 4000);
 }
 
 template<>
@@ -79,15 +80,20 @@ namespace {
 void init_ipc_mutex(void* storage)
 {
     PHANDLE pHandle = new (storage) HANDLE;
-    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(SECURITY_ATTRIBUTES), .lpSecurityDescriptor = nullptr, .bInheritHandle = TRUE };
-    // TODO: If we want to send these over IPC then some other methods have to be exposed to construct a MutexBase from
-    // the duplicated HANDLE. Otherwise it can use handle inheritance. We might want to only make it inheritable as an option.
+    SECURITY_ATTRIBUTES sa = { .nLength = sizeof(SECURITY_ATTRIBUTES), .lpSecurityDescriptor = nullptr, .bInheritHandle = FALSE };
     HANDLE handle = CreateMutexW(&sa, FALSE, nullptr);
     if (!handle) {
         warnln("Failed to create mutex object with: {}", Error::from_windows_error());
         VERIFY_NOT_REACHED();
     }
     *pHandle = handle;
+}
+
+void init_ipc_mutex_from_handle(void* storage, void* handle)
+{
+    VERIFY(handle != nullptr && handle != INVALID_HANDLE_VALUE);
+    PHANDLE pHandle = new (storage) HANDLE;
+    *pHandle = static_cast<HANDLE>(handle);
 }
 
 void destroy_ipc_mutex(void* storage)
@@ -137,6 +143,16 @@ IPCMutex::MutexBase()
     init_ipc_mutex(m_storage);
 }
 template<>
+IPCMutex::MutexBase(void* handle)
+{
+    static_assert(sizeof(m_storage) == sizeof(HANDLE));
+    init_ipc_mutex_from_handle(m_storage, handle);
+}
+template<>
+IPCMutex IPCMutex::adopt_native_handle(void* handle) { return IPCMutex(handle); }
+template<>
+void* IPCMutex::native_handle() const { return *reinterpret_cast<HANDLE const*>(m_storage); }
+template<>
 IPCMutex::~MutexBase() { destroy_ipc_mutex(m_storage); }
 template<>
 void IPCMutex::lock() { lock_ipc_mutex(m_storage); }
@@ -151,6 +167,16 @@ IPCRecursiveMutex::MutexBase()
     static_assert(sizeof(m_storage) == sizeof(HANDLE));
     init_ipc_mutex(m_storage);
 }
+template<>
+IPCRecursiveMutex::MutexBase(void* handle)
+{
+    static_assert(sizeof(m_storage) == sizeof(HANDLE));
+    init_ipc_mutex_from_handle(m_storage, handle);
+}
+template<>
+IPCRecursiveMutex IPCRecursiveMutex::adopt_native_handle(void* handle) { return IPCRecursiveMutex(handle); }
+template<>
+void* IPCRecursiveMutex::native_handle() const { return *reinterpret_cast<HANDLE const*>(m_storage); }
 template<>
 IPCRecursiveMutex::~MutexBase() { destroy_ipc_mutex(m_storage); }
 template<>

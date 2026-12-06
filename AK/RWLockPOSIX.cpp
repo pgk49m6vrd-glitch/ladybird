@@ -24,18 +24,34 @@ ALWAYS_INLINE pthread_rwlock_t* to_impl(void* ptr)
 
 }
 
-RWLock::RWLock()
+template<typename InterprocessPolicy>
+RWLockBase<InterprocessPolicy>::RWLockBase()
 {
     static_assert(sizeof(pthread_rwlock_t) == sizeof(m_storage));
     auto* rwlock_ptr = new (m_storage) pthread_rwlock_t;
-    int result = pthread_rwlock_init(rwlock_ptr, nullptr);
+    pthread_rwlockattr_t attr;
+    int result = pthread_rwlockattr_init(&attr);
     if (result != 0) {
-        warnln("pthread_rwlock_unlock failed with: {}", Error::from_errno(result));
+        warnln("pthread_rwlockattr_init failed with: {}", Error::from_errno(result));
+        VERIFY_NOT_REACHED();
+    }
+    if constexpr (IsSame<InterprocessPolicy, PolicyInterprocess>) {
+        result = pthread_rwlockattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+        if (result != 0) {
+            warnln("pthread_rwlockattr_setpshared failed with: {}", Error::from_errno(result));
+            VERIFY_NOT_REACHED();
+        }
+    }
+    result = pthread_rwlock_init(rwlock_ptr, &attr);
+    pthread_rwlockattr_destroy(&attr);
+    if (result != 0) {
+        warnln("pthread_rwlock_init failed with: {}", Error::from_errno(result));
         VERIFY_NOT_REACHED();
     }
 }
 
-RWLock::~RWLock()
+template<typename InterprocessPolicy>
+RWLockBase<InterprocessPolicy>::~RWLockBase()
 {
     int result = pthread_rwlock_destroy(to_impl(m_storage));
     if (result != 0) {
@@ -44,18 +60,20 @@ RWLock::~RWLock()
     }
 }
 
-bool RWLock::try_lock_read()
+template<typename InterprocessPolicy>
+bool RWLockBase<InterprocessPolicy>::try_lock_read()
 {
     int result = pthread_rwlock_tryrdlock(to_impl(m_storage));
     if (result == 0)
         return true;
     if (result == EBUSY)
         return false;
-    warnln("pthread_rwlock_trywrlock failed with: {}", Error::from_errno(result));
+    warnln("pthread_rwlock_tryrdlock failed with: {}", Error::from_errno(result));
     VERIFY_NOT_REACHED();
 }
 
-bool RWLock::try_lock_write()
+template<typename InterprocessPolicy>
+bool RWLockBase<InterprocessPolicy>::try_lock_write()
 {
     int result = pthread_rwlock_trywrlock(to_impl(m_storage));
     if (result == 0)
@@ -65,7 +83,9 @@ bool RWLock::try_lock_write()
     warnln("pthread_rwlock_trywrlock failed with: {}", Error::from_errno(result));
     VERIFY_NOT_REACHED();
 }
-void RWLock::lock_read()
+
+template<typename InterprocessPolicy>
+void RWLockBase<InterprocessPolicy>::lock_read()
 {
     int result = pthread_rwlock_rdlock(to_impl(m_storage));
     if (result != 0) {
@@ -74,7 +94,8 @@ void RWLock::lock_read()
     }
 }
 
-void RWLock::lock_write()
+template<typename InterprocessPolicy>
+void RWLockBase<InterprocessPolicy>::lock_write()
 {
     int result = pthread_rwlock_wrlock(to_impl(m_storage));
     if (result != 0) {
@@ -83,7 +104,8 @@ void RWLock::lock_write()
     }
 }
 
-void RWLock::unlock_read()
+template<typename InterprocessPolicy>
+void RWLockBase<InterprocessPolicy>::unlock_read()
 {
     int result = pthread_rwlock_unlock(to_impl(m_storage));
     if (result != 0) {
@@ -92,7 +114,8 @@ void RWLock::unlock_read()
     }
 }
 
-void RWLock::unlock_write()
+template<typename InterprocessPolicy>
+void RWLockBase<InterprocessPolicy>::unlock_write()
 {
     int result = pthread_rwlock_unlock(to_impl(m_storage));
     if (result != 0) {
@@ -100,5 +123,8 @@ void RWLock::unlock_write()
         VERIFY_NOT_REACHED();
     }
 }
+
+template class RWLockBase<PolicyIntraprocess>;
+template class RWLockBase<PolicyInterprocess>;
 
 }

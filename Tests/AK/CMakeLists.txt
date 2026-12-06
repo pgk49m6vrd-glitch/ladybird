@@ -102,8 +102,11 @@ target_sources(TestAK PRIVATE ${AK_TEST_SOURCES})
 target_link_libraries(TestAK PRIVATE LibThreading LibUnicode)
 
 if (WIN32)
-    # FIXME: Windows on ARM
-    target_link_libraries(TestAK PRIVATE clang_rt.builtins-x86_64.lib)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64|AARCH64)$")
+        target_link_libraries(TestAK PRIVATE clang_rt.builtins-aarch64.lib)
+    else()
+        target_link_libraries(TestAK PRIVATE clang_rt.builtins-x86_64.lib)
+    endif()
 endif()
 
 if (APPLE)

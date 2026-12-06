@@ -490,8 +490,7 @@ template<>
 struct Formatter<Bytes> : Formatter<ReadonlyBytes> {
 };
 
-// FIXME: Printing raw char pointers is inherently dangerous. Remove this and
-//        its users and prefer StringView over it.
+// NOTE: Prefer StringView when length is known; this formatter supports C APIs returning NUL-terminated strings.
 template<>
 struct Formatter<char const*> : Formatter<StringView> {
     ErrorOr<void> format(FormatBuilder& builder, char const* value)

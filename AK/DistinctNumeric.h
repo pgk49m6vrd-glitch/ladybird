@@ -204,16 +204,27 @@ public:
     }
 
     // Only implemented when `Shift` is true:
-    // TODO: Should this take `int` instead?
     constexpr Self operator<<(Self const& other) const
     {
         static_assert(options.shift, "'a<<b' is only available for DistinctNumeric types with 'Shift'.");
         return this->m_value << other.m_value;
     }
+    template<Integral ShiftAmount>
+    constexpr Self operator<<(ShiftAmount shift) const
+    {
+        static_assert(options.shift, "'a<<b' is only available for DistinctNumeric types with 'Shift'.");
+        return this->m_value << shift;
+    }
     constexpr Self operator>>(Self const& other) const
     {
         static_assert(options.shift, "'a>>b' is only available for DistinctNumeric types with 'Shift'.");
         return this->m_value >> other.m_value;
+    }
+    template<Integral ShiftAmount>
+    constexpr Self operator>>(ShiftAmount shift) const
+    {
+        static_assert(options.shift, "'a>>b' is only available for DistinctNumeric types with 'Shift'.");
+        return this->m_value >> shift;
     }
     constexpr Self& operator<<=(Self const& other)
     {
@@ -221,10 +232,24 @@ public:
         this->m_value <<= other.m_value;
         return *this;
     }
+    template<Integral ShiftAmount>
+    constexpr Self& operator<<=(ShiftAmount shift)
+    {
+        static_assert(options.shift, "'a<<=b' is only available for DistinctNumeric types with 'Shift'.");
+        this->m_value <<= shift;
+        return *this;
+    }
     constexpr Self& operator>>=(Self const& other)
     {
         static_assert(options.shift, "'a>>=b' is only available for DistinctNumeric types with 'Shift'.");
         this->m_value >>= other.m_value;
+        return *this;
+    }
+    template<Integral ShiftAmount>
+    constexpr Self& operator>>=(ShiftAmount shift)
+    {
+        static_assert(options.shift, "'a>>=b' is only available for DistinctNumeric types with 'Shift'.");
+        this->m_value >>= shift;
         return *this;
     }
 
@@ -323,7 +348,6 @@ struct Formatter<DistinctNumeric<T, X, Opts...>> : Formatter<T> {
     using NAME = typename NAME##_decl::NAME;
 
 #define AK_TYPEDEF_DISTINCT_ORDERED_ID(T, NAME) AK_TYPEDEF_DISTINCT_NUMERIC_GENERAL(T, NAME, Comparison, CastToBool)
-// TODO: Further type aliases?
 
 #define AK_MAKE_DISTINCT_NUMERIC_COMPARABLE_TO_ENUM(DN, E) \
     constexpr bool operator==(DN n, E e) { return n.value() == to_underlying(e); }

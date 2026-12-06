@@ -58,3 +58,15 @@ function(ladybird_install_vcpkg_libraries dependency_set)
   "
             COMPONENT ${ARG_COMPONENT})
 endfunction()
+
+# Installs runtime artifacts for imported shared library targets when building shared libraries with vcpkg.
+function(ladybird_install_imported_runtime_artifacts)
+    if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
+        foreach(target IN LISTS ARGN)
+            install(IMPORTED_RUNTIME_ARTIFACTS ${target}
+                LIBRARY COMPONENT Lagom_Runtime NAMELINK_COMPONENT Lagom_Development
+                FRAMEWORK COMPONENT Lagom_Runtime
+            )
+        endforeach()
+    endif()
+endfunction()
