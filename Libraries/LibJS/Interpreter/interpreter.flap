@@ -42,22 +42,14 @@ inline fn box_cell(cell: Environment) -> Value {
     let mut bits: u64 = alias(cell);
     bits = heap_region_offset(bits);
     bits = bits | SHIFTED_IS_CELL_PATTERN;
-    # FIXME: Use a representation alias once it can coalesce with an inline
-    #        function return without leaving its result uninitialized.
-    let mut value: Value;
-    mov(value, bits);
-    value
+    alias(bits)
 }
 
 inline fn box_object(object: Object) -> Value<Object> {
     let mut pointer: u64 = alias(object);
     pointer = heap_region_offset(pointer);
     pointer = pointer | OBJECT_TAG_SHIFTED;
-    # FIXME: Use a representation alias once it can coalesce with an inline
-    #        function return without leaving its result uninitialized.
-    let mut value: Value<Object>;
-    mov(value, pointer);
-    value
+    alias(pointer)
 }
 
 # The field a direct getter returns is a compressed cell pointer for a GC::Member, and a full one otherwise.
@@ -396,15 +388,17 @@ inline fn primitive_storage_cage_base() -> u64 {
     vm.primitive_storage_cage_base
 }
 
-inline fn normalize_completion_value(initial_value: Value) -> (Value, Value) {
-    let mut value = initial_value;
-    let empty_tag: Value = Value<Empty>;
-    # FIXME: Use an immutable value-producing if once its result can coalesce
-    #        with an inline function output on AArch64.
-    if value is Value<Empty> {
-        value = Value<Undefined>;
+inline fn normalize_empty_value(initial_value: Value) -> Value {
+    if initial_value is Value<Empty> {
+        Value<Undefined>
+    } else {
+        initial_value
     }
-    (value, empty_tag)
+}
+
+inline fn normalize_completion_value(initial_value: Value) -> (Value, Value) {
+    let empty_tag: Value = Value<Empty>;
+    (normalize_empty_value(initial_value), empty_tag)
 }
 
 # Switches to the dispatch table of the executable whose frame the interpreter
@@ -2146,18 +2140,12 @@ handler Not(
         store(dst, Value<False>);
         dispatch_next;
     };
-    # FIXME: Branch through a distinct continuation to retain the Boolean-first
-    #        layout until value-match placement uses profile information.
-    let store_false_from_boolean = || {
-        goto store_false;
-    };
-
     match value {
-        Value<bool> => {
-            # FIXME: Toggle bit 0 and store boolean inputs directly once result
-            #        sinks can preserve that strictly better fast-path layout.
-            branch_bits_clear(value, 1, store_true);
-            goto store_false_from_boolean;
+        Value<bool> => @hot {
+            let mut toggled = value;
+            toggle_bit(toggled, 0);
+            store(dst, toggled);
+            dispatch_next;
         },
 
         Value<i32> => {
@@ -3158,28 +3146,26 @@ handler PutByValue(
         dispatch_next;
     };
 
-    let cached_offset = object.typed_array_cached_data_offset;
+    let typed_array: TypedArray = alias(object);
+    let cached_offset = typed_array.cached_data_offset;
     guard cached_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID else try_typed_array_slow;
     let elements = primitive_storage_cage_base();
     # NB: A negative key wraps to an index below a length of 2^32.
     let signed_index = unbox_i32(key);
     guard signed_index >= 0 else slow;
     let element_index: u64 = alias(index);
-    guard element_index < object.typed_array_array_length else slow;
-    let typed_array_kind = object.typed_array_kind;
+    guard element_index < typed_array.array_length else slow;
+    let typed_array_kind = typed_array.kind;
     record_typed_array_keyed_feedback(elements, keyed_feedback, typed_array_kind);
     let source = load(src);
     let store_non_integer = || {
         match typed_array_kind {
             TYPED_ARRAY_KIND_FLOAT32 => @hot {
                 guard let Value<f64>(source_f64) = source else try_typed_array_slow;
-                # FIXME: Sink this conversion into the store once lowering
-                #        still schedules it ahead of caged address formation.
-                let source_f32 = to_f32(source_f64);
                 let values: Sequence<f32> = alias(
                     caged_primitive_storage_address(elements, cached_offset, index, 4)
                 );
-                values[0] = source_f32;
+                values[0] = to_f32(source_f64);
                 dispatch_next;
             },
 
@@ -3266,14 +3252,10 @@ handler PutByValue(
         },
 
         TYPED_ARRAY_KIND_FLOAT32 => {
-            # FIXME: Sink these conversions into the store once lowering
-            #        still schedules them ahead of caged address formation.
-            let source_f64 = to_f64(source_i32);
-            let source_f32 = to_f32(source_f64);
             let values: Sequence<f32> = alias(
                 caged_primitive_storage_address(elements, cached_offset, index, 4)
             );
-            values[0] = source_f32;
+            values[0] = to_f32(to_f64(source_i32));
             dispatch_next;
         },
 
@@ -3723,17 +3705,16 @@ handler GetByValue(
         }
     }
 
-    # FIXME: Refine object to TypedArray once nominal pointer refinements
-    #        can alias their source without adding a move on either backend.
-    let cached_offset = object.typed_array_cached_data_offset;
+    let typed_array: TypedArray = alias(object);
+    let cached_offset = typed_array.cached_data_offset;
     guard cached_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID else try_typed_array_slow;
     let elements = primitive_storage_cage_base();
     # NB: A negative key wraps to an index below a length of 2^32.
     let signed_index = unbox_i32(key);
     guard signed_index >= 0 else try_typed_array_slow;
     let element_index: u64 = alias(index);
-    guard element_index < object.typed_array_array_length else try_typed_array_slow;
-    let kind = object.typed_array_kind;
+    guard element_index < typed_array.array_length else try_typed_array_slow;
+    let kind = typed_array.kind;
     record_typed_array_keyed_feedback(elements, keyed_feedback, kind);
 
     let typed_array_f64_as_int = |raw: i32| {
@@ -3750,9 +3731,9 @@ handler GetByValue(
         dispatch_next;
     };
 
-    # FIXME: Giving each integer kind its own box-and-dispatch tail removes
-    #        one taken branch per load but duplicates about 30 instructions
-    #        in this hot handler. Revisit with profile data or cost-aware layout.
+    # NB: UINT8/UINT8_CLAMPED has its own @hot inline box-and-dispatch tail below;
+    #     the remaining integer kinds share this tail to avoid duplicating ~30
+    #     instructions in the hot handler's I-cache footprint.
     let typed_array_box_int32 = |raw: i32| {
         let produced: Value = box_i32(raw);
         record_cache_value_feedback(cache, produced);
@@ -4068,14 +4049,11 @@ inline fn enter_ecmascript_function_call(
     let available_argument_slot_count: u32 = maximum_slot_count - callee_slot_count;
     guard available_argument_slot_count >= formal_count else slow;
     let frame_slot_count: u32 = callee_slot_count + formal_count;
-    # FIXME: Keep frame size materialization before the VM loads until nested
-    #        arithmetic preserves that independent scheduling opportunity.
-    let frame_size: u64 = alias(frame_slot_count) * SIZEOF_VALUE + SIZEOF_EXECUTION_CONTEXT;
     let stack_vm = current_vm();
     let frame_base = stack_vm.interpreter_stack_top;
     let stack_limit = stack_vm.interpreter_stack_limit;
     let frame: ExecutionContext = alias(frame_base);
-    let frame_end: u64 = frame_base + frame_size;
+    let frame_end: u64 = frame_base + (alias(frame_slot_count) * SIZEOF_VALUE + SIZEOF_EXECUTION_CONTEXT);
     assert(frame_end >= frame_base);
     guard frame_end <= stack_limit else slow;
     let stack_update_vm = current_vm();
@@ -4116,32 +4094,24 @@ inline fn enter_ecmascript_function_call(
     let actual_argument_count = call_argument_count(argument_count);
     assert(formal_count >= actual_argument_count);
     let mut write_index: u64 = alias(callee_slot_count);
-    let caller_values = exec_ctx.slots;
     let mut argument_index: u32 = 0;
     while argument_index < actual_argument_count {
-        frame_values[write_index] = caller_values[u32(argument_operand_indices[argument_index])];
+        frame_values[write_index] = values[u32(argument_operand_indices[argument_index])];
         argument_index = argument_index + 1;
         write_index = write_index + 1;
     }
     let fill_end: u64 = write_index + alias(formal_count) - alias(actual_argument_count);
-    # FIXME: Keep this value outside the loop until nested constants are
-    #        loop-invariant instead of being rematerialized on every iteration.
-    let undefined_slot: Value = Value<Undefined>;
     while write_index < fill_end {
-        frame_values[write_index] = undefined_slot;
+        frame_values[write_index] = Value<Undefined>;
         write_index = write_index + 1;
     }
-    # FIXME: Reuse executable_pointer once keeping it live across frame
-    #        construction does not exhaust the x86-64 register allocator.
-    let direct_executable = frame.executable;
-    assert(direct_executable != 0);
-    pb = direct_executable.bytecode_data;
-    switch_dispatch_table(direct_executable);
+    pb = executable_pointer.bytecode_data;
+    switch_dispatch_table(executable_pointer);
     let direct_vm = current_vm();
     direct_vm.running_execution_context = frame;
     exec_ctx = frame;
     values = exec_ctx.slots;
-    enter_new_frame(direct_executable);
+    enter_new_frame(executable_pointer);
 }
 
 # Calls the raw native function `function`, whose entry in the native function
@@ -4216,20 +4186,14 @@ inline fn call_raw_native_function(
     let native_function_entry = &native_running_vm.native_function_table[native_function_index & NATIVE_FUNCTION_TABLE_INDEX_MASK];
     assert(native_function_entry.type < NATIVE_FUNCTION_TYPE_COUNT);
     let native_function = native_function_entry.function;
-    # FIXME: Bind native_payload directly once the allocator can keep the
-    #        ABI-pinned result live alongside the native result variant.
-    let mut [native_return, variant] = call_raw_native(native_function);
-    let native_payload = native_return;
+    let mut [native_payload, variant] = call_raw_native(native_function);
     variant = variant & 255;
     assert(variant < 2);
     guard variant == 0 else @cold {
-        # FIXME: Pass native_payload directly once the allocator can
-        #        satisfy the helper ABI without conflicting with variant.
-        let helper_argument = native_payload;
         let exception_pc: i32 = call_helper_with_two_arguments(
             asm_helper_handle_raw_native_exception,
             current_vm(),
-            helper_argument
+            native_payload
         );
         guard exception_pc >= 0 else @cold {
             exit;

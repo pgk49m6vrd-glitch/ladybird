@@ -2007,8 +2007,10 @@ fn singleton_value_branch(function: &FunctionUses<'_>, branch: &SelectedBranch) 
     };
     let candidates = [(*lhs, *rhs), (*rhs, *lhs)];
     candidates.into_iter().find_map(|(value, singleton)| {
-        // FIXME: Reuse materialized singleton constants on AArch64 so multi-use
-        //        constants can use direct x86-64 tag checks without growing AArch64.
+        // NB: Single-use singleton branches lower directly on every target.
+        //     Multi-use constants stay materialized so AArch64 reuses the register,
+        //     while x86-64 target selection folds branch-only multi-use singletons
+        //     into direct tag checks.
         if value_use_count(function, singleton) != 1 {
             return None;
         }
@@ -2324,10 +2326,9 @@ fn lower_instruction(
         }
         Operation::Intrinsic(Intrinsic::Operand(OperandOperation::Store(OperandStore::Index))) => {
             let [index, value] = require_inputs(&inputs, "store_indexed_operand")?;
-            // FIXME: A narrow Int32 payload store saves the reboxing instruction,
-            //        but stalls a subsequent full Value load due to failed store
-            //        forwarding on x86-64. Reconsider this when hot consumers can
-            //        consistently load only the payload.
+            // NB: Always store the full 64-bit Value rather than a narrow 32-bit
+            //     Int32 payload; narrow stores stall subsequent 64-bit Value loads
+            //     due to failed store-to-load forwarding on x86-64.
             emit!(output; MachineOperation::store(MemoryWidth::DoubleWord) => [indexed_value_memory(index)?, value.clone()];);
         }
         Operation::Intrinsic(Intrinsic::Value(ValueOperation::ValueToFloat64)) => {

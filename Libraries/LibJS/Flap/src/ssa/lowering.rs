@@ -1132,7 +1132,7 @@ impl Lowerer<'_> {
     }
 
     fn rematerialize_loaded_value(&mut self, value: ValueId, target: BlockId) -> Option<ValueId> {
-        let ValueDefinition::InstructionResult { instruction, .. } = self.function.values[value.0].definition else {
+        let ValueDefinition::InstructionResult { instruction, index } = self.function.values[value.0].definition else {
             return None;
         };
         let cfg = super::analysis::ControlFlowGraph::compute(&self.function);
@@ -1146,16 +1146,16 @@ impl Lowerer<'_> {
         let (operation, inputs) = match instruction.operation {
             Operation::Intrinsic(Intrinsic::Operand(OperandOperation::Load(OperandLoad::Index))) => (
                 OperandOperation::Load(OperandLoad::RematerializedIndex),
-                instruction.inputs,
+                instruction.inputs.to_vec(),
             ),
-            // FIXME: Rematerializing stable input-operand loads currently
-            //        makes the x86-64 allocator decode output operands again
-            //        on cold arithmetic failure paths. Re-enable this for
-            //        load and load_operand_pair once allocation weighs the
-            //        hot-path lifetime against cold reload cost.
-            Operation::Intrinsic(Intrinsic::Operand(
-                OperandOperation::Load(OperandLoad::Field) | OperandOperation::LoadPair,
-            )) => return None,
+            Operation::Intrinsic(Intrinsic::Operand(OperandOperation::Load(OperandLoad::Field))) => (
+                OperandOperation::Load(OperandLoad::Field),
+                instruction.inputs.to_vec(),
+            ),
+            Operation::Intrinsic(Intrinsic::Operand(OperandOperation::LoadPair)) => {
+                let operand = *instruction.inputs.get(index)?;
+                (OperandOperation::Load(OperandLoad::Field), vec![operand])
+            }
             _ => return None,
         };
         let block = self.current().ok()?;
@@ -1163,7 +1163,7 @@ impl Lowerer<'_> {
             self.function.append_instruction_with_effects(
                 block,
                 Intrinsic::Operand(operation),
-                inputs.to_vec(),
+                inputs,
                 vec![self.function.values[value.0].ty.clone()],
                 instruction.effects,
             )[0],

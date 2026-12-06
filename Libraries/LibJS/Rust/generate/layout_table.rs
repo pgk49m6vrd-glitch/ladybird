@@ -596,8 +596,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
     offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, array_length);
     offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, byte_offset);
-    field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
-    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, cached_data_offset, 8, "nullable", "scalar");
+    field!(w, "TYPED_ARRAY_KIND", "TypedArray.kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
+    field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "TypedArray.cached_data_offset", "u64", TypedArrayBase, cached_data_offset, 8, "nullable", "scalar");
     w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
     w.hex_constant("PRIMITIVE_STORAGE_CAGE_OFFSET_MASK", configuration.primitive_storage_cage_offset_mask);
     // NB: The offset mask is the low bits, which shifting the others out and back masks off.
@@ -615,7 +615,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("BYTE_LENGTH_LENGTH_INDEX", BYTE_LENGTH_LENGTH_INDEX);
     size!(w, "BYTE_LENGTH_SIZE", ByteLengthSlot);
     offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, array_length.length);
-    w.line("field Object.typed_array_array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
+    w.line("field TypedArray.array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
     offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, array_length.alternative_index);
 
     w.section("TypedArrayBase::Kind values");

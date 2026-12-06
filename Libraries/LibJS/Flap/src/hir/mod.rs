@@ -1792,7 +1792,7 @@ impl<'a> Checker<'a> {
             }
             ExpressionKind::Name(name) => {
                 let Some(symbol) = self.lookup(name).cloned() else {
-                    if expected == Some(&Type::Value)
+                    if expected.is_none_or(|expected| *expected == Type::Value)
                         && let Some(constant) = value_literal_constant(name)
                     {
                         return Ok(Call::new(
@@ -2656,6 +2656,7 @@ impl<'a> Checker<'a> {
                 | (Type::I32, Type::U32)
                 | (Type::U64, Type::I64)
                 | (Type::I64, Type::U64)
+                | (Type::U64, Type::Value | Type::Boxed(_))
                 | (Type::Boxed(_), Type::Value)
                 | (Type::Bool | Type::U8 | Type::U16 | Type::U32, Type::U64)
                 | (Type::U8, Type::U16)
@@ -3055,6 +3056,7 @@ fn field_width(ty: &Type, allow_pointer: bool) -> Option<FieldWidth> {
         | Type::FunctionObject
         | Type::ECMAScriptFunctionObject
         | Type::RawNativeFunction
+        | Type::TypedArray
         | Type::NativeFunctionTableEntry
         | Type::SharedFunctionInstanceData
         | Type::PropertyStorage

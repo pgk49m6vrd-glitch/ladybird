@@ -68,6 +68,140 @@ fn writes_stack_pointer(instruction: &Instruction) -> bool {
 /// Give every operand that must be in a particular register a virtual register of its own, connected to the value by
 /// moves, so that the value itself is free to live elsewhere. Returns false if there was no such operand.
 pub(crate) fn isolate_fixed_operands(function: &mut Function) -> bool {
+    isolate_fixed_operands_matching(function, |_, _, _| true)
+}
+
+/// Isolate fixed inputs on instructions that have a conflicting fixed pin so non-conflicting definitions
+/// (such as ABI call returns) stay in their pinned registers on the hot path.
+pub(crate) fn isolate_conflicting_fixed_operands(function: &mut Function) -> bool {
+    let architecture = function.architecture;
+    let mut preferred = vec![None; function.virtual_registers.len()];
+    // Prefer definitions over uses so ABI-returned values keep their return registers.
+    for pass_definitions in [true, false] {
+        for instruction in &function.instructions {
+            let fixed = instruction.opcode.description().arch(architecture).fixed_operands;
+            if fixed.is_empty() {
+                continue;
+            }
+            let access = virtual_register_access(instruction, Some(architecture));
+            for &(position, physical) in fixed {
+                let Some(Operand::VirtualRegister(register)) = instruction.operands.get(position) else {
+                    continue;
+                };
+                if register.class() != RegisterClass::GeneralPurpose {
+                    continue;
+                }
+                let is_definition = access.definitions.contains(register);
+                if is_definition != pass_definitions {
+                    continue;
+                }
+                let index = register.id().expect("target virtual registers must be interned").index() as usize;
+                preferred[index].get_or_insert(physical);
+            }
+        }
+    }
+
+    let instructions = std::mem::take(&mut function.instructions);
+    let mut rewritten = Vec::with_capacity(instructions.len());
+    let mut changed = false;
+    for (index, mut instruction) in instructions.into_iter().enumerate() {
+        let fixed = instruction.opcode.description().arch(architecture).fixed_operands;
+        if fixed.is_empty() {
+            rewritten.push(instruction);
+            continue;
+        }
+        let access = virtual_register_access(&instruction, Some(architecture));
+        let has_conflicting_input = fixed.iter().any(|&(position, physical)| {
+            let Some(Operand::VirtualRegister(register)) = instruction.operands.get(position) else {
+                return false;
+            };
+            if register.class() != RegisterClass::GeneralPurpose || !access.reads.contains(register) {
+                return false;
+            }
+            let reg_index = register.id().expect("target virtual registers must be interned").index() as usize;
+            preferred[reg_index].is_some_and(|preferred_register| preferred_register != physical)
+        });
+        if !has_conflicting_input {
+            rewritten.push(instruction);
+            continue;
+        }
+
+        let input_destinations = fixed
+            .iter()
+            .filter_map(|&(position, physical)| {
+                let Some(Operand::VirtualRegister(register)) = instruction.operands.get(position) else {
+                    return None;
+                };
+                (register.class() == RegisterClass::GeneralPurpose && access.reads.contains(register))
+                    .then_some(physical)
+            })
+            .collect::<Vec<_>>();
+
+        let mut before_priority = Vec::new();
+        let mut before_normal = Vec::new();
+        let mut after = Vec::new();
+        for &(position, physical) in fixed {
+            let Some(Operand::VirtualRegister(register)) = instruction.operands.get(position).cloned() else {
+                continue;
+            };
+            if register.class() != RegisterClass::GeneralPurpose {
+                continue;
+            }
+            let is_read = access.reads.contains(&register);
+            let is_def = access.definitions.contains(&register);
+            let reg_index = register.id().expect("target virtual registers must be interned").index() as usize;
+            let conflicts = preferred[reg_index].is_some_and(|preferred_register| preferred_register != physical);
+            if !is_read && !conflicts {
+                continue;
+            }
+            let isolated = VirtualRegister::interned(
+                format!("fixed_{index}_{position}"),
+                function.id,
+                function.virtual_registers.len() as u32,
+                register.class(),
+            );
+            function.virtual_registers.push(isolated.clone());
+            let move_instruction = |destination: &VirtualRegister, source: &VirtualRegister| {
+                let mut operands = vec![
+                    Operand::VirtualRegister(destination.clone()),
+                    Operand::VirtualRegister(source.clone()),
+                ];
+                let opcode = Operation::Move(crate::target::description::IntegerWidth::U64)
+                    .select_for_operands(architecture, &operands);
+                opcode.add_contract_operands(&mut operands);
+                Instruction { opcode, operands }
+            };
+            if is_read {
+                // Schedule moves whose source lives in a register overwritten by another fixed input first,
+                // so the pinned source register is copied out before another fixed input claims it.
+                let source_clobbered_by_sibling =
+                    preferred[reg_index].is_some_and(|src_phys| src_phys != physical && input_destinations.contains(&src_phys));
+                let move_insn = move_instruction(&isolated, &register);
+                if source_clobbered_by_sibling {
+                    before_priority.push(move_insn);
+                } else {
+                    before_normal.push(move_insn);
+                }
+            }
+            if is_def {
+                after.push(move_instruction(&register, &isolated));
+            }
+            instruction.operands[position] = Operand::VirtualRegister(isolated);
+            changed = true;
+        }
+        rewritten.extend(before_priority);
+        rewritten.extend(before_normal);
+        rewritten.push(instruction);
+        rewritten.extend(after);
+    }
+    function.instructions = rewritten;
+    changed
+}
+
+fn isolate_fixed_operands_matching(
+    function: &mut Function,
+    mut should_isolate: impl FnMut(&VirtualRegister, usize, crate::target::registers::PhysicalRegister) -> bool,
+) -> bool {
     let architecture = function.architecture;
     let instructions = std::mem::take(&mut function.instructions);
     let mut rewritten = Vec::with_capacity(instructions.len());
@@ -80,11 +214,11 @@ pub(crate) fn isolate_fixed_operands(function: &mut Function) -> bool {
         }
         let access = virtual_register_access(&instruction, Some(architecture));
         let mut after = Vec::new();
-        for &(position, _) in fixed {
+        for &(position, physical) in fixed {
             let Some(Operand::VirtualRegister(register)) = instruction.operands.get(position).cloned() else {
                 continue;
             };
-            if register.class() != RegisterClass::GeneralPurpose {
+            if register.class() != RegisterClass::GeneralPurpose || !should_isolate(&register, position, physical) {
                 continue;
             }
             let isolated = VirtualRegister::interned(

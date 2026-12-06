@@ -1736,7 +1736,7 @@ asm_handler_EnterCoercingThis:
     cmp rax, rsi
     jae .Lasm_EnterCoercingThis.ssa_block_14
     test rcx, rcx
-    jz .Lasm_EnterCoercingThis.assert_predicate_failure_54
+    jz .Lasm_EnterCoercingThis.assert_predicate_failure_53
     mov rdi, QWORD PTR [rcx + rax * 8]
     mov QWORD PTR [rbx + rdx * 8], rdi
     lea rax, [rax + 1]
@@ -1863,23 +1863,23 @@ asm_handler_WideNameIndices_hot_end:
 .p2align 6
 asm_handler_Add:
     movzx eax, BYTE PTR [r14 + r13 + 4]
-    movzx ecx, BYTE PTR [r14 + r13 + 5]
-    mov rdx, QWORD PTR [rbx + rax * 8]
-    mov rcx, QWORD PTR [rbx + rcx * 8]
-    mov rax, rdx
-    shr rax, 48
-    cmp ax, 32762
-    jne .Lasm_Add.ssa_block_5
+    movzx edx, BYTE PTR [r14 + r13 + 5]
+    mov rcx, QWORD PTR [rbx + rax * 8]
+    mov rdx, QWORD PTR [rbx + rdx * 8]
     mov rax, rcx
     shr rax, 48
     cmp ax, 32762
+    jne .Lasm_Add.ssa_block_5
+    mov rax, rdx
+    shr rax, 48
+    cmp ax, 32762
     jne .Lasm_Add.ssa_block_8
-    add edx, ecx
+    add ecx, edx
     jo .Lasm_Add.ssa_checked_6_failure
     movabs r11, 9221683186994511872
-    or rdx, r11
+    or rcx, r11
     movzx r11d, BYTE PTR [r14 + r13 + 3]
-    mov QWORD PTR [rbx + r11 * 8], rdx
+    mov QWORD PTR [rbx + r11 * 8], rcx
     add r13d, 6
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
@@ -1888,23 +1888,23 @@ asm_handler_Add_hot_end:
 .p2align 6
 asm_handler_Sub:
     movzx eax, BYTE PTR [r14 + r13 + 4]
-    movzx ecx, BYTE PTR [r14 + r13 + 5]
-    mov rdx, QWORD PTR [rbx + rax * 8]
-    mov rcx, QWORD PTR [rbx + rcx * 8]
-    mov rax, rdx
-    shr rax, 48
-    cmp ax, 32762
-    jne .Lasm_Sub.ssa_block_5
+    movzx edx, BYTE PTR [r14 + r13 + 5]
+    mov rcx, QWORD PTR [rbx + rax * 8]
+    mov rdx, QWORD PTR [rbx + rdx * 8]
     mov rax, rcx
     shr rax, 48
     cmp ax, 32762
+    jne .Lasm_Sub.ssa_block_5
+    mov rax, rdx
+    shr rax, 48
+    cmp ax, 32762
     jne .Lasm_Sub.ssa_block_8
-    sub edx, ecx
+    sub ecx, edx
     jo .Lasm_Sub.ssa_checked_6_failure
     movabs r11, 9221683186994511872
-    or rdx, r11
+    or rcx, r11
     movzx r11d, BYTE PTR [r14 + r13 + 3]
-    mov QWORD PTR [rbx + r11 * 8], rdx
+    mov QWORD PTR [rbx + r11 * 8], rcx
     add r13d, 6
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
@@ -2298,18 +2298,18 @@ asm_handler_JumpLooselyEquals:
     je .Lasm_JumpLooselyEquals.ssa_block_2
     jmp .Lasm_JumpLooselyEquals.ssa_block_3
 .Lasm_JumpLooselyEquals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyEquals.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyEquals.ssa_block_2
     jmp .Lasm_JumpLooselyEquals.ssa_block_3
 .Lasm_JumpLooselyEquals.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyEquals.ssa_block_22
     jmp .Lasm_JumpLooselyEquals.ssa_block_1
 .Lasm_JumpLooselyEquals.ssa_block_3:
@@ -2386,18 +2386,18 @@ asm_handler_JumpLooselyInequals:
     je .Lasm_JumpLooselyInequals.ssa_block_3
     jmp .Lasm_JumpLooselyInequals.ssa_block_2
 .Lasm_JumpLooselyInequals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyInequals.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyInequals.ssa_block_3
     jmp .Lasm_JumpLooselyInequals.ssa_block_2
 .Lasm_JumpLooselyInequals.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyInequals.ssa_block_22
     jmp .Lasm_JumpLooselyInequals.ssa_block_1
 .Lasm_JumpLooselyInequals.ssa_block_2:
@@ -2477,18 +2477,18 @@ asm_handler_JumpStrictlyEquals:
     je .Lasm_JumpStrictlyEquals.ssa_block_2
     jmp .Lasm_JumpStrictlyEquals.ssa_block_3
 .Lasm_JumpStrictlyEquals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyEquals.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyEquals.ssa_block_2
     jmp .Lasm_JumpStrictlyEquals.ssa_block_3
 .Lasm_JumpStrictlyEquals.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyEquals.ssa_block_20
 .Lasm_JumpStrictlyEquals.ssa_block_3:
     mov r13d, DWORD PTR [r14 + r13 + 9]
@@ -2567,18 +2567,18 @@ asm_handler_JumpStrictlyInequals:
     je .Lasm_JumpStrictlyInequals.ssa_block_3
     jmp .Lasm_JumpStrictlyInequals.ssa_block_2
 .Lasm_JumpStrictlyInequals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyInequals.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyInequals.ssa_block_3
     jmp .Lasm_JumpStrictlyInequals.ssa_block_2
 .Lasm_JumpStrictlyInequals.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyInequals.ssa_block_20
 .Lasm_JumpStrictlyInequals.ssa_block_2:
     mov r13d, DWORD PTR [r14 + r13 + 5]
@@ -2910,18 +2910,18 @@ asm_handler_JumpLooselyEqualsLoop:
     je .Lasm_JumpLooselyEqualsLoop.ssa_block_2
     jmp .Lasm_JumpLooselyEqualsLoop.ssa_block_3
 .Lasm_JumpLooselyEqualsLoop.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyEqualsLoop.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyEqualsLoop.ssa_block_2
     jmp .Lasm_JumpLooselyEqualsLoop.ssa_block_3
 .Lasm_JumpLooselyEqualsLoop.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyEqualsLoop.ssa_block_22
     jmp .Lasm_JumpLooselyEqualsLoop.ssa_block_1
 .Lasm_JumpLooselyEqualsLoop.ssa_block_3:
@@ -2998,18 +2998,18 @@ asm_handler_JumpLooselyInequalsLoop:
     je .Lasm_JumpLooselyInequalsLoop.ssa_block_3
     jmp .Lasm_JumpLooselyInequalsLoop.ssa_block_2
 .Lasm_JumpLooselyInequalsLoop.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyInequalsLoop.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyInequalsLoop.ssa_block_3
     jmp .Lasm_JumpLooselyInequalsLoop.ssa_block_2
 .Lasm_JumpLooselyInequalsLoop.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyInequalsLoop.ssa_block_22
     jmp .Lasm_JumpLooselyInequalsLoop.ssa_block_1
 .Lasm_JumpLooselyInequalsLoop.ssa_block_2:
@@ -3089,18 +3089,18 @@ asm_handler_JumpStrictlyEqualsLoop:
     je .Lasm_JumpStrictlyEqualsLoop.ssa_block_2
     jmp .Lasm_JumpStrictlyEqualsLoop.ssa_block_3
 .Lasm_JumpStrictlyEqualsLoop.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyEqualsLoop.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyEqualsLoop.ssa_block_2
     jmp .Lasm_JumpStrictlyEqualsLoop.ssa_block_3
 .Lasm_JumpStrictlyEqualsLoop.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyEqualsLoop.ssa_block_20
 .Lasm_JumpStrictlyEqualsLoop.ssa_block_3:
     mov r13d, DWORD PTR [r14 + r13 + 9]
@@ -3179,18 +3179,18 @@ asm_handler_JumpStrictlyInequalsLoop:
     je .Lasm_JumpStrictlyInequalsLoop.ssa_block_3
     jmp .Lasm_JumpStrictlyInequalsLoop.ssa_block_2
 .Lasm_JumpStrictlyInequalsLoop.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyInequalsLoop.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyInequalsLoop.ssa_block_3
     jmp .Lasm_JumpStrictlyInequalsLoop.ssa_block_2
 .Lasm_JumpStrictlyInequalsLoop.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyInequalsLoop.ssa_block_20
 .Lasm_JumpStrictlyInequalsLoop.ssa_block_2:
     mov r13d, DWORD PTR [r14 + r13 + 5]
@@ -3242,9 +3242,12 @@ asm_handler_Not:
     shr rax, 48
     cmp ax, 32761
     jne .Lasm_Not.ssa_block_7
-    test ecx, 1
-    jz .Lasm_Not.ssa_block_1
-    jmp .Lasm_Not.ssa_block_2
+    btc rcx, 0
+    movzx r11d, BYTE PTR [r14 + r13 + 1]
+    mov QWORD PTR [rbx + r11 * 8], rcx
+    add r13d, 3
+    movzx eax, BYTE PTR [r14 + r13]
+    jmp [r12 + rax * 8]
 .Lasm_Not.ssa_block_7:
     cmp ax, 32762
     jne .Lasm_Not.ssa_block_6
@@ -3263,7 +3266,7 @@ asm_handler_Not:
     cmp dx, 32766
     je .Lasm_Not.ssa_block_1
     cmp ax, 65529
-    je .Lasm_Not.ssa_block_10
+    je .Lasm_Not.ssa_block_9
     mov rdi, rcx
     call CSYM(asm_helper_to_boolean)
     cmp rax, 2
@@ -3271,7 +3274,7 @@ asm_handler_Not:
     test rax, rax
     jz .Lasm_Not.ssa_block_1
     jmp .Lasm_Not.ssa_block_2
-.Lasm_Not.ssa_block_10:
+.Lasm_Not.ssa_block_9:
     movabs r11, 34359738367
     and rcx, r11
     add rcx, r15
@@ -3322,28 +3325,28 @@ asm_handler_Return:
     mov rax, QWORD PTR [rbx + rax * 8]
     movabs rdx, 9221964661971222528
     cmp rax, rdx
-    jne .Lasm_Return.ssa_block_3
+    jne .Lasm_Return.ssa_block_4
     movabs rax, 9222809086901354496
-.Lasm_Return.ssa_block_3:
+.Lasm_Return.ssa_block_4:
     mov rcx, QWORD PTR [rbx - 40]
     test rcx, rcx
     jz .Lasm_Return.ssa_block_1
     cmp BYTE PTR [rbx - 58], 0
-    jz .Lasm_Return.ssa_block_6
+    jz .Lasm_Return.ssa_block_7
     mov r11, rax
     shr r11, 48
     cmp r11w, 65529
-    je .Lasm_Return.ssa_block_6
+    je .Lasm_Return.ssa_block_7
     cmp BYTE PTR [rbx - 10], 0
-    jz .Lasm_Return.ssa_block_10
+    jz .Lasm_Return.ssa_block_11
     movabs rdx, 9222809086901354496
     cmp rax, rdx
-    jne .Lasm_Return.ssa_block_6
+    jne .Lasm_Return.ssa_block_7
     mov rax, QWORD PTR [rbx - 56]
-    jmp .Lasm_Return.ssa_block_6
-.Lasm_Return.ssa_block_10:
+    jmp .Lasm_Return.ssa_block_7
+.Lasm_Return.ssa_block_11:
     mov rax, QWORD PTR [rbx - 56]
-.Lasm_Return.ssa_block_6:
+.Lasm_Return.ssa_block_7:
     mov edx, DWORD PTR [rbx - 28]
     mov edi, DWORD PTR [rbx - 24]
     movzx esi, BYTE PTR [rbx - 12]
@@ -3355,9 +3358,9 @@ asm_handler_Return:
     mov QWORD PTR [rax + 16], r11
     inc DWORD PTR [rax + 56]
     test rsi, rsi
-    jz .Lasm_Return.ssa_block_15
+    jz .Lasm_Return.ssa_block_16
     jmp .Lexit
-.Lasm_Return.ssa_block_15:
+.Lasm_Return.ssa_block_16:
     lea rbx, [rcx + 136]
     mov rax, QWORD PTR [rbx - 48]
     test rax, rax
@@ -4131,19 +4134,19 @@ asm_handler_DynamicSetVariableBinding_hot_end:
 
 .p2align 6
 asm_handler_PostfixIncrement:
-    movzx eax, BYTE PTR [r14 + r13 + 4]
-    mov rcx, QWORD PTR [rbx + rax * 8]
-    mov r11, rcx
+    movzx ecx, BYTE PTR [r14 + r13 + 4]
+    mov rax, QWORD PTR [rbx + rcx * 8]
+    mov r11, rax
     shr r11, 48
     cmp r11w, 32762
     jne .Lasm_PostfixIncrement.ssa_block_2
     movzx r11d, BYTE PTR [r14 + r13 + 3]
-    mov QWORD PTR [rbx + r11 * 8], rcx
-    inc ecx
+    mov QWORD PTR [rbx + r11 * 8], rax
+    inc eax
     jo .Lasm_PostfixIncrement.ssa_block_1
     movabs r11, 9221683186994511872
-    or rcx, r11
-    mov QWORD PTR [rbx + rax * 8], rcx
+    or rax, r11
+    mov QWORD PTR [rbx + rcx * 8], rax
     add r13d, 5
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
@@ -4757,18 +4760,18 @@ asm_handler_StrictlyEquals:
     je .Lasm_StrictlyEquals.ssa_block_2
     jmp .Lasm_StrictlyEquals.ssa_block_3
 .Lasm_StrictlyEquals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_StrictlyEquals.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_StrictlyEquals.ssa_block_2
     jmp .Lasm_StrictlyEquals.ssa_block_3
 .Lasm_StrictlyEquals.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_StrictlyEquals.ssa_block_20
 .Lasm_StrictlyEquals.ssa_block_3:
     movabs r11, 9221401712017801216
@@ -4853,18 +4856,18 @@ asm_handler_StrictlyInequals:
     je .Lasm_StrictlyInequals.ssa_block_3
     jmp .Lasm_StrictlyInequals.ssa_block_2
 .Lasm_StrictlyInequals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_StrictlyInequals.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_StrictlyInequals.ssa_block_3
     jmp .Lasm_StrictlyInequals.ssa_block_2
 .Lasm_StrictlyInequals.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_StrictlyInequals.ssa_block_20
 .Lasm_StrictlyInequals.ssa_block_2:
     movabs r11, 9221401712017801217
@@ -5041,18 +5044,18 @@ asm_handler_LooselyEquals:
     je .Lasm_LooselyEquals.ssa_block_2
     jmp .Lasm_LooselyEquals.ssa_block_3
 .Lasm_LooselyEquals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_LooselyEquals.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_LooselyEquals.ssa_block_2
     jmp .Lasm_LooselyEquals.ssa_block_3
 .Lasm_LooselyEquals.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_LooselyEquals.ssa_block_22
     jmp .Lasm_LooselyEquals.ssa_block_1
 .Lasm_LooselyEquals.ssa_block_3:
@@ -5135,18 +5138,18 @@ asm_handler_LooselyInequals:
     je .Lasm_LooselyInequals.ssa_block_3
     jmp .Lasm_LooselyInequals.ssa_block_2
 .Lasm_LooselyInequals.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_LooselyInequals.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_LooselyInequals.ssa_block_3
     jmp .Lasm_LooselyInequals.ssa_block_2
 .Lasm_LooselyInequals.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_LooselyInequals.ssa_block_22
     jmp .Lasm_LooselyInequals.ssa_block_1
 .Lasm_LooselyInequals.ssa_block_2:
@@ -5181,19 +5184,19 @@ asm_handler_UnaryMinus_hot_end:
 
 .p2align 6
 asm_handler_PostfixDecrement:
-    movzx eax, BYTE PTR [r14 + r13 + 4]
-    mov rcx, QWORD PTR [rbx + rax * 8]
-    mov r11, rcx
+    movzx ecx, BYTE PTR [r14 + r13 + 4]
+    mov rax, QWORD PTR [rbx + rcx * 8]
+    mov r11, rax
     shr r11, 48
     cmp r11w, 32762
     jne .Lasm_PostfixDecrement.ssa_block_2
     movzx r11d, BYTE PTR [r14 + r13 + 3]
-    mov QWORD PTR [rbx + r11 * 8], rcx
-    dec ecx
+    mov QWORD PTR [rbx + r11 * 8], rax
+    dec eax
     jo .Lasm_PostfixDecrement.ssa_block_1
     movabs r11, 9221683186994511872
-    or rcx, r11
-    mov QWORD PTR [rbx + rax * 8], rcx
+    or rax, r11
+    mov QWORD PTR [rbx + rcx * 8], rax
     add r13d, 5
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
@@ -5247,7 +5250,7 @@ asm_handler_PutByValue:
     jae .Lasm_PutByValue.ssa_block_1
     mov rcx, QWORD PTR [rcx + 32]
     test rcx, rcx
-    jz .Lasm_PutByValue.assert_predicate_failure_70
+    jz .Lasm_PutByValue.assert_predicate_failure_71
     mov edx, DWORD PTR [rcx - 8]
     cmp rax, rdx
     jae .Lasm_PutByValue.ssa_block_1
@@ -5295,12 +5298,12 @@ asm_handler_PutByValue:
     jae .Lasm_PutByValue.ssa_block_1
     movzx ecx, BYTE PTR [rcx + 64]
     movzx edi, BYTE PTR [r14 + r13 + 5]
-    mov rdi, QWORD PTR [rbx + rdi * 8]
-    mov r8, rdi
-    shr r8, 48
-    cmp r8w, 32762
+    mov r8, QWORD PTR [rbx + rdi * 8]
+    mov rdi, r8
+    shr rdi, 48
+    cmp di, 32762
     jne .Lasm_PutByValue.ssa_block_7
-    movsxd rdi, edi
+    movsxd rdi, r8d
     cmp rcx, 0
     je .Lasm_PutByValue.ssa_block_15
     cmp rcx, 5
@@ -5366,23 +5369,23 @@ asm_handler_PutByValue:
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
 .Lasm_PutByValue.ssa_block_19:
+    cvtsi2sd xmm0, edi
+    cvtsd2ss xmm0, xmm0
     lea rax, [rsi + rax * 4]
     movabs rcx, 4398046511103
     and rax, rcx
     add rax, rdx
-    cvtsi2sd xmm0, edi
-    cvtsd2ss xmm0, xmm0
     movss DWORD PTR [rax], xmm0
     add r13d, 9
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
 .Lasm_PutByValue.ssa_block_20:
-    lea rax, [rsi + rax * 8]
-    movabs rcx, 4398046511103
-    and rax, rcx
-    add rax, rdx
     cvtsi2sd xmm0, edi
     movq rcx, xmm0
+    lea rax, [rsi + rax * 8]
+    movabs rsi, 4398046511103
+    and rax, rsi
+    add rax, rdx
     mov QWORD PTR [rax], rcx
     add r13d, 9
     movzx eax, BYTE PTR [r14 + r13]
@@ -5390,15 +5393,15 @@ asm_handler_PutByValue:
 .Lasm_PutByValue.ssa_block_7:
     cmp rcx, 10
     jne .Lasm_PutByValue.ssa_switch_7_after_preferred
-    and r8w, 32760
-    cmp r8w, 32760
+    and di, 32760
+    cmp di, 32760
     je .Lasm_PutByValue.ssa_block_6
+    movq xmm0, r8
+    cvtsd2ss xmm0, xmm0
     lea rax, [rsi + rax * 4]
     movabs rcx, 4398046511103
     and rax, rcx
     add rax, rdx
-    movq xmm0, rdi
-    cvtsd2ss xmm0, xmm0
     movss DWORD PTR [rax], xmm0
     add r13d, 9
     movzx eax, BYTE PTR [r14 + r13]
@@ -5420,28 +5423,28 @@ asm_handler_PutByValue:
     je .Lasm_PutByValue.ssa_block_31
     jmp .Lasm_PutByValue.ssa_block_6
 .Lasm_PutByValue.ssa_block_28:
-    and r8w, 32760
-    cmp r8w, 32760
+    and di, 32760
+    cmp di, 32760
     je .Lasm_PutByValue.ssa_block_6
     lea rax, [rsi + rax * 8]
     movabs rcx, 4398046511103
     and rax, rcx
     add rax, rdx
-    mov QWORD PTR [rax], rdi
+    mov QWORD PTR [rax], r8
     add r13d, 9
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
 .Lasm_PutByValue.ssa_block_29:
-    cmp r8, 32762
+    cmp rdi, 32762
     je .Lasm_PutByValue.ssa_block_36
-    cmp r8, 32761
+    cmp rdi, 32761
     je .Lasm_PutByValue.ssa_block_36
-    and r8w, 32760
-    cmp r8w, 32760
+    and di, 32760
+    cmp di, 32760
     jne .Lasm_PutByValue.ssa_block_37
     jmp .Lasm_PutByValue.ssa_block_6
 .Lasm_PutByValue.ssa_block_36:
-    movsxd rdi, edi
+    movsxd rdi, r8d
 .Lasm_PutByValue.ssa_block_38:
     lea rax, [rsi + rax * 1]
     movabs rcx, 4398046511103
@@ -5452,16 +5455,16 @@ asm_handler_PutByValue:
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
 .Lasm_PutByValue.ssa_block_30:
-    cmp r8, 32762
+    cmp rdi, 32762
     je .Lasm_PutByValue.ssa_block_40
-    cmp r8, 32761
+    cmp rdi, 32761
     je .Lasm_PutByValue.ssa_block_40
-    and r8w, 32760
-    cmp r8w, 32760
+    and di, 32760
+    cmp di, 32760
     jne .Lasm_PutByValue.ssa_block_41
     jmp .Lasm_PutByValue.ssa_block_6
 .Lasm_PutByValue.ssa_block_40:
-    movsxd rdi, edi
+    movsxd rdi, r8d
 .Lasm_PutByValue.ssa_block_42:
     lea rax, [rsi + rax * 2]
     movabs rcx, 4398046511103
@@ -5472,16 +5475,16 @@ asm_handler_PutByValue:
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
 .Lasm_PutByValue.ssa_block_31:
-    cmp r8, 32762
+    cmp rdi, 32762
     je .Lasm_PutByValue.ssa_block_44
-    cmp r8, 32761
+    cmp rdi, 32761
     je .Lasm_PutByValue.ssa_block_44
-    and r8w, 32760
-    cmp r8w, 32760
+    and di, 32760
+    cmp di, 32760
     jne .Lasm_PutByValue.ssa_block_45
     jmp .Lasm_PutByValue.ssa_block_6
 .Lasm_PutByValue.ssa_block_44:
-    movsxd rdi, edi
+    movsxd rdi, r8d
 .Lasm_PutByValue.ssa_block_46:
     lea rax, [rsi + rax * 4]
     movabs rcx, 4398046511103
@@ -5575,7 +5578,7 @@ asm_handler_GetById:
     jz .Lasm_GetById.ssa_block_1
     and rdx, -4
     test rdx, rdx
-    jz .Lasm_GetById.assert_predicate_failure_333
+    jz .Lasm_GetById.assert_predicate_failure_332
     cmp QWORD PTR [rdx + 24], rax
     jne .Lasm_GetById.ssa_block_15
     mov ecx, DWORD PTR [rdx]
@@ -5794,7 +5797,7 @@ asm_handler_GetByValue:
     jae .Lasm_GetByValue.ssa_block_1
     mov rcx, QWORD PTR [rsi + 32]
     test rcx, rcx
-    jz .Lasm_GetByValue.assert_predicate_failure_74
+    jz .Lasm_GetByValue.assert_predicate_failure_75
     mov edx, DWORD PTR [rcx - 8]
     cmp rax, rdx
     jae .Lasm_GetByValue.ssa_block_1
@@ -6023,7 +6026,7 @@ asm_handler_GetByValue:
     mov r11, rax
     shr r11, 48
     cmp r11w, 65530
-    jne .Lasm_GetByValue.assert_predicate_failure_298
+    jne .Lasm_GetByValue.assert_predicate_failure_299
     movzx r11d, BYTE PTR [r14 + r13 + 3]
     mov QWORD PTR [rbx + r11 * 8], rax
     add r13d, 8
@@ -6048,7 +6051,7 @@ asm_handler_GetByValue:
     cmp rcx, 3
     je .Lasm_GetByValue.ssa_block_6
     test rax, rax
-    jz .Lasm_GetByValue.assert_predicate_failure_232
+    jz .Lasm_GetByValue.assert_predicate_failure_233
     mov rax, QWORD PTR [rax + 152]
     test rax, rax
     jz .Lasm_GetByValue.assert_failure_3
@@ -6411,47 +6414,47 @@ asm_handler_Call:
     test rax, rax
     jz .Lasm_Call.assert_failure_0
     lea rax, [r15 + rax * 8]
-    mov esi, DWORD PTR [rax + 12]
-    lea r11, [r15 + rsi * 8]
-    test esi, esi
-    cmovnz rsi, r11
+    mov edx, DWORD PTR [rax + 12]
+    lea r11, [r15 + rdx * 8]
+    test edx, edx
+    cmovnz rdx, r11
     mov rax, QWORD PTR [rax + 16]
     bt rax, 32
     jnc .Lasm_Call.ssa_block_1
     bt rax, 33
     jc .Lasm_Call.ssa_block_2
-    mov edx, DWORD PTR [rcx + 20]
-    test rdx, rdx
+    mov esi, DWORD PTR [rcx + 20]
+    test rsi, rsi
     jz .Lasm_Call.assert_failure_1
-    lea rdx, [r15 + rdx * 8]
-    mov edx, DWORD PTR [rdx + 12]
-    test rdx, rdx
+    lea rsi, [r15 + rsi * 8]
+    mov esi, DWORD PTR [rsi + 12]
+    test rsi, rsi
     jz .Lasm_Call.assert_failure_2
-    lea rdx, [r15 + rdx * 8]
+    lea rsi, [r15 + rsi * 8]
     mov rdi, QWORD PTR [rbp - 48]
-    cmp QWORD PTR [rdi + 208], rdx
+    cmp QWORD PTR [rdi + 208], rsi
     jne .Lasm_Call.ssa_block_1
     movabs r9, 9221964661971222528
     bt rax, 34
     jnc .Lasm_Call.ssa_block_15
-    movzx edx, BYTE PTR [r14 + r13 + 5]
-    mov r9, QWORD PTR [rbx + rdx * 8]
+    movzx esi, BYTE PTR [r14 + r13 + 5]
+    mov r9, QWORD PTR [rbx + rsi * 8]
 .Lasm_Call.ssa_block_15:
     movzx edi, BYTE PTR [r14 + r13 + 6]
-    mov edx, eax
-    cmp rdi, rdx
+    mov esi, eax
+    cmp rdi, rsi
     jbe .Lasm_Call.ssa_block_17
-    mov rdx, rdi
+    mov rsi, rdi
 .Lasm_Call.ssa_block_17:
-    test rsi, rsi
-    jz .Lasm_Call.assert_predicate_failure_235
-    mov eax, DWORD PTR [rsi + 12]
-    mov edi, DWORD PTR [rsi + 16]
+    test rdx, rdx
+    jz .Lasm_Call.assert_predicate_failure_233
+    mov eax, DWORD PTR [rdx + 12]
+    mov edi, DWORD PTR [rdx + 16]
     cmp rdi, rax
-    jb .Lasm_Call.assert_predicate_failure_241
+    jb .Lasm_Call.assert_predicate_failure_239
     mov eax, 4294967295
     sub rax, rdi
-    cmp rax, rdx
+    cmp rax, rsi
     jb .Lasm_Call.ssa_block_1
     mov rax, QWORD PTR [rbp - 48]
     mov r11, QWORD PTR [rax + 24]
@@ -6461,19 +6464,19 @@ asm_handler_Call:
     test r11, r11
     jz .Lasm_Call.assert_failure_4
     mov r10, rdi
-    add r10, rdx
+    add r10, rsi
     mov r8, r10
     shl r8, 3
     lea r8, [r8 + 136]
     add r8, rax
     cmp r8, rax
-    jb .Lasm_Call.assert_predicate_failure_255
+    jb .Lasm_Call.assert_predicate_failure_253
     cmp r8, r11
     ja .Lasm_Call.ssa_block_1
     mov r11, QWORD PTR [rbp - 48]
     mov QWORD PTR [r11 + 16], r8
     mov DWORD PTR [rax + 116], r10d
-    mov DWORD PTR [rax + 120], edx
+    mov DWORD PTR [rax + 120], esi
     movzx r8d, BYTE PTR [r14 + r13 + 6]
     mov DWORD PTR [rax + 104], r8d
     mov QWORD PTR [rax], rcx
@@ -6482,10 +6485,10 @@ asm_handler_Call:
     test ecx, ecx
     cmovnz rcx, r11
     test rcx, rcx
-    jz .Lasm_Call.assert_predicate_failure_276
+    jz .Lasm_Call.assert_predicate_failure_274
     mov QWORD PTR [rax + 32], rcx
     mov QWORD PTR [rax + 80], r9
-    mov QWORD PTR [rax + 88], rsi
+    mov QWORD PTR [rax + 88], rdx
     movabs rcx, 9221964661971222528
     mov QWORD PTR [rax + 136], rcx
     mov QWORD PTR [rax + 144], rcx
@@ -6503,46 +6506,42 @@ asm_handler_Call:
     mov QWORD PTR [rax + 128], rcx
     lea r11, [rbx - 136]
     mov QWORD PTR [rax + 96], r11
-    movzx esi, BYTE PTR [r14 + r13 + 6]
+    movzx r8d, BYTE PTR [r14 + r13 + 6]
     mov rcx, 7
-    add rcx, rsi
-    movzx r8d, BYTE PTR [r14 + r13 + 3]
-    mov esi, r13d
-    add rcx, rsi
-    mov DWORD PTR [rbx - 72], esi
+    add rcx, r8
+    movzx r9d, BYTE PTR [r14 + r13 + 3]
+    mov r8d, r13d
+    add rcx, r8
+    mov DWORD PTR [rbx - 72], r8d
     mov DWORD PTR [rax + 108], ecx
-    mov DWORD PTR [rax + 112], r8d
-    movzx esi, BYTE PTR [r14 + r13 + 6]
-    cmp rdx, rsi
-    jb .Lasm_Call.assert_predicate_failure_332
-    lea r9, [r14 + r13 + 7]
-    lea r8, [rax + 136]
-    lea r10, [rbx]
+    mov DWORD PTR [rax + 112], r9d
+    movzx r8d, BYTE PTR [r14 + r13 + 6]
+    cmp rsi, r8
+    jb .Lasm_Call.assert_predicate_failure_330
+    lea r10, [r14 + r13 + 7]
+    lea r9, [rax + 136]
     xor rcx, rcx
 .Lasm_Call.ssa_block_22:
-    cmp rcx, rsi
+    cmp rcx, r8
     jae .Lasm_Call.ssa_block_21
-    movzx r11d, BYTE PTR [r9 + rcx]
-    mov r11, QWORD PTR [r10 + r11 * 8]
-    mov QWORD PTR [r8 + rdi * 8], r11
+    movzx r11d, BYTE PTR [r10 + rcx]
+    mov r11, QWORD PTR [rbx + r11 * 8]
+    mov QWORD PTR [r9 + rdi * 8], r11
     lea rcx, [rcx + 1]
     lea rdi, [rdi + 1]
     jmp .Lasm_Call.ssa_block_22
 .Lasm_Call.ssa_block_21:
+    add rsi, rdi
+    sub rsi, r8
     movabs rcx, 9222809086901354496
-    add rdx, rdi
-    sub rdx, rsi
 .Lasm_Call.ssa_block_25:
-    cmp rdi, rdx
+    cmp rdi, rsi
     jae .Lasm_Call.ssa_block_24
-    mov QWORD PTR [r8 + rdi * 8], rcx
+    mov QWORD PTR [r9 + rdi * 8], rcx
     lea rdi, [rdi + 1]
     jmp .Lasm_Call.ssa_block_25
 .Lasm_Call.ssa_block_24:
-    mov rcx, QWORD PTR [rax + 88]
-    test rcx, rcx
-    jz .Lasm_Call.assert_predicate_failure_354
-    mov r14, QWORD PTR [rcx + 40]
+    mov r14, QWORD PTR [rdx + 40]
     test r14, r14
     jz .Lasm_Call.assert_failure_5
     mov rcx, QWORD PTR [rbp - 48]
@@ -6576,7 +6575,7 @@ asm_handler_Call:
     mov r8, r9
     add r8, 32768
     cmp r8, r9
-    jb .Lasm_Call.assert_predicate_failure_100
+    jb .Lasm_Call.assert_predicate_failure_99
     cmp r8, rbp
     ja .Lasm_Call.ssa_block_1
     mov r8, QWORD PTR [rbp - 48]
@@ -6587,7 +6586,7 @@ asm_handler_Call:
     mov QWORD PTR [rax], rcx
     mov rdx, QWORD PTR [rbx - 104]
     test rdx, rdx
-    jz .Lasm_Call.assert_predicate_failure_116
+    jz .Lasm_Call.assert_predicate_failure_115
     mov QWORD PTR [rax + 32], rdx
     movzx edx, BYTE PTR [r14 + r13 + 5]
     mov rdx, QWORD PTR [rbx + rdx * 8]
@@ -6649,7 +6648,7 @@ asm_handler_Call:
     add rdi, rax
     mov eax, DWORD PTR [rdi + 8]
     cmp rax, 1
-    jae .Lasm_Call.assert_predicate_failure_195
+    jae .Lasm_Call.assert_predicate_failure_194
     mov rdx, QWORD PTR [rdi]
     test rdx, rdx
     jz .Lasm_Call.assert_failure_11
@@ -6659,12 +6658,12 @@ asm_handler_Call:
     mov rcx, rdx
     and rcx, 255
     cmp rcx, 2
-    jae .Lasm_Call.assert_predicate_failure_202
+    jae .Lasm_Call.assert_predicate_failure_200
     test rcx, rcx
     jnz .Lasm_Call.ssa_block_6
     mov rcx, QWORD PTR [rbx - 40]
     test rcx, rcx
-    jz .Lasm_Call.assert_predicate_failure_208
+    jz .Lasm_Call.assert_predicate_failure_206
     mov rdx, QWORD PTR [rbp - 48]
     mov QWORD PTR [rdx], rcx
     mov rsi, QWORD PTR [rbx - 128]
@@ -7046,19 +7045,19 @@ asm_handler_MovSrcUndefined_hot_end:
 
 .p2align 6
 asm_handler_AddLhsInt32:
-    mov edx, DWORD PTR [r14 + r13 + 4]
-    movzx eax, BYTE PTR [r14 + r13 + 8]
-    mov rcx, QWORD PTR [rbx + rax * 8]
-    mov rax, rcx
-    shr rax, 48
-    cmp ax, 32762
+    mov eax, DWORD PTR [r14 + r13 + 4]
+    movzx ecx, BYTE PTR [r14 + r13 + 8]
+    mov rcx, QWORD PTR [rbx + rcx * 8]
+    mov rdx, rcx
+    shr rdx, 48
+    cmp dx, 32762
     jne .Lasm_AddLhsInt32.ssa_block_6
-    add edx, ecx
+    add eax, ecx
     jo .Lasm_AddLhsInt32.ssa_block_8
     movabs r11, 9221683186994511872
-    or rdx, r11
+    or rax, r11
     movzx r11d, BYTE PTR [r14 + r13 + 3]
-    mov QWORD PTR [rbx + r11 * 8], rdx
+    mov QWORD PTR [rbx + r11 * 8], rax
     add r13d, 9
     movzx eax, BYTE PTR [r14 + r13]
     jmp [r12 + rax * 8]
@@ -7587,18 +7586,18 @@ asm_handler_StrictlyEqualsRhsInt32:
     je .Lasm_StrictlyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_StrictlyEqualsRhsInt32.ssa_block_3
 .Lasm_StrictlyEqualsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_StrictlyEqualsRhsInt32.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_StrictlyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_StrictlyEqualsRhsInt32.ssa_block_3
 .Lasm_StrictlyEqualsRhsInt32.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_StrictlyEqualsRhsInt32.ssa_block_20
 .Lasm_StrictlyEqualsRhsInt32.ssa_block_3:
     movabs r11, 9221401712017801216
@@ -7683,18 +7682,18 @@ asm_handler_StrictlyInequalsRhsInt32:
     je .Lasm_StrictlyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_StrictlyInequalsRhsInt32.ssa_block_2
 .Lasm_StrictlyInequalsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_StrictlyInequalsRhsInt32.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_StrictlyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_StrictlyInequalsRhsInt32.ssa_block_2
 .Lasm_StrictlyInequalsRhsInt32.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_StrictlyInequalsRhsInt32.ssa_block_20
 .Lasm_StrictlyInequalsRhsInt32.ssa_block_2:
     movabs r11, 9221401712017801217
@@ -7773,18 +7772,18 @@ asm_handler_LooselyEqualsRhsInt32:
     je .Lasm_LooselyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_LooselyEqualsRhsInt32.ssa_block_3
 .Lasm_LooselyEqualsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_LooselyEqualsRhsInt32.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_LooselyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_LooselyEqualsRhsInt32.ssa_block_3
 .Lasm_LooselyEqualsRhsInt32.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_LooselyEqualsRhsInt32.ssa_block_22
     jmp .Lasm_LooselyEqualsRhsInt32.ssa_block_1
 .Lasm_LooselyEqualsRhsInt32.ssa_block_3:
@@ -7864,18 +7863,18 @@ asm_handler_LooselyInequalsRhsInt32:
     je .Lasm_LooselyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_LooselyInequalsRhsInt32.ssa_block_2
 .Lasm_LooselyInequalsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_LooselyInequalsRhsInt32.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_LooselyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_LooselyInequalsRhsInt32.ssa_block_2
 .Lasm_LooselyInequalsRhsInt32.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_LooselyInequalsRhsInt32.ssa_block_22
     jmp .Lasm_LooselyInequalsRhsInt32.ssa_block_1
 .Lasm_LooselyInequalsRhsInt32.ssa_block_2:
@@ -7958,18 +7957,18 @@ asm_handler_JumpStrictlyEqualsRhsInt32:
     je .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_3
 .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_3
 .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_20
 .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_3:
     mov r13d, DWORD PTR [r14 + r13 + 12]
@@ -8048,18 +8047,18 @@ asm_handler_JumpStrictlyInequalsRhsInt32:
     je .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_2
 .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_2
 .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_20
 .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_2:
     mov r13d, DWORD PTR [r14 + r13 + 8]
@@ -8132,18 +8131,18 @@ asm_handler_JumpLooselyEqualsRhsInt32:
     je .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_3
 .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_2
     jmp .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_3
 .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_22
     jmp .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_1
 .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_3:
@@ -8217,18 +8216,18 @@ asm_handler_JumpLooselyInequalsRhsInt32:
     je .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_2
 .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_3
     jmp .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_2
 .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_22
     jmp .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_1
 .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_2:
@@ -8392,18 +8391,18 @@ asm_handler_JumpStrictlyEqualsLoopRhsInt32:
     je .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_2
     jmp .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_3
 .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_2
     jmp .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_3
 .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_20
 .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_3:
     mov r13d, DWORD PTR [r14 + r13 + 12]
@@ -8482,18 +8481,18 @@ asm_handler_JumpStrictlyInequalsLoopRhsInt32:
     je .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_3
     jmp .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_2
 .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rdx, edx
+    cmp ax, 32762
     jne .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_21
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rdx
     je .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_3
     jmp .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_2
 .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_21:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_20
 .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_2:
     mov r13d, DWORD PTR [r14 + r13 + 8]
@@ -8566,18 +8565,18 @@ asm_handler_JumpLooselyEqualsLoopRhsInt32:
     je .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_2
     jmp .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_3
 .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_2
     jmp .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_3
 .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_22
     jmp .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_1
 .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_3:
@@ -8651,18 +8650,18 @@ asm_handler_JumpLooselyInequalsLoopRhsInt32:
     je .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_3
     jmp .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_2
 .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_9:
-    mov rsi, rcx
-    shr rsi, 48
-    movsxd rax, edx
-    cmp si, 32762
+    mov rax, rcx
+    shr rax, 48
+    movsxd rsi, edx
+    cmp ax, 32762
     jne .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_23
-    movsxd rcx, ecx
-    cmp rcx, rax
+    movsxd rax, ecx
+    cmp rax, rsi
     je .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_3
     jmp .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_2
 .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_23:
-    and si, 32760
-    cmp si, 32760
+    and ax, 32760
+    cmp ax, 32760
     jne .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_22
     jmp .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_1
 .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_2:
@@ -8688,9 +8687,9 @@ asm_handler_WideNameIndices_cold_end:
 asm_handler_Add_cold:
 # Cold paths for Add
 .Lasm_Add.ssa_checked_6_failure:
-    sub edx, ecx
-    movsxd rax, ecx
-    movsxd rcx, edx
+    sub ecx, edx
+    movsxd rax, edx
+    movsxd rcx, ecx
     cvtsi2sd xmm0, ecx
     cvtsi2sd xmm1, eax
     addsd xmm0, xmm1
@@ -8704,27 +8703,27 @@ asm_handler_Add_cold:
     and ax, 32760
     cmp ax, 32760
     je .Lasm_Add.ssa_block_1
-    movsxd rax, edx
-    movq xmm1, rcx
+    movsxd rax, ecx
+    movq xmm1, rdx
     cvtsi2sd xmm0, eax
     jmp .Lasm_Add.ssa_block_2
 .Lasm_Add.ssa_block_5:
     and ax, 32760
     cmp ax, 32760
     je .Lasm_Add.ssa_block_1
-    mov rax, rcx
+    mov rax, rdx
     shr rax, 48
-    movq xmm0, rdx
+    movq xmm0, rcx
     cmp ax, 32762
     jne .Lasm_Add.ssa_block_13
-    movsxd rax, ecx
+    movsxd rax, edx
     cvtsi2sd xmm1, eax
     jmp .Lasm_Add.ssa_block_2
 .Lasm_Add.ssa_block_13:
     and ax, 32760
     cmp ax, 32760
     je .Lasm_Add.ssa_block_1
-    movq xmm1, rcx
+    movq xmm1, rdx
 .Lasm_Add.ssa_block_2:
     addsd xmm0, xmm1
     cvttsd2si edx, xmm0
@@ -8763,8 +8762,7 @@ asm_handler_Add_cold:
     mov DWORD PTR [rbx + -72], r13d
     sub rsp, 16
     mov DWORD PTR [rsp + 8], esi
-    mov r8, rcx
-    mov rcx, rdx
+    mov r8, rdx
     mov r9d, 6
     lea rdx, [rsp]
     mov rdi, QWORD PTR [rbp - 48]
@@ -8806,9 +8804,9 @@ asm_handler_Add_cold_end:
 asm_handler_Sub_cold:
 # Cold paths for Sub
 .Lasm_Sub.ssa_checked_6_failure:
-    add edx, ecx
-    movsxd rax, ecx
-    movsxd rcx, edx
+    add ecx, edx
+    movsxd rax, edx
+    movsxd rcx, ecx
     cvtsi2sd xmm0, ecx
     cvtsi2sd xmm1, eax
     subsd xmm0, xmm1
@@ -8822,27 +8820,27 @@ asm_handler_Sub_cold:
     and ax, 32760
     cmp ax, 32760
     je .Lasm_Sub.ssa_block_1
-    movsxd rax, edx
-    movq xmm1, rcx
+    movsxd rax, ecx
+    movq xmm1, rdx
     cvtsi2sd xmm0, eax
     jmp .Lasm_Sub.ssa_block_2
 .Lasm_Sub.ssa_block_5:
     and ax, 32760
     cmp ax, 32760
     je .Lasm_Sub.ssa_block_1
-    mov rax, rcx
+    mov rax, rdx
     shr rax, 48
-    movq xmm0, rdx
+    movq xmm0, rcx
     cmp ax, 32762
     jne .Lasm_Sub.ssa_block_13
-    movsxd rax, ecx
+    movsxd rax, edx
     cvtsi2sd xmm1, eax
     jmp .Lasm_Sub.ssa_block_2
 .Lasm_Sub.ssa_block_13:
     and ax, 32760
     cmp ax, 32760
     je .Lasm_Sub.ssa_block_1
-    movq xmm1, rcx
+    movq xmm1, rdx
 .Lasm_Sub.ssa_block_2:
     subsd xmm0, xmm1
     cvttsd2si edx, xmm0
@@ -8881,8 +8879,7 @@ asm_handler_Sub_cold:
     mov DWORD PTR [rbx + -72], r13d
     sub rsp, 16
     mov DWORD PTR [rsp + 8], esi
-    mov r8, rcx
-    mov rcx, rdx
+    mov r8, rdx
     mov r9d, 6
     lea rdx, [rsp]
     mov rdi, QWORD PTR [rbp - 48]
@@ -9783,7 +9780,7 @@ asm_handler_JumpLooselyEquals_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyEquals.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyEquals.ssa_block_3
     je .Lasm_JumpLooselyEquals.ssa_block_2
@@ -9840,7 +9837,7 @@ asm_handler_JumpLooselyInequals_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyInequals.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyInequals.ssa_block_2
     je .Lasm_JumpLooselyInequals.ssa_block_3
@@ -9897,7 +9894,7 @@ asm_handler_JumpStrictlyEquals_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyEquals.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyEquals.ssa_block_3
     je .Lasm_JumpStrictlyEquals.ssa_block_2
@@ -9954,7 +9951,7 @@ asm_handler_JumpStrictlyInequals_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyInequals.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyInequals.ssa_block_2
     je .Lasm_JumpStrictlyInequals.ssa_block_3
@@ -10247,7 +10244,7 @@ asm_handler_JumpLooselyEqualsLoop_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyEqualsLoop.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyEqualsLoop.ssa_block_3
     je .Lasm_JumpLooselyEqualsLoop.ssa_block_2
@@ -10304,7 +10301,7 @@ asm_handler_JumpLooselyInequalsLoop_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyInequalsLoop.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyInequalsLoop.ssa_block_2
     je .Lasm_JumpLooselyInequalsLoop.ssa_block_3
@@ -10361,7 +10358,7 @@ asm_handler_JumpStrictlyEqualsLoop_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyEqualsLoop.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyEqualsLoop.ssa_block_3
     je .Lasm_JumpStrictlyEqualsLoop.ssa_block_2
@@ -10418,7 +10415,7 @@ asm_handler_JumpStrictlyInequalsLoop_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyInequalsLoop.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyInequalsLoop.ssa_block_2
     je .Lasm_JumpStrictlyInequalsLoop.ssa_block_3
@@ -11697,7 +11694,7 @@ asm_handler_EnterObjectEnvironment_cold_end:
 asm_handler_PostfixIncrement_cold:
 # Cold paths for PostfixIncrement
 .Lasm_PostfixIncrement.ssa_block_1:
-    mov rax, QWORD PTR [rbx + rax * 8]
+    mov rax, QWORD PTR [rbx + rcx * 8]
     movsxd rax, eax
     cvtsi2sd xmm0, eax
     movabs rax, 4607182418800017408
@@ -13399,7 +13396,7 @@ asm_handler_StrictlyEquals_cold:
     jmp [r12 + rax * 8]
 .Lasm_StrictlyEquals.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_StrictlyEquals.ssa_block_3
     je .Lasm_StrictlyEquals.ssa_block_2
@@ -13468,7 +13465,7 @@ asm_handler_StrictlyInequals_cold:
     jmp [r12 + rax * 8]
 .Lasm_StrictlyInequals.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_StrictlyInequals.ssa_block_2
     je .Lasm_StrictlyInequals.ssa_block_3
@@ -13635,7 +13632,7 @@ asm_handler_LooselyEquals_cold:
     jmp [r12 + rax * 8]
 .Lasm_LooselyEquals.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_LooselyEquals.ssa_block_3
     je .Lasm_LooselyEquals.ssa_block_2
@@ -13704,7 +13701,7 @@ asm_handler_LooselyInequals_cold:
     jmp [r12 + rax * 8]
 .Lasm_LooselyInequals.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_LooselyInequals.ssa_block_2
     je .Lasm_LooselyInequals.ssa_block_3
@@ -13781,7 +13778,7 @@ asm_handler_UnaryMinus_cold_end:
 asm_handler_PostfixDecrement_cold:
 # Cold paths for PostfixDecrement
 .Lasm_PostfixDecrement.ssa_block_1:
-    mov rax, QWORD PTR [rbx + rax * 8]
+    mov rax, QWORD PTR [rbx + rcx * 8]
     movsxd rax, eax
     cvtsi2sd xmm0, eax
     movabs rax, 4607182418800017408
@@ -13927,7 +13924,7 @@ asm_handler_ToInt32_cold_end:
 asm_handler_PutByValue_cold:
 # Cold paths for PutByValue
 .Lasm_PutByValue.ssa_block_37:
-    movq xmm0, rdi
+    movq xmm0, r8
     cvttsd2si rdi, xmm0
     mov rcx, 0x8000000000000000
     cmp rdi, rcx
@@ -13935,7 +13932,7 @@ asm_handler_PutByValue_cold:
     mov edi, edi
     jmp .Lasm_PutByValue.ssa_block_38
 .Lasm_PutByValue.ssa_block_41:
-    movq xmm0, rdi
+    movq xmm0, r8
     cvttsd2si rdi, xmm0
     mov rcx, 0x8000000000000000
     cmp rdi, rcx
@@ -13943,7 +13940,7 @@ asm_handler_PutByValue_cold:
     mov edi, edi
     jmp .Lasm_PutByValue.ssa_block_42
 .Lasm_PutByValue.ssa_block_45:
-    movq xmm0, rdi
+    movq xmm0, r8
     cvttsd2si rdi, xmm0
     mov rcx, 0x8000000000000000
     cmp rdi, rcx
@@ -14267,12 +14264,12 @@ asm_handler_GetById_cold:
     mov rcx, rdx
     and rcx, 255
     cmp rcx, 2
-    jae .Lasm_GetById.assert_predicate_failure_259
+    jae .Lasm_GetById.assert_predicate_failure_258
     test rcx, rcx
     jnz .Lasm_GetById.ssa_block_6
     mov rcx, QWORD PTR [rbx - 40]
     test rcx, rcx
-    jz .Lasm_GetById.assert_predicate_failure_268
+    jz .Lasm_GetById.assert_predicate_failure_267
     mov rdx, QWORD PTR [rbp - 48]
     mov QWORD PTR [rdx], rcx
     mov rsi, QWORD PTR [rbx - 128]
@@ -14703,15 +14700,15 @@ asm_handler_GetByValue_cold:
     test rax, rax
     jz .Lasm_GetByValue.assert_failure_6
     lea rax, [r15 + rax * 8]
-    mov rcx, rax
-    xor rcx, rsi
-    mov edi, ecx
-    imul rdi, rdi, -1640531527
-    shr edi, 21
     mov rcx, QWORD PTR [rbp - 48]
     mov rcx, QWORD PTR [rcx + 136]
     test rcx, rcx
     jz .Lasm_GetByValue.assert_failure_7
+    mov rdi, rax
+    xor rdi, rsi
+    mov edi, edi
+    imul rdi, rdi, -1640531527
+    shr edi, 21
     shl rdi, 6
     add rcx, rdi
     cmp QWORD PTR [rcx + 48], rsi
@@ -15421,8 +15418,8 @@ asm_handler_SetGlobal_cold_end:
 asm_handler_Call_cold:
 # Cold paths for Call
 .Lasm_Call.ssa_block_6:
-    mov rdx, rax
     mov rcx, QWORD PTR [rbp - 48]
+    mov rdx, rax
     mov rdi, rcx
     mov rsi, rdx
     call CSYM(asm_helper_handle_raw_native_exception)
@@ -15432,10 +15429,10 @@ asm_handler_Call_cold:
     mov rbx, QWORD PTR [rax]
     add rbx, 136
     test rbx, rbx
-    jz .Lasm_Call.assert_predicate_failure_82
+    jz .Lasm_Call.assert_predicate_failure_81
     mov rax, QWORD PTR [rbx - 48]
     test rax, rax
-    jz .Lasm_Call.assert_predicate_failure_88
+    jz .Lasm_Call.assert_predicate_failure_87
     mov r14, QWORD PTR [rax + 40]
     test r14, r14
     jz .Lasm_Call.assert_failure_25
@@ -18321,8 +18318,8 @@ asm_handler_MovSrcUndefined_cold_end:
 asm_handler_AddLhsInt32_cold:
 # Cold paths for AddLhsInt32
 .Lasm_AddLhsInt32.ssa_block_6:
-    and ax, 32760
-    cmp ax, 32760
+    and dx, 32760
+    cmp dx, 32760
     jne .Lasm_AddLhsInt32.ssa_block_5
     mov edx, DWORD PTR [r14 + r13 + 4]
     movabs r11, 9221683186994511872
@@ -19846,7 +19843,7 @@ asm_handler_StrictlyEqualsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_StrictlyEqualsRhsInt32.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_StrictlyEqualsRhsInt32.ssa_block_3
     je .Lasm_StrictlyEqualsRhsInt32.ssa_block_2
@@ -19919,7 +19916,7 @@ asm_handler_StrictlyInequalsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_StrictlyInequalsRhsInt32.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_StrictlyInequalsRhsInt32.ssa_block_2
     je .Lasm_StrictlyInequalsRhsInt32.ssa_block_3
@@ -19992,7 +19989,7 @@ asm_handler_LooselyEqualsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_LooselyEqualsRhsInt32.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_LooselyEqualsRhsInt32.ssa_block_3
     je .Lasm_LooselyEqualsRhsInt32.ssa_block_2
@@ -20065,7 +20062,7 @@ asm_handler_LooselyInequalsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_LooselyInequalsRhsInt32.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_LooselyInequalsRhsInt32.ssa_block_2
     je .Lasm_LooselyInequalsRhsInt32.ssa_block_3
@@ -20126,7 +20123,7 @@ asm_handler_JumpStrictlyEqualsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_3
     je .Lasm_JumpStrictlyEqualsRhsInt32.ssa_block_2
@@ -20187,7 +20184,7 @@ asm_handler_JumpStrictlyInequalsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_2
     je .Lasm_JumpStrictlyInequalsRhsInt32.ssa_block_3
@@ -20248,7 +20245,7 @@ asm_handler_JumpLooselyEqualsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_3
     je .Lasm_JumpLooselyEqualsRhsInt32.ssa_block_2
@@ -20309,7 +20306,7 @@ asm_handler_JumpLooselyInequalsRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_2
     je .Lasm_JumpLooselyInequalsRhsInt32.ssa_block_3
@@ -20550,7 +20547,7 @@ asm_handler_JumpStrictlyEqualsLoopRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_3
     je .Lasm_JumpStrictlyEqualsLoopRhsInt32.ssa_block_2
@@ -20611,7 +20608,7 @@ asm_handler_JumpStrictlyInequalsLoopRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_20:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, edx
     ucomisd xmm0, xmm1
     jp .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_2
     je .Lasm_JumpStrictlyInequalsLoopRhsInt32.ssa_block_3
@@ -20672,7 +20669,7 @@ asm_handler_JumpLooselyEqualsLoopRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_3
     je .Lasm_JumpLooselyEqualsLoopRhsInt32.ssa_block_2
@@ -20733,7 +20730,7 @@ asm_handler_JumpLooselyInequalsLoopRhsInt32_cold:
     jmp [r12 + rax * 8]
 .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_22:
     movq xmm0, rcx
-    cvtsi2sd xmm1, eax
+    cvtsi2sd xmm1, esi
     ucomisd xmm0, xmm1
     jp .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_2
     je .Lasm_JumpLooselyInequalsLoopRhsInt32.ssa_block_3
@@ -20749,7 +20746,7 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_EnterCoercingThis.assert_predicate_failure_9:
     ud2
-.Lasm_EnterCoercingThis.assert_predicate_failure_54:
+.Lasm_EnterCoercingThis.assert_predicate_failure_53:
     ud2
 .Lasm_EnterWithOwnEnvironments.assert_failure_0:
     ud2
@@ -20909,7 +20906,7 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_DynamicGetCalleeAndThisFromEnvironment.assert_failure_0:
     ud2
-.Lasm_PutByValue.assert_predicate_failure_70:
+.Lasm_PutByValue.assert_predicate_failure_71:
     ud2
 .Lasm_PutByValue.assert_failure_0:
     ud2
@@ -20927,7 +20924,7 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_GetById.assert_failure_1:
     ud2
-.Lasm_GetById.assert_predicate_failure_333:
+.Lasm_GetById.assert_predicate_failure_332:
     ud2
 .Lasm_GetById.assert_failure_2:
     ud2
@@ -20955,9 +20952,9 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_GetById.assert_failure_10:
     ud2
-.Lasm_GetById.assert_predicate_failure_259:
+.Lasm_GetById.assert_predicate_failure_258:
     ud2
-.Lasm_GetById.assert_predicate_failure_268:
+.Lasm_GetById.assert_predicate_failure_267:
     ud2
 .Lasm_GetById.assert_predicate_failure_26:
     ud2
@@ -20993,15 +20990,15 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_PutById.assert_failure_2:
     ud2
-.Lasm_GetByValue.assert_predicate_failure_74:
+.Lasm_GetByValue.assert_predicate_failure_75:
     ud2
 .Lasm_GetByValue.assert_failure_0:
     ud2
-.Lasm_GetByValue.assert_predicate_failure_298:
+.Lasm_GetByValue.assert_predicate_failure_299:
     ud2
 .Lasm_GetByValue.assert_failure_2:
     ud2
-.Lasm_GetByValue.assert_predicate_failure_232:
+.Lasm_GetByValue.assert_predicate_failure_233:
     ud2
 .Lasm_GetByValue.assert_failure_3:
     ud2
@@ -21069,21 +21066,19 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_Call.assert_failure_2:
     ud2
-.Lasm_Call.assert_predicate_failure_235:
+.Lasm_Call.assert_predicate_failure_233:
     ud2
-.Lasm_Call.assert_predicate_failure_241:
+.Lasm_Call.assert_predicate_failure_239:
     ud2
 .Lasm_Call.assert_failure_3:
     ud2
 .Lasm_Call.assert_failure_4:
     ud2
-.Lasm_Call.assert_predicate_failure_255:
+.Lasm_Call.assert_predicate_failure_253:
     ud2
-.Lasm_Call.assert_predicate_failure_276:
+.Lasm_Call.assert_predicate_failure_274:
     ud2
-.Lasm_Call.assert_predicate_failure_332:
-    ud2
-.Lasm_Call.assert_predicate_failure_354:
+.Lasm_Call.assert_predicate_failure_330:
     ud2
 .Lasm_Call.assert_failure_5:
     ud2
@@ -21093,9 +21088,9 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_Call.assert_predicate_failure_41:
     ud2
-.Lasm_Call.assert_predicate_failure_100:
+.Lasm_Call.assert_predicate_failure_99:
     ud2
-.Lasm_Call.assert_predicate_failure_116:
+.Lasm_Call.assert_predicate_failure_115:
     ud2
 .Lasm_Call.assert_failure_8:
     ud2
@@ -21103,13 +21098,13 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_Call.assert_failure_10:
     ud2
-.Lasm_Call.assert_predicate_failure_195:
+.Lasm_Call.assert_predicate_failure_194:
     ud2
 .Lasm_Call.assert_failure_11:
     ud2
-.Lasm_Call.assert_predicate_failure_202:
+.Lasm_Call.assert_predicate_failure_200:
     ud2
-.Lasm_Call.assert_predicate_failure_208:
+.Lasm_Call.assert_predicate_failure_206:
     ud2
 .Lasm_Call.assert_predicate_failure_11:
     ud2
@@ -21117,9 +21112,9 @@ asm_assertion_failure_traps:
     ud2
 .Lasm_Call.assert_failure_24:
     ud2
-.Lasm_Call.assert_predicate_failure_82:
+.Lasm_Call.assert_predicate_failure_81:
     ud2
-.Lasm_Call.assert_predicate_failure_88:
+.Lasm_Call.assert_predicate_failure_87:
     ud2
 .Lasm_Call.assert_failure_25:
     ud2

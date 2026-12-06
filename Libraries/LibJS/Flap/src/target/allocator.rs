@@ -254,10 +254,32 @@ pub(crate) fn allocate_handler(
     let successors = instruction_successors(&analyzed);
     let assignments = match allocate(handler, &analyzed, &successors, arch) {
         Ok(assignments) => assignments,
-        Err(error) => match crate::target::spill::SpillArea::of(runtime) {
-            Some(area) => return allocate_with_spills(handler, runtime, area, error),
-            None => return Err(error),
-        },
+        Err(error) => {
+            // Fixed-operand isolation is spill-free: first isolate only conflicting
+            // fixed uses so hot ABI definitions remain pinned in place, then fall back
+            // to isolating all fixed operands if a non-conflicting pin is clobbered.
+            for isolate in [
+                crate::target::spill::isolate_conflicting_fixed_operands as fn(&mut TargetFunction) -> bool,
+                crate::target::spill::isolate_fixed_operands,
+            ] {
+                let mut isolated = handler.clone();
+                if isolate(&mut isolated) {
+                    let isolated_analyzed = isolated
+                        .instructions
+                        .iter()
+                        .filter(|instruction| instruction.opcode.operation() != crate::target::description::Operation::Cold)
+                        .collect::<Vec<_>>();
+                    let isolated_successors = instruction_successors(&isolated_analyzed);
+                    if let Ok(assignments) = allocate(&isolated, &isolated_analyzed, &isolated_successors, arch) {
+                        return finish_allocation(&isolated, &assignments, runtime);
+                    }
+                }
+            }
+            match crate::target::spill::SpillArea::of(runtime) {
+                Some(area) => return allocate_with_spills(handler, runtime, area, error),
+                None => return Err(error),
+            }
+        }
     };
     finish_allocation(handler, &assignments, runtime)
 }
@@ -898,11 +920,33 @@ fn allocate(
 
     // On x86_64 each saved use of a low-cost register saves an encoding
     // byte, so hot virtual registers want to land in cheap registers.
+    // Weight hot-block uses above cold-block uses so cold paths do not
+    // steal cheap encodings or coalescing priority from hot paths.
+    let cold_labels = handler
+        .instructions
+        .iter()
+        .filter_map(|instruction| {
+            (instruction.opcode.operation() == crate::target::description::Operation::Cold)
+                .then(|| instruction.operands.first().and_then(|operand| match operand {
+                    Operand::Label(label) => Some(label.clone()),
+                    _ => None,
+                }))
+                .flatten()
+        })
+        .collect::<crate::hash::HashSet<_>>();
+    let mut in_cold_block = handler.is_cold;
     let mut use_counts = vec![0u32; count];
     for insn in instructions {
+        if insn.opcode.operation() == crate::target::description::Operation::Label
+            && let Some(Operand::Label(label)) = insn.operands.first()
+        {
+            in_cold_block = handler.is_cold || cold_labels.contains(label);
+        }
+        let weight = if in_cold_block { 1 } else { 16 };
         for operand in &insn.operands {
             visit_virtual_registers(operand, &mut |register| {
-                use_counts[names.index(register) as usize] += 1;
+                use_counts[names.index(register) as usize] =
+                    use_counts[names.index(register) as usize].saturating_add(weight);
             });
         }
     }

@@ -32,6 +32,7 @@ pub(crate) fn select_program(
             split_rematerializable_live_ranges_across_calls(&mut handler.instructions);
             materialize_constant_register_inputs(&mut handler.instructions);
             if architecture == Architecture::X86_64 {
+                fold_x86_singleton_equality_branches(&mut handler.instructions, &program.runtime);
                 materialize_wide_immediates(&mut handler.instructions);
             }
             // Splitting and constant materialization create new virtual registers, so interning must follow them.
@@ -129,6 +130,142 @@ fn materialize_constant_register_inputs(instructions: &mut Vec<low_ir::Instructi
         materialized.push(instruction);
     }
     *instructions = materialized;
+}
+
+/// On x86-64, multi-use singleton constants that are only compared for equality can use
+/// direct tag checks (`BranchOperation::Singleton`) and drop their `movabs` materialization,
+/// while AArch64 keeps reusing the single materialized constant register.
+fn fold_x86_singleton_equality_branches(
+    instructions: &mut Vec<low_ir::Instruction>,
+    runtime: &super::ir::RuntimeConstants,
+) {
+    use crate::frontend::layout::KnownLayoutConstant;
+    use crate::hash::HashMap;
+    use crate::intrinsic::BranchOperation;
+
+    let singleton_values = [
+        KnownLayoutConstant::EmptyValue,
+        KnownLayoutConstant::UndefinedValue,
+        KnownLayoutConstant::NullValue,
+    ]
+    .into_iter()
+    .filter_map(|known| runtime.get(known))
+    .collect::<Vec<_>>();
+    if singleton_values.is_empty() {
+        return;
+    }
+
+    let mut def_counts = HashMap::<low_ir::VirtualRegister, usize>::default();
+    let mut singleton_defs = HashMap::<low_ir::VirtualRegister, (usize, i64)>::default();
+    for (index, instruction) in instructions.iter().enumerate() {
+        let access = low_ir::analysis::virtual_register_access(instruction, None);
+        for def in &access.definitions {
+            *def_counts.entry(def.clone()).or_default() += 1;
+        }
+        if instruction.opcode == Operation::Move(IntegerWidth::U64)
+            && let [LowOperand::VirtualRegister(destination), LowOperand::ValueConstant(value)] =
+                instruction.operands.as_slice()
+            && singleton_values.contains(value)
+        {
+            singleton_defs.insert(destination.clone(), (index, *value));
+        }
+    }
+    singleton_defs.retain(|register, _| def_counts.get(register).copied() == Some(1));
+    if singleton_defs.is_empty() {
+        return;
+    }
+
+    let mut branch_only = HashMap::<low_ir::VirtualRegister, bool>::default();
+    for register in singleton_defs.keys() {
+        branch_only.insert(register.clone(), true);
+    }
+
+    for instruction in instructions.iter() {
+        let access = low_ir::analysis::virtual_register_access(instruction, None);
+        let equality_branch = matches!(
+            instruction.opcode,
+            Operation::Branch(BranchOperation::Equality {
+                width: IntegerWidth::U64,
+                ..
+            }) | Operation::AssertBranch(BranchOperation::Equality {
+                width: IntegerWidth::U64,
+                ..
+            })
+        );
+        for read in &access.reads {
+            let Some(eligible) = branch_only.get_mut(read) else {
+                continue;
+            };
+            if !*eligible {
+                continue;
+            }
+            let valid_use = equality_branch
+                && matches!(
+                    instruction.operands.as_slice(),
+                    [LowOperand::VirtualRegister(lhs), LowOperand::VirtualRegister(rhs), LowOperand::Label(_)]
+                        if (lhs == read) ^ (rhs == read)
+                );
+            if !valid_use {
+                *eligible = false;
+            }
+        }
+    }
+
+    let foldable = singleton_defs
+        .into_iter()
+        .filter(|(register, _)| branch_only.get(register).copied().unwrap_or(false))
+        .collect::<HashMap<_, _>>();
+    if foldable.is_empty() {
+        return;
+    }
+
+    let mut removed_defs = crate::hash::HashSet::default();
+    for instruction in instructions.iter_mut() {
+        let (is_assert, condition) = match instruction.opcode {
+            Operation::Branch(BranchOperation::Equality {
+                width: IntegerWidth::U64,
+                condition,
+            }) => (false, condition),
+            Operation::AssertBranch(BranchOperation::Equality {
+                width: IntegerWidth::U64,
+                condition,
+            }) => (true, condition),
+            _ => continue,
+        };
+        let [LowOperand::VirtualRegister(lhs), LowOperand::VirtualRegister(rhs), LowOperand::Label(target)] =
+            instruction.operands.as_slice()
+        else {
+            continue;
+        };
+        let replacement = if let Some(&(def_index, value)) = foldable.get(rhs) {
+            Some((def_index, lhs.clone(), value, target.clone()))
+        } else if let Some(&(def_index, value)) = foldable.get(lhs) {
+            Some((def_index, rhs.clone(), value, target.clone()))
+        } else {
+            None
+        };
+        if let Some((def_index, compared, value, target)) = replacement {
+            removed_defs.insert(def_index);
+            instruction.opcode = if is_assert {
+                Operation::AssertBranch(BranchOperation::Singleton(condition))
+            } else {
+                Operation::Branch(BranchOperation::Singleton(condition))
+            };
+            instruction.operands = vec![
+                LowOperand::VirtualRegister(compared),
+                LowOperand::ValueConstant(value),
+                LowOperand::Label(target),
+            ];
+        }
+    }
+    if !removed_defs.is_empty() {
+        let mut index = 0;
+        instructions.retain(|_| {
+            let keep = !removed_defs.contains(&index);
+            index += 1;
+            keep
+        });
+    }
 }
 
 /// x86-64 compares, combines, and multiplies 64-bit registers only with sign-extended 32-bit immediates, so other
@@ -292,4 +429,75 @@ fn legalize_operand(
 
 fn selection_error(handler: &str, message: impl Into<String>) -> CompileError {
     CompileError::new(CompileStage::Selection, Some(handler), message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::layout::KnownLayoutConstant;
+    use crate::intrinsic::{BranchOperation, EqualityCondition};
+
+    #[test]
+    fn folds_branch_only_multi_use_singletons_on_x86_64_only() {
+        let empty = 0x7ffb_0000_0000_0000_u64 as i64;
+        let runtime = super::super::ir::RuntimeConstants::from_values([(KnownLayoutConstant::EmptyValue, empty)]);
+
+        let make_instructions = || {
+            vec![
+                low_ir::Instruction {
+                    opcode: Operation::Move(IntegerWidth::U64),
+                    operands: vec![
+                        LowOperand::VirtualRegister("empty".into()),
+                        LowOperand::ValueConstant(empty),
+                    ],
+                },
+                low_ir::Instruction {
+                    opcode: Operation::Branch(BranchOperation::Equality {
+                        width: IntegerWidth::U64,
+                        condition: EqualityCondition::Equal,
+                    }),
+                    operands: vec![
+                        LowOperand::VirtualRegister("first".into()),
+                        LowOperand::VirtualRegister("empty".into()),
+                        LowOperand::Label(low_ir::Label::new(".first")),
+                    ],
+                },
+                low_ir::Instruction {
+                    opcode: Operation::Branch(BranchOperation::Equality {
+                        width: IntegerWidth::U64,
+                        condition: EqualityCondition::NotEqual,
+                    }),
+                    operands: vec![
+                        LowOperand::VirtualRegister("second".into()),
+                        LowOperand::VirtualRegister("empty".into()),
+                        LowOperand::Label(low_ir::Label::new(".second")),
+                    ],
+                },
+            ]
+        };
+
+        let mut x86_instructions = make_instructions();
+        fold_x86_singleton_equality_branches(&mut x86_instructions, &runtime);
+        assert_eq!(x86_instructions.len(), 2);
+        assert_eq!(
+            x86_instructions[0].opcode,
+            Operation::Branch(BranchOperation::Singleton(EqualityCondition::Equal))
+        );
+        assert_eq!(
+            x86_instructions[1].opcode,
+            Operation::Branch(BranchOperation::Singleton(EqualityCondition::NotEqual))
+        );
+
+        let mut non_branch_instructions = make_instructions();
+        non_branch_instructions.push(low_ir::Instruction {
+            opcode: Operation::StoreOperand,
+            operands: vec![
+                LowOperand::Immediate(0),
+                LowOperand::VirtualRegister("empty".into()),
+            ],
+        });
+        fold_x86_singleton_equality_branches(&mut non_branch_instructions, &runtime);
+        assert_eq!(non_branch_instructions.len(), 4);
+        assert_eq!(non_branch_instructions[0].opcode, Operation::Move(IntegerWidth::U64));
+    }
 }

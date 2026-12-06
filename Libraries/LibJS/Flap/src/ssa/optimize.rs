@@ -16,11 +16,13 @@ use super::{
     BlockId, BlockLayout, CheckedIntegerOperation, Edge, Effects, Function, Instruction, InstructionId, Intrinsic,
     OperandOperation, Operation, Terminator, ValueDefinition, ValueId, ValueOperation,
 };
-use crate::frontend::layout::{LayoutConstants, LayoutValue};
+use crate::frontend::layout::{LayoutConstantCategory, LayoutConstants, LayoutValue};
 use crate::hash::{HashMap, HashSet};
 #[cfg(test)]
 use crate::identity::ExternalSymbol;
-use crate::intrinsic::{BytecodeOperation, FieldWidth, OperandLoad, OperandStore};
+use crate::intrinsic::{
+    BytecodeOperation, FieldWidth, FloatConversion, FloatingPointOperation, MemoryOperation, OperandLoad, OperandStore,
+};
 use crate::types::Type;
 use crate::{CompileError, CompileStage};
 use std::rc::Rc;
@@ -275,6 +277,7 @@ fn run_optimization_pipeline(
     run_pass!("redundant-assertion-elimination", eliminate_redundant_assertions);
     run_pass!("dead-code-elimination", eliminate_dead_code_pass);
     run_pass!("global-code-motion", schedule_global_code_motion_pass);
+    run_pass!("hoist-loop-invariant-constants", hoist_loop_invariant_constants_pass);
     run_pass!("rematerialize-cold-values", rematerialize_cold_values);
     report
 }
@@ -725,11 +728,9 @@ fn eliminate_common_subexpressions_pass(function: &mut Function, analyses: &mut 
                 continue;
             }
             if !instruction.effects.can_be_eliminated()
-                // FIXME: Sharing cold reloads with their hot-path originals
-                //        makes the register allocator preserve values across
-                //        cold edges, adding copies to hot arithmetic paths.
-                //        Remove this exception once allocation uses block
-                //        frequency to choose preservation versus reloading.
+                // NB: Keep effectful reloads in cold blocks separate from their
+                //     hot-path originals so cold paths do not extend hot live
+                //     ranges across hot-to-cold edges.
                 || (instruction.effects != Effects::PURE
                     && function.blocks[block.0].layout == BlockLayout::Cold)
                 || instruction.operation == Operation::Intrinsic(Intrinsic::LowLevel(super::LowLevelOperation::Move))
@@ -933,24 +934,73 @@ fn schedule_global_code_motion_pass(function: &mut Function, analyses: &mut Anal
         instructions.sort_by_key(|instruction| ranks[instruction.0]);
     }
 
+    // A pure representation alias (`Reuse`) that is only read within its own block
+    // emits no machine instructions; deferring it alongside movable instructions lets
+    // floating-point store conversions schedule ahead of caged address formation.
+    let locally_deferrable = (0..function.instructions.len())
+        .map(|index| {
+            if movable[index] {
+                return true;
+            }
+            let instruction = &function.instructions[index];
+            instruction.operation == Operation::Intrinsic(Intrinsic::Value(ValueOperation::Reuse))
+                && !instruction.results.is_empty()
+                && instruction.results.iter().all(|result| {
+                    uses[result.0].iter().all(|use_site| match use_site {
+                        InstructionUse::Instruction(user) => placements[user.0] == placements[index],
+                        InstructionUse::Terminator(user) => *user == placements[index],
+                    })
+                })
+        })
+        .collect::<Vec<_>>();
+
     let mut schedules = vec![Vec::new(); function.blocks.len()];
     for block_index in 0..function.blocks.len() {
         let block = BlockId(block_index);
         let mut emitted = HashSet::default();
         for instruction in &assigned[block_index] {
-            if movable[instruction.0] {
+            if locally_deferrable[instruction.0] {
                 continue;
             }
-            schedule_value_dependencies(
-                function,
-                block,
-                &function.instructions[instruction.0].inputs,
-                &placements,
-                &movable,
-                &ranks,
-                &mut emitted,
-                &mut schedules[block_index],
-            );
+            let inputs = &function.instructions[instruction.0].inputs;
+            let schedule_fp_store_value_first = matches!(
+                function.instructions[instruction.0].operation,
+                Operation::Intrinsic(Intrinsic::Memory(MemoryOperation::Store(_)))
+            ) && inputs.len() == 2
+                && value_produced_by_float_conversion(function, inputs[1], block, &placements, &locally_deferrable);
+            if schedule_fp_store_value_first {
+                schedule_value_dependencies(
+                    function,
+                    block,
+                    &[inputs[1]],
+                    &placements,
+                    &locally_deferrable,
+                    &ranks,
+                    &mut emitted,
+                    &mut schedules[block_index],
+                );
+                schedule_value_dependencies(
+                    function,
+                    block,
+                    &[inputs[0]],
+                    &placements,
+                    &locally_deferrable,
+                    &ranks,
+                    &mut emitted,
+                    &mut schedules[block_index],
+                );
+            } else {
+                schedule_value_dependencies(
+                    function,
+                    block,
+                    inputs,
+                    &placements,
+                    &locally_deferrable,
+                    &ranks,
+                    &mut emitted,
+                    &mut schedules[block_index],
+                );
+            }
             if emitted.insert(*instruction) {
                 schedules[block_index].push(*instruction);
             }
@@ -964,7 +1014,7 @@ fn schedule_global_code_motion_pass(function: &mut Function, analyses: &mut Anal
                 .expect("valid SSA blocks have terminators")
                 .inputs(),
             &placements,
-            &movable,
+            &locally_deferrable,
             &ranks,
             &mut emitted,
             &mut schedules[block_index],
@@ -975,7 +1025,7 @@ fn schedule_global_code_motion_pass(function: &mut Function, analyses: &mut Anal
                 block,
                 *instruction,
                 &placements,
-                &movable,
+                &locally_deferrable,
                 &ranks,
                 &mut emitted,
                 &mut schedules[block_index],
@@ -995,6 +1045,146 @@ fn schedule_global_code_motion_pass(function: &mut Function, analyses: &mut Anal
         block.instructions = schedule;
     }
     true
+}
+
+fn value_produced_by_float_conversion(
+    function: &Function,
+    value: ValueId,
+    block: BlockId,
+    placements: &[BlockId],
+    deferrable: &[bool],
+) -> bool {
+    let ValueDefinition::InstructionResult { instruction, .. } = function.values[value.0].definition else {
+        return false;
+    };
+    placements[instruction.0] == block
+        && deferrable[instruction.0]
+        && matches!(
+            function.instructions[instruction.0].operation,
+            Operation::Intrinsic(Intrinsic::FloatingPoint(FloatingPointOperation::Convert(
+                FloatConversion::Float64ToFloat32 | FloatConversion::Int32ToFloat64
+            )))
+        )
+}
+
+fn constant_needs_loop_materialization(function: &Function, value: ValueId) -> bool {
+    match &function.values[value.0].definition {
+        ValueDefinition::Constant(super::ir::Constant::Layout(constant)) => {
+            constant.category() == LayoutConstantCategory::Value
+        }
+        ValueDefinition::Constant(super::ir::Constant::KnownLayout(known)) => matches!(
+            known,
+            crate::frontend::layout::KnownLayoutConstant::EmptyValue
+                | crate::frontend::layout::KnownLayoutConstant::UndefinedValue
+                | crate::frontend::layout::KnownLayoutConstant::NullValue
+        ),
+        ValueDefinition::Constant(super::ir::Constant::Symbol(_)) => function.values[value.0].ty == Type::Value,
+        ValueDefinition::Constant(super::ir::Constant::Integer(value)) => {
+            !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(value)
+        }
+        _ => false,
+    }
+}
+
+fn hoist_loop_invariant_constants_pass(function: &mut Function, analyses: &mut AnalysisManager) -> bool {
+    let loops = analyses
+        .loops(function)
+        .iter()
+        .map(|natural_loop| (natural_loop.header, natural_loop.blocks.clone()))
+        .collect::<Vec<_>>();
+    if loops.is_empty() {
+        return false;
+    }
+    let preheaders = {
+        let dominators = analyses.dominators(function);
+        let mut loop_depths = vec![0usize; function.blocks.len()];
+        for (_, blocks) in &loops {
+            for block in blocks {
+                loop_depths[block.0] += 1;
+            }
+        }
+        loops
+            .iter()
+            .map(|(header, _)| {
+                dominators.immediate_dominator(*header).filter(|preheader| {
+                    loop_depths[preheader.0] < loop_depths[header.0]
+                        && function.blocks[preheader.0].layout != BlockLayout::Cold
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut changed = false;
+    for ((_, blocks), preheader) in loops.iter().zip(preheaders) {
+        let Some(preheader) = preheader else {
+            continue;
+        };
+        // Values held across a call would need to survive caller-saved kills;
+        // only hoist constants for call-free loops.
+        let loop_has_call = blocks.iter().any(|block| {
+            function.blocks[block.0]
+                .instructions
+                .iter()
+                .any(|instruction| function.instructions[instruction.0].effects.may_call)
+        });
+        if loop_has_call {
+            continue;
+        }
+
+        let mut constants_to_hoist = Vec::new();
+        for block in blocks {
+            for instruction_id in &function.blocks[block.0].instructions {
+                let instruction = &function.instructions[instruction_id.0];
+                if !matches!(
+                    instruction.operation,
+                    Operation::Intrinsic(Intrinsic::Memory(MemoryOperation::Store(_)))
+                ) {
+                    continue;
+                }
+                let Some(&stored_value) = instruction.inputs.get(1) else {
+                    continue;
+                };
+                if constant_needs_loop_materialization(function, stored_value)
+                    && !constants_to_hoist.contains(&stored_value)
+                {
+                    constants_to_hoist.push(stored_value);
+                }
+            }
+        }
+        if constants_to_hoist.is_empty() {
+            continue;
+        }
+
+        let mut hoisted = HashMap::default();
+        for constant_value in constants_to_hoist {
+            let ty = function.values[constant_value.0].ty.clone();
+            let materialized = function.append_instruction(
+                preheader,
+                Intrinsic::LowLevel(super::LowLevelOperation::Move),
+                vec![constant_value],
+                vec![ty],
+            )[0];
+            hoisted.insert(constant_value, materialized);
+        }
+        for block in blocks {
+            for instruction_id in &function.blocks[block.0].instructions {
+                let instruction = &mut function.instructions[instruction_id.0];
+                if !matches!(
+                    instruction.operation,
+                    Operation::Intrinsic(Intrinsic::Memory(MemoryOperation::Store(_)))
+                ) {
+                    continue;
+                }
+                if let Some(stored_value) = instruction.inputs.get_mut(1)
+                    && let Some(&materialized) = hoisted.get(stored_value)
+                {
+                    *stored_value = materialized;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 struct ColdRematerialization {
@@ -2343,5 +2533,52 @@ handler Add(lhs: i32) {
         assert_eq!(error.stage, CompileStage::Ssa);
         assert_eq!(error.handler.as_deref(), Some("Missing"));
         assert_eq!(error.message, "unknown constant 'MISSING'");
+    }
+
+    #[test]
+    fn hoists_loop_invariant_value_constants_out_of_loops() {
+        let mut function = Function::new("fill", vec![Type::U64, Type::Bool], Vec::new());
+        let header = function.create_empty_block("loop_header", BlockLayout::Hot);
+        let exit = function.create_empty_block("exit", BlockLayout::Hot);
+        function.set_terminator(function.entry, Terminator::jump(header));
+
+        let address = function.append_instruction(
+            header,
+            Operation::Address,
+            vec![function.parameter(0)],
+            vec![Type::Memory],
+        )[0];
+        let undefined = function.add_constant(
+            Type::Value,
+            Constant::KnownLayout(crate::frontend::layout::KnownLayoutConstant::UndefinedValue),
+        );
+        function.append_instruction_with_effects(
+            header,
+            Intrinsic::Memory(MemoryOperation::Store(crate::intrinsic::MemoryWidth::DoubleWord)),
+            vec![address, undefined],
+            Vec::new(),
+            Effects {
+                memory: super::super::MemoryEffect::Write,
+                ..Effects::PURE
+            },
+        );
+        function.set_terminator(header, Terminator::branch(function.parameter(1), header, exit));
+        function.set_terminator(exit, Terminator::Return(Vec::new()));
+
+        run_single_pass(
+            &mut function,
+            "hoist-loop-invariant-constants",
+            hoist_loop_invariant_constants_pass,
+        );
+
+        assert_eq!(function.blocks[function.entry.0].instructions.len(), 1);
+        let hoisted_instruction = function.blocks[function.entry.0].instructions[0];
+        assert_eq!(
+            function.instructions[hoisted_instruction.0].operation,
+            Operation::Intrinsic(Intrinsic::LowLevel(super::super::LowLevelOperation::Move))
+        );
+        let hoisted_value = function.instructions[hoisted_instruction.0].results[0];
+        let store_instruction = function.blocks[header.0].instructions[1];
+        assert_eq!(function.instructions[store_instruction.0].inputs[1], hoisted_value);
     }
 }
